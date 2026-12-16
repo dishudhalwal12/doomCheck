@@ -1156,6 +1156,16 @@ def _query_cache_put(query: str, results: list[dict[str, str]]) -> None:
         data[_normalized_query_key(query)] = list(results)
 
 
+def _submit_fresh_context(pool: ThreadPoolExecutor, fn: Any, *args: Any):
+    """Submit ``fn`` under a fresh copy of the current context.
+
+    A single copied Context object can only be entered once at a time, so
+    sharing one ``ctx.run`` across pool threads raises RuntimeError when
+    the work blocks on network IO. Each submit needs its own copy.
+    """
+    return pool.submit(contextvars.copy_context().run, fn, *args)
+
+
 def _external_result(title: Any, url: Any, snippet: Any) -> dict[str, str] | None:
     safe_url = _safe_http_url(url)
     if not safe_url:
@@ -1363,10 +1373,9 @@ def _search_claims_inner(claims: Sequence[ExtractedClaim]) -> list[list[dict[str
             results[index] = search_web(claim.search_query)
         return results
 
-    ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-search") as pool:
         future_to_index = {
-            pool.submit(ctx.run, search_web, claim.search_query): index for index, claim in enumerate(claims)
+            _submit_fresh_context(pool, search_web, claim.search_query): index for index, claim in enumerate(claims)
         }
         for future in as_completed(future_to_index):
             index = future_to_index[future]
@@ -1692,9 +1701,8 @@ def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
 
     by_query: dict[str, list[dict[str, str]]] = {}
     if len(wave) > 1:
-        ctx = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="doomfilter-evidence") as pool:
-            futures = {pool.submit(ctx.run, search_web, query): query for query in wave}
+            futures = {_submit_fresh_context(pool, search_web, query): query for query in wave}
             for future in as_completed(futures):
                 query = futures[future]
                 try:
@@ -1985,10 +1993,9 @@ def _verify_claims_inner(
                 errors[index] = exc
                 break
     else:
-        ctx = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-evidence") as pool:
             futures = {
-                pool.submit(ctx.run, _search_claim_evidence, claim): index
+                _submit_fresh_context(pool, _search_claim_evidence, claim): index
                 for index, claim in enumerate(selected)
             }
             for future in as_completed(futures):

@@ -1251,3 +1251,33 @@ def test_popup_stream_harness():
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "PASS" in result.stdout
+
+
+def test_parallel_evidence_search_slow_io_no_context_crash(monkeypatch):
+    """Regression: one copied Context entered by several pool threads raised
+    RuntimeError once evidence search blocked on real network IO."""
+    monkeypatch.setenv("PHASE2_CONCURRENCY", "3")
+    monkeypatch.setenv("VERIFICATION_DELAY_SEC", "0")
+
+    def slow_evidence(claim):
+        time.sleep(0.25)
+        return [{"title": "T", "url": "https://example.com/x", "snippet": "s"}]
+
+    monkeypatch.setattr(fs, "_search_claim_evidence", slow_evidence)
+    monkeypatch.setattr(fs, "verify_claim", lambda claim, results, client, config: {
+        "trigger_sec": claim.trigger_sec, "verdict": "FALSE",
+        "sticker": "HULK_NO_CAP", "headline": "H", "claim": claim.claim,
+        "explanation": "E", "voice_script": "V", "sources": [],
+    })
+    claims = [
+        fs.ExtractedClaim(f"c{i}", f"q{i}", 5, float(i * 30), i + 1, f"c{i}")
+        for i in range(3)
+    ]
+    config = fs.LLMConfig("k", None, "m", 30)
+    garbage_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=lambda **kw: SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content="not json"))
+        ])
+    )))
+    out = fs._verify_claims_sequentially(claims, garbage_client, config)
+    assert len(out) == 3
