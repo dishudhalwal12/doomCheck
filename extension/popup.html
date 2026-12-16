@@ -49,9 +49,6 @@
         <button type="button" class="btn btn-secondary" id="demoBtn" disabled>
           <span class="btn-label">Demo Overlay</span>
         </button>
-        <button type="button" class="btn btn-force" id="forceBtn" disabled title="Bypass the cache and run a fresh scan of this video">
-          <span class="btn-label">Force Rescan</span>
-        </button>
       </div>
     </section>
 
@@ -61,6 +58,14 @@
         <span class="status-title" id="statusTitle">Checking this tab…</span>
         <span class="status-detail" id="statusDetail">DoomFilter is looking for the active video URL.</span>
       </div>
+    </section>
+
+    <section class="pipeline-feed" id="pipelineFeed" aria-label="Live pipeline progress" hidden>
+      <div class="pipeline-head">
+        <span class="pipeline-title">LIVE PIPELINE</span>
+        <span class="pipeline-dot" aria-hidden="true"></span>
+      </div>
+      <div class="pipeline-log" id="pipelineLog" role="log" aria-live="polite"></div>
     </section>
 
     <!-- TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: telemetry hidden while in fact-check-only mode; remove hidden to re-enable display. -->

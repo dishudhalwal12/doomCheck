@@ -227,10 +227,10 @@
     els.platformPill = document.getElementById("platformPill");
     els.scanBtn = document.getElementById("scanBtn");
     els.demoBtn = document.getElementById("demoBtn");
-    els.forceBtn = document.getElementById("forceBtn");
     els.scanBtnLabel = els.scanBtn.querySelector(".btn-label");
     els.demoBtnLabel = els.demoBtn.querySelector(".btn-label");
-    els.forceBtnLabel = els.forceBtn ? els.forceBtn.querySelector(".btn-label") : null;
+    els.pipelineFeed = document.getElementById("pipelineFeed");
+    els.pipelineLog = document.getElementById("pipelineLog");
     els.apiKeyInput = document.getElementById("apiKeyInput");
     els.healthPill = document.getElementById("healthPill");
     els.healthLabel = document.getElementById("healthLabel");
@@ -797,9 +797,6 @@
     var info = state.tabInfo;
     els.scanBtn.disabled = state.busy || !info.scanSupported;
     els.demoBtn.disabled = state.busy || !info.demoSupported;
-    if (els.forceBtn) {
-      els.forceBtn.disabled = state.busy || !info.scanSupported;
-    }
 
     els.scanBtn.title = info.scanSupported
       ? state.busy
@@ -846,15 +843,10 @@
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
     state.activeAction = state.busy ? action || null : null;
-    var scanning = state.busy && (action === "scan" || action === "force");
-    var forcing = state.busy && action === "force";
+    var scanning = state.busy && action === "scan";
     var demoing = state.busy && action === "demo";
     els.scanBtn.classList.toggle("is-busy", scanning);
     els.demoBtn.classList.toggle("is-busy", demoing);
-    if (els.forceBtn) {
-      els.forceBtn.classList.toggle("is-busy", forcing);
-      els.forceBtn.setAttribute("aria-busy", forcing ? "true" : "false");
-    }
     els.scanBtn.setAttribute("aria-busy", scanning ? "true" : "false");
     if (state.busy) {
       state.lightningFiredForScan = false;
@@ -867,9 +859,6 @@
     els.demoBtn.setAttribute("aria-busy", demoing ? "true" : "false");
     els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan This Video";
     els.demoBtnLabel.textContent = demoing ? "Arming demo…" : "Test Demo Overlay";
-    if (els.forceBtnLabel) {
-      els.forceBtnLabel.textContent = forcing ? "Rescanning…" : "Force Rescan";
-    }
     syncControls();
   }
 
@@ -900,6 +889,60 @@
       /* fall through to the raw URL below */
     }
     return rawUrl || "No URL available for this tab.";
+  }
+
+  // Prompt-context title: tab.title with platform suffixes stripped,
+  // whitespace collapsed, capped. Empty string when the tab has no title.
+  function cleanVideoTitle(tab) {
+    var title = tab && typeof tab.title === "string" ? tab.title : "";
+    title = title
+      .replace(/\s+/g, " ")
+      .replace(/\s*-\s*YouTube\s*$/i, "")
+      .replace(/\s*\/\s*X\s*$/i, "")
+      .trim();
+    return title ? title.slice(0, 300) : "";
+  }
+
+  // Live Pipeline Feed: rebuild rows from persisted step state (DOM APIs
+  // only). Running = pulsing emerald glyph, done = green check, warn =
+  // crimson/silver bang (never amber/orange). Timestamps are M:SS.
+  function renderPipelineSteps(steps) {
+    if (!els.pipelineLog) {
+      return;
+    }
+    var list = Array.isArray(steps) ? steps : [];
+    if (!list.length) {
+      els.pipelineLog.textContent = "";
+      if (els.pipelineFeed) {
+        els.pipelineFeed.hidden = true;
+      }
+      return;
+    }
+    if (els.pipelineFeed) {
+      els.pipelineFeed.hidden = false;
+    }
+    els.pipelineLog.textContent = "";
+    list.forEach(function (step) {
+      var status = String((step && step.status) || "done");
+      var row = document.createElement("div");
+      row.className = "pipeline-step";
+      row.dataset.status = status;
+      var glyph = document.createElement("span");
+      glyph.className = "pipeline-glyph";
+      glyph.setAttribute("aria-hidden", "true");
+      glyph.textContent = status === "running" ? "\u27F3" : status === "warn" ? "!" : "\u2713";
+      var msg = document.createElement("span");
+      msg.className = "pipeline-msg";
+      msg.textContent = String((step && step.message) || "");
+      var stamp = document.createElement("span");
+      stamp.className = "pipeline-time";
+      stamp.textContent = formatTime(Number(step && step.elapsed_sec) || 0);
+      row.appendChild(glyph);
+      row.appendChild(msg);
+      row.appendChild(stamp);
+      els.pipelineLog.appendChild(row);
+    });
+    els.pipelineLog.scrollTop = els.pipelineLog.scrollHeight;
   }
 
   function renderTab() {
@@ -1462,6 +1505,7 @@
     if (!scanState || seq !== state.actionSeq) {
       return;
     }
+    renderPipelineSteps(scanState.steps);
     if (scanState.status === "running") {
       if (scanState.part) {
         state.streamStatusText = "Part " + scanState.part + "/" + (scanState.totalParts || "?") +
@@ -1536,7 +1580,7 @@
     state.scanPollTimer = setInterval(tick, 700);
   }
 
-  async function handleScanClick(forceRefresh) {
+  async function handleScanClick() {
     if (state.busy) {
       return;
     }
@@ -1561,7 +1605,6 @@
       // the popup is reopened mid-scan).
       var existingScan = await fetchBackgroundScanState(tab.id);
       if (
-        !forceRefresh &&
         isLiveBackgroundScan(existingScan) &&
         existingScan.url === canonicalizeScanUrl(tab.url)
       ) {
@@ -1573,7 +1616,7 @@
         type: "DOOMFILTER_START_SCAN",
         tabId: tab.id,
         url: canonicalizeScanUrl(tab.url),
-        forceRefresh: Boolean(forceRefresh),
+        video_title: cleanVideoTitle(tab) || undefined,
         apiKey: state.apiKeyValue
       };
       if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
@@ -1586,11 +1629,12 @@
       }
       console.log("[DoomFilter] scan transport: background", scanMessage.url);
     } catch (bgErr) {
-      return handleScanClickDirect(forceRefresh, false, extensionTranscript);
+      return handleScanClickDirect(false, extensionTranscript);
     }
     var seq = ++state.actionSeq;
     clearStatusTimers();
-    setBusy(true, forceRefresh ? "force" : "scan");
+    renderPipelineSteps([]);
+    setBusy(true, "scan");
     setStatus("loading", "Fetching transcript...", "Starting background scan. (0:00)");
     setForensicsAnalyzing();
     var scanStartedAt = Date.now();
@@ -1611,7 +1655,7 @@
     pollScanState(seq, tab.id);
   }
 
-  async function handleScanClickDirect(forceRefresh, alreadyRunning, precollectedTranscript) {
+  async function handleScanClickDirect(alreadyRunning, precollectedTranscript) {
     if (state.busy && !alreadyRunning) {
       return;
     }
@@ -1622,16 +1666,16 @@
       return;
     }
 
-    var isForce = Boolean(forceRefresh);
     var seq = ++state.actionSeq;
     var tabId = tab.id;
     var requestUrl = canonicalizeScanUrl(tab.url);
 
     clearStatusTimers();
-    setBusy(true, isForce ? "force" : "scan");
+    renderPipelineSteps([]);
+    setBusy(true, "scan");
     setStatus(
       "loading",
-      isForce ? "Force rescanning..." : "Fetching transcript...",
+      "Fetching transcript...",
       "Pulling timestamped captions or transcribing the audio locally. (0:00)"
     );
     setForensicsAnalyzing();
@@ -1672,7 +1716,7 @@
       if (seq !== state.actionSeq) {
         return;
       }
-      var analyzeBody = { url: requestUrl, force_refresh: isForce };
+      var analyzeBody = { url: requestUrl, video_title: cleanVideoTitle(tab) || undefined };
       if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
         analyzeBody.transcript_segments = extensionTranscript.segments;
         analyzeBody.transcript_source = extensionTranscript.source;
@@ -1701,6 +1745,7 @@
         }
       }, ANALYZE_TIMEOUT_MS);
       var streamedCount = 0;
+      var streamedSteps = [];
       var streamedTriggers = [];
       var streamedFirstSec = null;
       var streamedDoneTotal = null;
@@ -1803,16 +1848,24 @@
             } catch (error) {
               continue;
             }
-            if (streamEvent.type === "cached" && streamEvent.payload) {
-              var cachedTriggers = Array.isArray(streamEvent.payload.triggers)
-                ? streamEvent.payload.triggers
-                : [];
-              appendStreamedTriggers(cachedTriggers);
-              if (streamEvent.payload.deepfake_analysis) {
-                renderForensics(streamEvent.payload.deepfake_analysis);
+            if (streamEvent.type === "step") {
+              var stepId = String(streamEvent.step_id || "");
+              var existingStepIdx = -1;
+              for (var stepIdx = 0; stepIdx < streamedSteps.length; stepIdx += 1) {
+                if (String(streamedSteps[stepIdx].step_id || "") === stepId && stepId) {
+                  existingStepIdx = stepIdx;
+                  break;
+                }
               }
-              streamedDoneTotal = cachedTriggers.length;
-              sawStreamDone = true;
+              if (existingStepIdx >= 0) {
+                streamedSteps[existingStepIdx] = streamEvent;
+              } else {
+                streamedSteps.push(streamEvent);
+                if (streamedSteps.length > 25) {
+                  streamedSteps.shift();
+                }
+              }
+              renderPipelineSteps(streamedSteps);
             } else if (streamEvent.type === "meta") {
               state.streamStatusText =
                 "Streaming scan: " + (streamEvent.total_parts || "?") +
@@ -1846,7 +1899,7 @@
         return;
       }
       if (!sawStreamDone) {
-        throw new RequestError("Stream ended unexpectedly. Try Force Rescan.", "bad_response");
+        throw new RequestError("Stream ended unexpectedly. Try scanning again.", "bad_response");
       }
       var streamedFinalCount =
         streamedDoneTotal !== null && Number.isFinite(Number(streamedDoneTotal))
@@ -2041,13 +2094,8 @@
 
   function bindEvents() {
     els.scanBtn.addEventListener("click", function () {
-      handleScanClick(false);
+      handleScanClick();
     });
-    if (els.forceBtn) {
-      els.forceBtn.addEventListener("click", function () {
-        handleScanClick(true);
-      });
-    }
     els.demoBtn.addEventListener("click", handleDemoClick);
 
     if (els.floatBtn) {
