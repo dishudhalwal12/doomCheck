@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import threading
 import time
 from collections import deque
@@ -42,17 +43,20 @@ try:  # Running as a package: uvicorn backend.main:app
         init_db,
         save_timeline,
     )
-    from .deepfake_service import analyze_video as analyze_deepfake_video
     from .deepfake_service import (
+        analyze_image_bytes,
+        analyze_image_url,
         build_deepfake_trigger,
         deepfake_enabled,
         get_deepfake_runtime_status,
     )
+    from .deepfake_service import analyze_video as analyze_deepfake_video
     from .factcheck_service import (
         FactCheckConfigError,
         FactCheckError,
         LLMRateLimitError,
         _skipped_deepfake_analysis,
+        analyze_text_claims,
         build_timeline,
         ensure_llm_configured,
         get_demo_timeline,
@@ -75,17 +79,20 @@ except ImportError:  # Running from inside backend/: uvicorn main:app / python m
         init_db,
         save_timeline,
     )
-    from deepfake_service import analyze_video as analyze_deepfake_video
     from deepfake_service import (
+        analyze_image_bytes,
+        analyze_image_url,
         build_deepfake_trigger,
         deepfake_enabled,
         get_deepfake_runtime_status,
     )
+    from deepfake_service import analyze_video as analyze_deepfake_video
     from factcheck_service import (
         FactCheckConfigError,
         FactCheckError,
         LLMRateLimitError,
         _skipped_deepfake_analysis,
+        analyze_text_claims,
         build_timeline,
         ensure_llm_configured,
         get_demo_timeline,
@@ -100,6 +107,26 @@ except ImportError:  # Running from inside backend/: uvicorn main:app / python m
         fetch_transcript_with_source,
         sanitize_transcript_segments,
     )
+
+def _ensure_ffmpeg_on_path() -> None:
+    """If ffmpeg is not on PATH (e.g. a fresh winget install), locate it.
+
+    No-op on macOS/Linux and whenever ffmpeg already resolves.
+    """
+    if shutil.which("ffmpeg"):
+        return
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if not local_app_data:
+        return
+    winget_root = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+    if not winget_root.is_dir():
+        return
+    for candidate in winget_root.rglob("ffmpeg.exe"):
+        os.environ["PATH"] = f"{candidate.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+        break
+
+
+_ensure_ffmpeg_on_path()
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -535,6 +562,57 @@ def _resolve_segments(payload: AnalyzeRequest, url: str) -> tuple[list, bool, st
             )
             return live_hint, True, "live-captions"
         raise
+
+
+class AnalyzeTextRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=12000)
+
+
+class AnalyzeImageRequest(BaseModel):
+    image_url: str | None = None
+    image_base64: str | None = None
+
+
+@app.post("/analyze-text")
+def analyze_text_endpoint(payload: AnalyzeTextRequest, request: Request) -> dict:
+    """Extract claims from arbitrary text, search live, and verify via LLM.
+
+    Powers the right-click "Fact-Check Selected Text" menu. Same API-key /
+    rate-limit guard as /analyze.
+    """
+    _enforce_analyze_access(request)
+    try:
+        ensure_llm_configured()
+        return analyze_text_claims(payload.text)
+    except FactCheckConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except FactCheckError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:  # pragma: no cover - defensive catch-all
+        logger.exception("Unexpected error in /analyze-text")
+        raise HTTPException(status_code=500, detail="Text fact-check failed.") from exc
+
+
+@app.post("/analyze-image")
+def analyze_image_endpoint(payload: AnalyzeImageRequest, request: Request) -> dict:
+    """Analyze a standalone image URL/base64 payload for deepfake artifacts.
+
+    Powers the right-click "Check Image for Deepfake" menu. Same API-key /
+    rate-limit guard as /analyze.
+    """
+    _enforce_analyze_access(request)
+    if payload.image_base64:
+        import base64
+
+        raw = payload.image_base64.split(",")[-1]
+        try:
+            image_bytes = base64.b64decode(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid base64 image data.") from exc
+        return {"deepfake_analysis": analyze_image_bytes(image_bytes)}
+    if payload.image_url:
+        return {"deepfake_analysis": analyze_image_url(payload.image_url)}
+    raise HTTPException(status_code=400, detail="Provide either image_url or image_base64.")
 
 
 @app.post("/analyze/stream")

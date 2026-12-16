@@ -889,6 +889,93 @@ def test_demo_timeline_copy_within_word_caps():
         assert len(trigger["voice_script"].split()) <= 18, trigger["voice_script"]
 
 
+# ---------------------------------------------------------------------------
+# Teammate graft: LLM JSON robustness + /analyze-text claims pipeline
+# ---------------------------------------------------------------------------
+
+def test_parse_json_think_trailing_comma_and_bare_array():
+    think = '<think>SECRET reasoning</think>{"claims": [{"claim": "x",}],}'
+    assert fs._parse_json_object(think) == {"claims": [{"claim": "x"}]}
+    bare = '[{"claim": "a"}, {"claim": "b"},]'
+    assert fs._parse_json_object(bare) == {"claims": [{"claim": "a"}, {"claim": "b"}]}
+    with pytest.raises(fs.FactCheckError):
+        fs._parse_json_object("not json at all")
+
+
+def test_extract_message_content_reasoning_fallback():
+    message = SimpleNamespace(content="", reasoning_content='{"claims": []}')
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    assert fs._extract_message_content(response) == '{"claims": []}'
+
+
+class _FailFormatOnceClient:
+    """400s whenever response_format is sent; otherwise returns valid JSON."""
+
+    def __init__(self):
+        self.calls = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    def _create(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        if "response_format" in kwargs:
+            error = RuntimeError("unsupported response_format")
+            error.status_code = 400  # type: ignore[attr-defined]
+            raise error
+        return SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content='{"claims": []}'))
+        ])
+
+
+def test_json_format_unsupported_cached_across_calls():
+    base_url = "https://fake-jsonfmt.invalid"
+    fs._JSON_FORMAT_UNSUPPORTED.discard((base_url, "fake-model"))
+    config = fs.LLMConfig(api_key="test", base_url=base_url, model="fake-model", timeout=5.0)
+    client = _FailFormatOnceClient()
+    messages = [{"role": "user", "content": "hi"}]
+    first = fs._chat_json(client, config, messages, max_tokens=100, temperature=0.0)
+    assert first == {"claims": []}
+    assert (base_url, "fake-model") in fs._JSON_FORMAT_UNSUPPORTED
+    calls_before = len(client.calls)
+    second = fs._chat_json(client, config, messages, max_tokens=100, temperature=0.0)
+    assert second == {"claims": []}
+    assert "response_format" not in client.calls[calls_before]
+
+
+def test_analyze_text_claims_context_and_verify(monkeypatch):
+    captured = {}
+
+    def fake_verify(claim, evidence, client, config):
+        captured["claim"] = claim
+        captured["evidence"] = evidence
+        return {"verdict": "VERIFIED", "claim": claim.claim}
+
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=5.0)
+    monkeypatch.setattr(fs, "get_llm_config", lambda: config)
+    monkeypatch.setattr(fs, "_make_client", lambda cfg: object())
+    monkeypatch.setattr(
+        fs, "_chat_json",
+        lambda **kw: {"claims": [{
+            "claim": "The moon is made of cheese",
+            "assertion": "The moon is made of cheese.",
+            "search_query": "moon cheese",
+            "counterevidence_query": "moon cheese fact check",
+        }]},
+    )
+    monkeypatch.setattr(
+        fs, "_search_claim_evidence",
+        lambda claim: [{"title": "T", "url": "https://example.com", "snippet": "s"}],
+    )
+    monkeypatch.setattr(fs, "verify_claim", fake_verify)
+
+    result = fs.analyze_text_claims("The moon is made of cheese, scientists say.")
+    assert result["total_claims"] == 1
+    claim = captured["claim"]
+    assert claim.context == "The moon is made of cheese, scientists say."
+    assert claim.primary_query_en == "moon cheese"
+    assert claim.counterevidence_query_en == "moon cheese fact check"
+    assert captured["evidence"]
+
+
 class _SequenceCompletions:
     """Fake LLM returning queued JSON payloads, recording call count."""
 

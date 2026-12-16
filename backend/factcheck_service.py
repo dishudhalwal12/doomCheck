@@ -445,7 +445,12 @@ Return ONLY a JSON object with these exact keys:
 
 def _extract_message_content(response: Any) -> Any:
     try:
-        content = response.choices[0].message.content
+        message = response.choices[0].message
+        content = message.content
+        if not content:
+            # Reasoning models/providers sometimes return the payload in a
+            # reasoning field while `content` is empty.
+            content = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
     except (AttributeError, IndexError, TypeError) as exc:
         raise FactCheckError("LLM returned an empty or malformed response.") from exc
     if isinstance(content, list):
@@ -463,6 +468,7 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
     if content is None:
         raise FactCheckError("LLM returned an empty response.")
     text = str(content).strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if not text:
         raise FactCheckError("LLM returned an empty response.")
 
@@ -475,15 +481,24 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
     end = text.rfind("}")
     if start != -1 and end > start:
         candidates.append(text[start : end + 1])
+    arr_start = text.find("[")
+    arr_end = text.rfind("]")
+    if arr_start != -1 and arr_end > arr_start:
+        candidates.append(text[arr_start : arr_end + 1])
 
     for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(parsed, dict):
-            return parsed
+        cleaned = re.sub(r",\s*([}\]])", r"\1", candidate)
+        for attempt in (candidate, cleaned):
+            try:
+                parsed = json.loads(attempt)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"claims": parsed}
 
+    logger.warning("Unparseable LLM JSON (content_chars=%d); see LLM variant logs for reason.", len(text))
     raise FactCheckError(
         "LLM returned a response that was not valid JSON. Try a stronger LLM model "
         "(or lower LLM_BATCH_MAX_CHARS in backend/.env)."
@@ -601,6 +616,9 @@ def _usage_summary_of(response: Any) -> str:
     return " ".join(parts) if parts else "usage=n/a"
 
 
+_JSON_FORMAT_UNSUPPORTED: set[tuple[str | None, str]] = set()
+
+
 def _chat_json(
     client: OpenAI,
     config: LLMConfig,
@@ -616,11 +634,13 @@ def _chat_json(
     OpenAI reasoning models) before giving up.
     """
 
+    model_key = (config.base_url, config.model)
     first_variant: dict[str, Any] = {
-        "response_format": {"type": "json_object"},
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if model_key not in _JSON_FORMAT_UNSUPPORTED:
+        first_variant = {"response_format": {"type": "json_object"}, **first_variant}
     effort = _reasoning_effort_for(config)
     if effort:
         first_variant["reasoning_effort"] = effort
@@ -686,6 +706,10 @@ def _chat_json(
             status = getattr(exc, "status_code", None)
             if status in {401, 403} or _is_rate_limit_exception(exc):
                 raise _wrap_llm_exception(exc, config) from exc
+            if status == 400 and "response_format" in variant:
+                # This model/endpoint rejects response_format; don't retry
+                # it on every subsequent call.
+                _JSON_FORMAT_UNSUPPORTED.add(model_key)
             if index + 1 < len(variants):
                 logger.info(
                     "LLM request variant %d failed (%s); retrying with a simpler request format.",
@@ -2395,6 +2419,82 @@ _DEMO_TIMELINE: dict[str, Any] = {
 def get_demo_timeline() -> dict[str, Any]:
     """Return a fresh copy of the three-checkpoint mock timeline (10s, 25s, 42s)."""
     return copy.deepcopy(_DEMO_TIMELINE)
+
+
+def analyze_text_claims(text: str) -> dict[str, Any]:
+    """Extract factual claims from arbitrary text, search live, and verify.
+
+    Powers POST /analyze-text (right-click "Fact-Check Selected Text").
+    Sequential evidence search on purpose: at most 8 claims, and it avoids
+    pool/contextvars hazards entirely.
+    """
+    cleaned = _clean_text(text, max_length=12000)
+    if not cleaned:
+        raise FactCheckError("Input text cannot be empty.")
+
+    config = get_llm_config()
+    client = _make_client(config)
+
+    extraction_system = (
+        "You are a fact-checking claim extractor. Extract concrete, verifiable factual claims "
+        "from the user's text. Return JSON: "
+        '{"claims": [{"claim": "...", "assertion": "...", "search_query": "...", "counterevidence_query": "..."}]}. '
+        "Keep at most 8 claims. If there are no verifiable claims, return {\"claims\": []}."
+    )
+    extracted_raw = _chat_json(
+        client=client,
+        config=config,
+        messages=[
+            {"role": "system", "content": extraction_system},
+            {"role": "user", "content": f"Text to analyze:\n{cleaned}"},
+        ],
+        max_tokens=1500,
+        temperature=0.1,
+    )
+    raw_claims = extracted_raw.get("claims") or []
+    claims: list[ExtractedClaim] = []
+    for idx, item in enumerate(raw_claims[:8], start=1):
+        if not isinstance(item, dict):
+            continue
+        claim_text = _clean_text(item.get("claim"), max_length=320)
+        if not claim_text:
+            continue
+        search_query = _clean_text(item.get("search_query") or claim_text, max_length=200)
+        counter_query = _clean_text(
+            item.get("counterevidence_query") or f"{search_query} fact check", max_length=200
+        )
+        assertion = _clean_text(item.get("assertion") or claim_text, max_length=320)
+        claims.append(
+            ExtractedClaim(
+                claim=claim_text,
+                search_query=search_query,
+                importance=5.0,
+                trigger_sec=0.0,
+                chunk_id=idx,
+                context=cleaned,
+                assertion=assertion,
+                counterevidence_query=counter_query,
+                specific_detail="",
+                primary_query_en=search_query,
+                counterevidence_query_en=counter_query,
+            )
+        )
+
+    if not claims:
+        return {"claims": [], "total_claims": 0}
+
+    verified_claims: list[dict[str, Any]] = []
+    for claim in claims:
+        try:
+            evidence = _search_claim_evidence(claim)
+        except Exception as exc:  # fail-soft per claim, like the video path
+            logger.warning("Text-claim search failed (%s); skipping claim.", type(exc).__name__)
+            evidence = []
+        verdict_obj = verify_claim(claim, evidence, client, config)
+        if verdict_obj is not None:
+            verified_claims.append(verdict_obj)
+
+    return {"claims": verified_claims, "total_claims": len(verified_claims)}
 
 
 # ---------------------------------------------------------------------------

@@ -1412,3 +1412,77 @@ def analyze_video(
     finally:
         if tracker is not None:
             tracker.close()
+
+
+def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
+    """Analyze a standalone image (bytes) for AI-generated / deepfake artifacts.
+
+    Powers POST /analyze-image (right-click "Check Image for Deepfake").
+    Reuses the video pipeline's face-crop + FFT + ViT fusion on one frame.
+    """
+    if not deepfake_enabled():
+        return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0))
+    if not image_bytes:
+        return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
+
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.frombuffer(image_bytes, dtype=np.uint8)
+        frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame_bgr is None:
+            return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
+
+        box = _detect_face_box(frame_bgr)
+        if box is not None:
+            x, y, w, h = box
+            crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
+        else:
+            crop = frame_bgr
+        if crop.size == 0:
+            crop = frame_bgr
+
+        crop_resized = cv2.resize(crop, (TARGET_FACE_SIZE, TARGET_FACE_SIZE))
+        gray = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2GRAY)
+        fft_score = compute_fft_artifact_score(gray)
+
+        vit_probs = _vit_fake_probabilities([crop_resized])
+        visual_prob = next((prob for prob in vit_probs if prob is not None), None)
+
+        verdict, score = fuse_deepfake_scores(visual_prob, fft_score, None, "UNKNOWN", 1)
+        return _base_analysis(
+            "COMPLETED",
+            verdict,
+            (0.0, 0.0),
+            score=score,
+            visual=visual_prob,
+            fft=fft_score,
+            corr=None,
+            lip_status="UNKNOWN",
+            lag_ms=None,
+            frames=1,
+        )
+    except Exception as exc:
+        logger.warning("Image deepfake analysis failed: %s", type(exc).__name__)
+        return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
+
+
+def analyze_image_url(image_url: str) -> dict[str, Any]:
+    """Download an image from an HTTP(S) URL (15MB cap) and analyze it."""
+    if not deepfake_enabled():
+        return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0))
+    if not image_url or not image_url.startswith(("http://", "https://")):
+        return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
+
+    try:
+        req = urllib.request.Request(
+            image_url,
+            headers={"User-Agent": _YOUTUBE_USER_AGENT},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read(15 * 1024 * 1024)  # 15 MB cap
+        return analyze_image_bytes(data)
+    except Exception as exc:
+        logger.warning("Failed to fetch image URL (%s): %s", type(exc).__name__, exc)
+        return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
