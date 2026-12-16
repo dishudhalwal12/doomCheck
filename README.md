@@ -50,7 +50,18 @@ flowchart LR
 
 ## ML Evaluation & Benchmarks
 
-The benchmark (100 real + 100 fake, streamed from `Hemg/deepfake-and-real-images`) has not been run for final pitch numbers yet — generate them with:
+Measured run (2026-12-16): local balanced subset of `Hemg/deepfake-and-real-images` (20 real + 20 fake, threshold 0.5, production `score_face_image` scorer = Wvolf ViT + FFT late fusion on CPU). Confusion matrix `[[TN=12, FP=8], [FN=0, TP=20]]` — every fake caught, 8 of 20 reals flagged (the fusion threshold trades specificity for perfect fake recall). Full artifacts in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). Note: the previous default ViT (`prithivMLmods`) scored inverted on this dataset (ROC-AUC 0.0175) and was demoted to fallback.
+
+| Metric | Value |
+| --- | --- |
+| Accuracy | 0.800 |
+| Precision | 0.714 |
+| Recall | 1.000 |
+| F1-Score | 0.833 |
+| ROC-AUC | 0.985 |
+| Latency (mean/sample) | 43.4 ms |
+
+Reproduce (100/class streamed run):
 
 ```bash
 cd backend
@@ -59,17 +70,6 @@ python evaluate_benchmark.py --num-per-class 100
 # Local balanced folder alternative:
 python evaluate_benchmark.py --source local --local-data-dir ./eval_data --num-per-class 100
 ```
-
-Outputs land in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). The pipeline was smoke-tested locally on a 12-sample subset; replace the placeholders below with the generated run:
-
-| Metric | Value |
-| --- | --- |
-| Accuracy | — |
-| Precision | — |
-| Recall | — |
-| F1-Score | — |
-| ROC-AUC | — |
-| Latency (mean/sample) | — |
 
 ## Project structure
 
