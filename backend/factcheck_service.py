@@ -397,7 +397,10 @@ Return ONLY a JSON object with these exact keys:
 
 def _extract_message_content(response: Any) -> Any:
     try:
-        content = response.choices[0].message.content
+        message = response.choices[0].message
+        content = message.content
+        if not content:
+            content = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
     except (AttributeError, IndexError, TypeError) as exc:
         raise FactCheckError("LLM returned an empty or malformed response.") from exc
     if isinstance(content, list):
@@ -415,6 +418,7 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
     if content is None:
         raise FactCheckError("LLM returned an empty response.")
     text = str(content).strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if not text:
         raise FactCheckError("LLM returned an empty response.")
 
@@ -427,15 +431,24 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
     end = text.rfind("}")
     if start != -1 and end > start:
         candidates.append(text[start : end + 1])
+    arr_start = text.find("[")
+    arr_end = text.rfind("]")
+    if arr_start != -1 and arr_end > arr_start:
+        candidates.append(text[arr_start : arr_end + 1])
 
     for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(parsed, dict):
-            return parsed
+        cleaned = re.sub(r",\s*([}\]])", r"\1", candidate)
+        for attempt in (candidate, cleaned):
+            try:
+                parsed = json.loads(attempt)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"claims": parsed}
 
+    logger.warning("Unparseable LLM JSON preview: %r", text[:300])
     raise FactCheckError(
         "LLM returned a response that was not valid JSON. Try a stronger LLM model "
         "(or lower LLM_BATCH_MAX_CHARS in backend/.env)."
@@ -471,6 +484,9 @@ def _wrap_llm_exception(exc: Exception, config: LLMConfig) -> FactCheckError:
     return FactCheckError(f"LLM request failed: {message or type(exc).__name__}")
 
 
+_JSON_FORMAT_UNSUPPORTED: set[tuple[str, str]] = set()
+
+
 def _chat_json(
     client: OpenAI,
     config: LLMConfig,
@@ -486,15 +502,18 @@ def _chat_json(
     OpenAI reasoning models) before giving up.
     """
 
-    variants: list[dict[str, Any]] = [
-        {
-            "response_format": {"type": "json_object"},
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        },
-        {"temperature": temperature, "max_tokens": max_tokens},
-        {"max_completion_tokens": max_tokens},
-    ]
+    model_key = (config.base_url, config.model)
+    variants: list[dict[str, Any]] = []
+    if model_key not in _JSON_FORMAT_UNSUPPORTED:
+        variants.append(
+            {
+                "response_format": {"type": "json_object"},
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        )
+    variants.append({"temperature": temperature, "max_tokens": max_tokens})
+    variants.append({"max_completion_tokens": max_tokens})
 
     last_error: Exception | None = None
     last_parse_error: FactCheckError | None = None
@@ -522,6 +541,8 @@ def _chat_json(
             status = getattr(exc, "status_code", None)
             if status in {401, 403, 429}:
                 raise _wrap_llm_exception(exc, config) from exc
+            if "response_format" in variant and status == 400:
+                _JSON_FORMAT_UNSUPPORTED.add(model_key)
             if index + 1 < len(variants):
                 logger.info(
                     "LLM request variant %d failed (%s); retrying with a simpler request format.",
@@ -692,10 +713,24 @@ def extract_claims(
                 ),
             },
         ]
-        data = _chat_json(client, config, messages, max_tokens=1800, temperature=0.1)
-        raw_claims = data.get("claims")
-        if not isinstance(raw_claims, list):
-            raise FactCheckError("LLM claim extraction did not return a 'claims' list.")
+        try:
+            data = _chat_json(client, config, messages, max_tokens=1800, temperature=0.1)
+            raw_claims = data.get("claims")
+            if not isinstance(raw_claims, list):
+                raise FactCheckError("LLM claim extraction did not return a 'claims' list.")
+        except FactCheckError as exc:
+            logger.warning("LLM claim extraction failed (%s); falling back to transcript chunks.", exc)
+            raw_claims = [
+                {
+                    "chunk_id": c.chunk_id,
+                    "claim": _truncate(c.text, 240),
+                    "search_query": _truncate(c.text, 140),
+                    "assertion": _truncate(c.text, 240),
+                    "importance": 5,
+                }
+                for c in batch[:per_batch]
+                if len(c.text.split()) >= 6
+            ]
 
         for raw_claim in raw_claims[: per_batch * 2]:
             if not isinstance(raw_claim, dict):
@@ -961,7 +996,7 @@ def verify_claim(
         },
     ]
 
-    data = _chat_json(client, config, messages, max_tokens=1200, temperature=0.0)
+    data = _chat_json(client, config, messages, max_tokens=2000, temperature=0.0)
 
     sufficient = _as_bool(data.get("evidence_sufficient"))
     verdict = _normalize_verdict(data.get("verdict"))
@@ -1207,8 +1242,21 @@ def _verify_claims_sequentially(
         base_delay,
         max_retries,
     )
+    # Parallel ddgs web search across all selected claims before LLM verification.
+    max_workers = max(1, min(len(selected), _env_int("SEARCH_CONCURRENCY", 4)))
+    search_results_by_idx: dict[int, list[dict[str, str]]] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_search_claim_evidence, c): i for i, c in enumerate(selected)}
+        for fut in as_completed(futures):
+            i = futures[fut]
+            try:
+                search_results_by_idx[i] = fut.result()
+            except Exception as exc:
+                logger.warning("Parallel web search failed for claim %d: %s", i, exc)
+                search_results_by_idx[i] = []
+
     for index, claim in enumerate(selected):
-        results = _search_claim_evidence(claim)
+        results = search_results_by_idx.get(index, [])
         trigger: dict[str, Any] | None = None
         if not results:
             logger.info("Skipping claim with no live search results: %r", _truncate(claim.claim, 90))
@@ -1234,7 +1282,8 @@ def _verify_claims_sequentially(
                         time.sleep(wait)
                         attempt += 1
                         continue
-                    raise
+                    logger.warning("Skipping claim %r due to verification error: %s", _truncate(claim.claim, 70), exc)
+                    break
         if trigger is not None:
             triggers.append({"id": f"claim_{len(triggers) + 1}", **trigger})
         if index < len(selected) - 1 and current_delay > 0:
@@ -1410,6 +1459,79 @@ _DEMO_TIMELINE: dict[str, Any] = {
 def get_demo_timeline() -> dict[str, Any]:
     """Return a fresh copy of the three-checkpoint mock timeline (10s, 25s, 42s)."""
     return copy.deepcopy(_DEMO_TIMELINE)
+
+
+def analyze_text_claims(text: str) -> dict[str, Any]:
+    """Extract factual claims from arbitrary text, run parallel web searches, and verify via LLM."""
+    cleaned = _clean_text(text, max_length=12000)
+    if not cleaned:
+        raise FactCheckError("Input text cannot be empty.")
+
+    config = get_llm_config()
+    client = _make_client(config)
+
+    extraction_system = (
+        "You are a fact-checking claim extractor. Extract concrete, verifiable factual claims "
+        "from the user's text. Return JSON: "
+        '{"claims": [{"claim": "...", "assertion": "...", "search_query": "...", "counterevidence_query": "..."}]}. '
+        "Keep at most 8 claims. If there are no verifiable claims, return {\"claims\": []}."
+    )
+    extracted_raw = _chat_json(
+        client=client,
+        config=config,
+        messages=[
+            {"role": "system", "content": extraction_system},
+            {"role": "user", "content": f"Text to analyze:\n{cleaned}"},
+        ],
+        max_tokens=1500,
+        temperature=0.1,
+    )
+    raw_claims = extracted_raw.get("claims") or []
+    claims: list[ExtractedClaim] = []
+    for idx, item in enumerate(raw_claims[:8], start=1):
+        if not isinstance(item, dict):
+            continue
+        claim_text = _clean_text(item.get("claim"), max_length=320)
+        if not claim_text:
+            continue
+        search_query = _clean_text(item.get("search_query") or claim_text, max_length=200)
+        counter_query = _clean_text(item.get("counterevidence_query") or f"{search_query} fact check", max_length=200)
+        assertion = _clean_text(item.get("assertion") or claim_text, max_length=320)
+        claims.append(
+            ExtractedClaim(
+                chunk_id=idx,
+                trigger_sec=0.0,
+                claim=claim_text,
+                search_query=search_query,
+                assertion=assertion,
+                counterevidence_query=counter_query,
+            )
+        )
+
+    if not claims:
+        return {"claims": [], "total_claims": 0}
+
+    # Parallel web search across all extracted claims.
+    max_workers = max(1, min(len(claims), _env_int("SEARCH_CONCURRENCY", 4)))
+    search_results_by_idx: dict[int, list[dict[str, str]]] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_search_claim_evidence, c): i for i, c in enumerate(claims)}
+        for fut in as_completed(futures):
+            i = futures[fut]
+            try:
+                search_results_by_idx[i] = fut.result()
+            except Exception as exc:
+                logger.warning("Parallel search failed for claim %d: %s", i, exc)
+                search_results_by_idx[i] = []
+
+    verified_claims: list[dict[str, Any]] = []
+    for i, claim in enumerate(claims):
+        evidence = search_results_by_idx.get(i, [])
+        verdict_obj = verify_claim(claim, evidence, config=config, client=client)
+        if verdict_obj is not None:
+            verified_claims.append(verdict_obj)
+
+    return {"claims": verified_claims, "total_claims": len(verified_claims)}
 
 
 # ---------------------------------------------------------------------------

@@ -581,6 +581,13 @@
     host.setAttribute("data-doomfilter", "overlay");
     host.setAttribute("role", "presentation");
 
+    var fx = document.createElement("div");
+    fx.className = "doomcheck-lightning-fx";
+    host.appendChild(fx);
+    window.setTimeout(function () {
+      if (fx.parentNode) fx.parentNode.removeChild(fx);
+    }, 2000);
+
     var theme = trigger.verdict === "VERIFIED" ? "verified" : "danger";
     var card = document.createElement("div");
     card.className = "doomfilter-card doomfilter-theme-" + theme;
@@ -588,7 +595,7 @@
     card.setAttribute("aria-modal", "false");
     card.setAttribute(
       "aria-label",
-      "DoomFilter fact check: " + (VERDICT_LABELS[trigger.verdict] || trigger.verdict)
+      "DoomCheck fact check: " + (VERDICT_LABELS[trigger.verdict] || trigger.verdict)
     );
     card.tabIndex = -1;
 

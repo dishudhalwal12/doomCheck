@@ -1,19 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "DoomFilter — Instant Video Fact-Checker",
-  "short_name": "DoomFilter",
+  "name": "DoomCheck — Multimodal Fact & Deepfake Shield",
+  "short_name": "DoomCheck",
   "version": "1.0.0",
-  "description": "Instant timestamped fact checks for YouTube, X, and Instagram — with an auto-pausing overlay and voice readout.",
+  "description": "Dr. Doom themed multimodal fact-checker & deepfake detector for YouTube, X, Instagram, images, and text.",
   "permissions": [
     "activeTab",
+    "contextMenus",
     "scripting",
     "storage"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "host_permissions": [
     "<all_urls>"
   ],
   "action": {
-    "default_title": "DoomFilter — Scan this video",
+    "default_title": "DoomCheck — Scan video, image, or text",
     "default_popup": "popup.html"
   },
   "browser_specific_settings": {

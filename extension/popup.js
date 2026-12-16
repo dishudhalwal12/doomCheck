@@ -1,4 +1,4 @@
-/* DoomFilter popup controller (Manifest V3, Chrome + Firefox). */
+/* DoomCheck popup controller (Manifest V3, Chrome + Firefox). */
 (function () {
   "use strict";
 
@@ -271,6 +271,136 @@
     return Number.isFinite(value) ? " • " + value.toFixed(2) : "";
   }
 
+  function triggerDoomLightning() {
+    var overlay = document.getElementById("doomLightningOverlay");
+    if (!overlay) return;
+    overlay.classList.remove("active");
+    void overlay.offsetWidth;
+    overlay.classList.add("active");
+    window.setTimeout(function () {
+      overlay.classList.remove("active");
+    }, 2000);
+  }
+
+  function renderVerdictReport(timeline) {
+    state.lastTimeline = timeline || null;
+    var panel = document.getElementById("verdictReportPanel");
+    var pill = document.getElementById("verdictSummaryPill");
+    var list = document.getElementById("verdictReportList");
+    if (!panel || !pill || !list) {
+      return;
+    }
+    var triggers = (timeline && Array.isArray(timeline.triggers)) ? timeline.triggers : [];
+    var df = (timeline && timeline.deepfake_analysis) || {};
+    var dfVerdict = String(df.verdict || "").toUpperCase();
+
+    var hasFalse = triggers.some(function (t) { return t.verdict === "FALSE"; });
+    var hasMisleading = triggers.some(function (t) {
+      return t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT";
+    });
+    var hasVerified = triggers.some(function (t) { return t.verdict === "VERIFIED"; });
+    var isDeepfake = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION";
+
+    if (hasFalse || isDeepfake) {
+      pill.textContent = isDeepfake ? "DEEPFAKE / FALSE" : "FALSE CLAIMS";
+      pill.dataset.kind = "danger";
+    } else if (hasMisleading) {
+      pill.textContent = "MISLEADING";
+      pill.dataset.kind = "danger";
+    } else if (hasVerified) {
+      pill.textContent = "VERIFIED TRUE";
+      pill.dataset.kind = "safe";
+    } else {
+      pill.textContent = "NO FLAGGED CLAIMS";
+      pill.dataset.kind = "safe";
+    }
+
+    list.textContent = "";
+    if (!triggers.length) {
+      var empty = document.createElement("div");
+      empty.className = "verdict-item";
+      empty.textContent = "No checkable or misleading claims were flagged in this video.";
+      list.appendChild(empty);
+    } else {
+      var renderTriggerCard = function (t) {
+        var item = document.createElement("div");
+        item.className = "verdict-item";
+
+        var top = document.createElement("div");
+        top.className = "verdict-item-top";
+
+        var tag = document.createElement("span");
+        tag.className = "verdict-item-tag";
+        tag.textContent = String(t.verdict || "INFO").replace(/_/g, " ");
+        if (t.verdict === "FALSE" || t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT") {
+          tag.dataset.kind = "danger";
+        }
+
+        var tm = document.createElement("span");
+        tm.className = "verdict-item-time";
+        var sec = Math.max(0, Math.round(Number(t.trigger_sec || 0)));
+        var mins = Math.floor(sec / 60);
+        var rem = sec % 60;
+        tm.textContent = mins + ":" + (rem < 10 ? "0" : "") + rem;
+
+        top.appendChild(tag);
+        top.appendChild(tm);
+        item.appendChild(top);
+
+        var hl = document.createElement("div");
+        hl.className = "verdict-item-headline";
+        hl.textContent = t.headline || t.claim || "Claim";
+        item.appendChild(hl);
+
+        if (t.explanation) {
+          var exp = document.createElement("div");
+          exp.className = "verdict-item-exp";
+          exp.textContent = t.explanation;
+          item.appendChild(exp);
+        }
+
+        if (Array.isArray(t.sources) && t.sources.length) {
+          var srcs = document.createElement("div");
+          srcs.className = "verdict-item-sources";
+          t.sources.slice(0, 2).forEach(function (s) {
+            if (s && s.url) {
+              var a = document.createElement("a");
+              a.href = s.url;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              a.textContent = "SOURCE OF TRUTH: " + (s.title || s.url);
+              srcs.appendChild(a);
+            }
+          });
+          if (srcs.childNodes.length) {
+            item.appendChild(srcs);
+          }
+        }
+        return item;
+      };
+
+      var initialCount = 2;
+      triggers.slice(0, initialCount).forEach(function (t) {
+        list.appendChild(renderTriggerCard(t));
+      });
+
+      if (triggers.length > initialCount) {
+        var moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "verdict-load-more";
+        moreBtn.textContent = "Load More (" + (triggers.length - initialCount) + ") · Swipe to View All";
+        moreBtn.addEventListener("click", function () {
+          moreBtn.remove();
+          triggers.slice(initialCount).forEach(function (t) {
+            list.appendChild(renderTriggerCard(t));
+          });
+        });
+        list.appendChild(moreBtn);
+      }
+    }
+    panel.hidden = false;
+  }
+
   function renderForensics(analysis) {
     if (!els.forensicsPanel) {
       return;
@@ -279,6 +409,7 @@
       resetForensics();
       return;
     }
+    triggerDoomLightning();
     var status = String(analysis.status || "").toUpperCase();
     var verdict = String(analysis.verdict || "").toUpperCase();
     var lipStatus = String(analysis.lip_sync_status || "").toUpperCase();
@@ -293,7 +424,10 @@
     var stateText = verdict && verdict !== "UNKNOWN" ? verdict.replace(/_/g, " ") : status || "NOT RUN";
     els.forensicsState.textContent = stateText;
 
-    if (verdict === "NO_FACE_DETECTED") {
+    if (status === "FAILED" || status === "SKIPPED" || verdict === "UNKNOWN") {
+      els.faceIntegrityValue.textContent = "—";
+      els.faceIntegrityValue.dataset.kind = "unknown";
+    } else if (verdict === "NO_FACE_DETECTED") {
       els.faceIntegrityValue.textContent = "NO FACE";
       els.faceIntegrityValue.dataset.kind = "unknown";
     } else if (Number.isFinite(score)) {
@@ -334,7 +468,7 @@
     els.scanBtn.title = info.scanSupported
       ? state.busy
         ? "Working…"
-        : "Scan this video and arm fact-check checkpoints"
+        : "Scan this artifact for misinformation and deepfakes"
       : info.detail;
     els.demoBtn.title = info.demoSupported
       ? state.busy
@@ -352,7 +486,7 @@
     els.demoBtn.classList.toggle("is-busy", demoing);
     els.scanBtn.setAttribute("aria-busy", scanning ? "true" : "false");
     els.demoBtn.setAttribute("aria-busy", demoing ? "true" : "false");
-    els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan This Video";
+    els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan the Artifact";
     els.demoBtnLabel.textContent = demoing ? "Arming demo…" : "Test Demo Overlay";
     syncControls();
   }
@@ -386,7 +520,7 @@
       return message;
     }
     if (/Failed to fetch|NetworkError|Load failed/i.test(message)) {
-      return "Can't reach the DoomFilter backend. Start it with: cd backend && python main.py";
+      return "Can't reach the DoomCheck backend. Start it with: cd backend && python main.py";
     }
     return message;
   }
@@ -423,7 +557,7 @@
           }
           throw new RequestError("Cancelled.", "aborted");
         }
-        throw new RequestError("Can't reach the DoomFilter backend. Start it with: cd backend && python main.py", "offline");
+        throw new RequestError("Can't reach the DoomCheck backend. Start it with: cd backend && python main.py", "offline");
       }
 
       var text = "";
@@ -480,7 +614,7 @@
         throw new RequestError("Cancelled.", "aborted");
       }
       throw new RequestError(
-        "The request to the DoomFilter backend failed: " + (error && error.message ? error.message : "unknown error"),
+        "The request to the DoomCheck backend failed: " + (error && error.message ? error.message : "unknown error"),
         "network"
       );
     } finally {
@@ -542,7 +676,7 @@
       throw new RequestError("The overlay script did not respond. Reload the page and try again. (" + message + ")", "arm");
     }
     if (!response || !response.ok) {
-      throw new RequestError(response && response.error ? response.error : "DoomFilter could not arm this page.", "arm");
+      throw new RequestError(response && response.error ? response.error : "DoomCheck could not arm this page.", "arm");
     }
     return response;
   }
@@ -928,33 +1062,21 @@
         throw new RequestError("Backend returned an unexpected timeline.", "bad_response");
       }
       renderForensics(timeline.deepfake_analysis);
+      renderVerdictReport(timeline);
 
       clearStatusTimers();
-      setStatus("loading", "Arming checkpoints...", "Attaching DoomFilter to the video player.");
-      var arm = await armTab(tabId, timeline, false);
-      if (seq !== state.actionSeq) {
-        return;
-      }
-
-      var count = Number.isFinite(Number(arm.checkpoints)) ? Number(arm.checkpoints) : timeline.triggers.length;
-      var first = firstTriggerSec(timeline);
+      var count = timeline.triggers.length;
       if (count <= 0) {
         setStatus(
           "success",
-          "Armed: 0 checkpoints ready",
-          "No checkable factual claims were found in this video, so playback will not be interrupted."
-        );
-      } else if (!arm.videoFound) {
-        setStatus(
-          "success",
-          "Armed: " + count + " checkpoints ready",
-          "No video detected yet. Start a video on this page; DoomFilter attaches automatically once one appears."
+          "Scan complete · No flagged claims",
+          "No false or misleading claims were found in this video."
         );
       } else {
         setStatus(
           "success",
-          "Armed: " + count + " checkpoints ready",
-          "Close this popup and keep watching." + (first !== null ? " First checkpoint at " + formatTime(first) + "." : "")
+          "Scan complete · " + count + " claim(s) checked",
+          "See the Final Conclusion & Sources below."
         );
       }
     } catch (error) {
@@ -998,13 +1120,14 @@
         throw new RequestError("Demo timeline is malformed.", "bad_response");
       }
 
-      setStatus("loading", "Arming checkpoints...", "Attaching DoomFilter to the current video and cueing the demo.");
+      setStatus("loading", "Arming checkpoints...", "Attaching DoomCheck to the current video and cueing the demo.");
       var arm = await armTab(tabId, timeline, true);
       if (seq !== state.actionSeq) {
         return;
       }
 
       renderForensics(timeline.deepfake_analysis);
+      renderVerdictReport(timeline);
       var count = Number.isFinite(Number(arm.checkpoints)) ? Number(arm.checkpoints) : timeline.triggers.length;
       if (arm.videoFound) {
         setStatus(
@@ -1016,7 +1139,7 @@
         setStatus(
           "success",
           "Demo armed: " + count + " checkpoints ready",
-          "No video detected yet. Start a video on this page; DoomFilter attaches automatically and cues the demo."
+          "No video detected yet. Start a video on this page; DoomCheck attaches automatically and cues the demo."
         );
       }
     } catch (error) {
@@ -1116,6 +1239,25 @@
       updateSettingInStorage(enabled);
     });
 
+    var floatBtn = document.getElementById("floatBtn");
+    if (floatBtn) {
+      floatBtn.addEventListener("click", async function () {
+        if (!state.activeTab || !state.activeTab.id || !ext.scripting) {
+          return;
+        }
+        try {
+          await ext.scripting.executeScript({
+            target: { tabId: state.activeTab.id },
+            func: mountDraggableDoomWidget,
+            args: [state.lastTimeline || { triggers: [], deepfake_analysis: {} }],
+          });
+          window.close();
+        } catch (err) {
+          setStatus("error", "Cannot float here", "Open a normal webpage tab to float DoomCheck.");
+        }
+      });
+    }
+
     if (ext.tabs && ext.tabs.onActivated) {
       ext.tabs.onActivated.addListener(function () {
         refreshActiveTab();
@@ -1141,6 +1283,185 @@
         }
       });
     }
+  }
+
+  function mountDraggableDoomWidget(timeline) {
+    var old = document.getElementById("doomcheck-floating-widget");
+    if (old) old.remove();
+
+    var box = document.createElement("div");
+    box.id = "doomcheck-floating-widget";
+    Object.assign(box.style, {
+      position: "fixed",
+      top: "24px",
+      right: "24px",
+      width: "360px",
+      zIndex: "2147483647",
+      background: "#030504",
+      color: "#e8efe6",
+      border: "1px solid rgba(57, 255, 20, 0.48)",
+      borderRadius: "14px",
+      boxShadow: "0 0 32px rgba(57, 255, 20, 0.25), 0 18px 42px rgba(0, 0, 0, 0.75)",
+      fontFamily: "system-ui, -apple-system, sans-serif",
+      fontSize: "12.5px",
+      lineHeight: "1.45",
+      overflow: "visible",
+    });
+
+    // 2s Dr. Doom green lightning flash
+    var fx = document.createElement("div");
+    Object.assign(fx.style, {
+      position: "absolute",
+      inset: "0",
+      borderRadius: "14px",
+      pointerEvents: "none",
+      background: "radial-gradient(circle at 50% 35%, rgba(57, 255, 20, 0.34), rgba(3, 5, 4, 0.85) 75%)",
+      transition: "opacity 0.6s ease-out",
+      opacity: "1",
+      zIndex: "2",
+    });
+    box.appendChild(fx);
+    setTimeout(function () {
+      fx.style.opacity = "0";
+      setTimeout(function () { if (fx.parentNode) fx.remove(); }, 650);
+    }, 1400);
+
+    // Draggable header bar (Google-Meet-style portable handle)
+    var head = document.createElement("div");
+    Object.assign(head.style, {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      padding: "10px 14px",
+      background: "#070b07",
+      borderBottom: "1px solid rgba(57, 255, 20, 0.22)",
+      borderRadius: "14px 14px 0 0",
+      cursor: "move",
+      userSelect: "none",
+    });
+
+    var title = document.createElement("strong");
+    title.textContent = "DOOMCHECK · PORTABLE SHIELD (DRAG ME)";
+    title.style.color = "#39ff14";
+    title.style.fontSize = "11px";
+    title.style.letterSpacing = "0.08em";
+
+    var closeBtn = document.createElement("button");
+    closeBtn.textContent = "×";
+    Object.assign(closeBtn.style, {
+      background: "transparent",
+      border: "none",
+      color: "#8f9d8e",
+      fontSize: "18px",
+      cursor: "pointer",
+      lineHeight: "1",
+    });
+    closeBtn.onclick = function () { box.remove(); };
+
+    head.appendChild(title);
+    head.appendChild(closeBtn);
+    box.appendChild(head);
+
+    var body = document.createElement("div");
+    Object.assign(body.style, {
+      padding: "12px 14px",
+      display: "flex",
+      flexDirection: "column",
+      gap: "8px",
+    });
+
+    var triggers = (timeline && Array.isArray(timeline.triggers)) ? timeline.triggers : [];
+    var df = (timeline && timeline.deepfake_analysis) || {};
+    var dfStatus = String(df.status || "NOT RUN").toUpperCase();
+    var dfVerdict = String(df.verdict || "UNKNOWN").toUpperCase();
+    var scoreStr = (typeof df.deepfake_score === "number" && dfStatus === "COMPLETED")
+      ? Math.round(df.deepfake_score * 100) + "%"
+      : "—";
+
+    var dfRow = document.createElement("div");
+    dfRow.textContent = "Deepfake Forensics: " + dfVerdict + " (" + scoreStr + ")";
+    dfRow.style.color = "#b7ffb0";
+    dfRow.style.fontWeight = "600";
+    body.appendChild(dfRow);
+
+    if (!triggers.length) {
+      var none = document.createElement("div");
+      none.textContent = "No false or misleading claims flagged.";
+      none.style.color = "#8f9d8e";
+      body.appendChild(none);
+    } else {
+      triggers.forEach(function (t) {
+        var card = document.createElement("div");
+        Object.assign(card.style, {
+          padding: "8px 10px",
+          borderRadius: "8px",
+          background: "#070b07",
+          border: "1px solid rgba(57, 255, 20, 0.18)",
+        });
+        var tag = document.createElement("div");
+        tag.textContent = "[" + String(t.verdict || "INFO") + "] " + (t.headline || "");
+        tag.style.fontWeight = "700";
+        tag.style.color = (t.verdict === "VERIFIED") ? "#39ff14" : "#ff6b6b";
+        card.appendChild(tag);
+
+        if (t.explanation) {
+          var exp = document.createElement("div");
+          exp.textContent = t.explanation;
+          exp.style.color = "#e8efe6";
+          exp.style.marginTop = "3px";
+          card.appendChild(exp);
+        }
+        if (Array.isArray(t.sources) && t.sources.length && t.sources[0] && t.sources[0].url) {
+          var srcLink = document.createElement("a");
+          srcLink.href = t.sources[0].url;
+          srcLink.target = "_blank";
+          srcLink.rel = "noopener noreferrer";
+          srcLink.textContent = "SOURCE OF TRUTH: " + (t.sources[0].title || t.sources[0].url);
+          Object.assign(srcLink.style, {
+            display: "inline-block",
+            marginTop: "6px",
+            padding: "5px 8px",
+            borderRadius: "6px",
+            background: "rgba(57, 255, 20, 0.14)",
+            border: "1px solid rgba(57, 255, 20, 0.45)",
+            color: "#39ff14",
+            fontSize: "12.5px",
+            fontWeight: "700",
+            textDecoration: "none",
+          });
+          card.appendChild(srcLink);
+        }
+        body.appendChild(card);
+      });
+    }
+    box.appendChild(body);
+    document.body.appendChild(box);
+
+    // Drag anywhere on screen (left, right, top, bottom)
+    var dragging = false;
+    var offsetX = 0;
+    var offsetY = 0;
+    head.addEventListener("mousedown", function (e) {
+      if (e.target === closeBtn) return;
+      dragging = true;
+      var rect = box.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      box.style.right = "auto";
+      box.style.bottom = "auto";
+      box.style.left = rect.left + "px";
+      box.style.top = rect.top + "px";
+    });
+    document.addEventListener("mousemove", function (e) {
+      if (!dragging) return;
+      var x = Math.max(8, Math.min(window.innerWidth - box.offsetWidth - 8, e.clientX - offsetX));
+      var y = Math.max(8, Math.min(window.innerHeight - 48, e.clientY - offsetY));
+      box.style.left = x + "px";
+      box.style.top = y + "px";
+    });
+    document.addEventListener("mouseup", function () {
+      dragging = false;
+    });
   }
 
   async function init() {

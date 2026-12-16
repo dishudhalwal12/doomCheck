@@ -1,17 +1,17 @@
-/* DoomFilter popup — deep-black glass UI. Palette is strictly off-white,
-   crimson (#E11D48), emerald (#10B981), and neutral dark grays. No orange. */
+/* DoomCheck popup — Dr. Doom green & obsidian-black UI inspired by
+   doomsnight.gdgnsec.xyz (#030504, #070b07, #39ff14, #1c8a0a). */
 
 :root {
   color-scheme: dark;
-  --df-bg: #0B0B0D;
-  --df-text: #F5F5F7;
-  --df-muted: rgba(245, 245, 247, 0.6);
-  --df-dim: rgba(245, 245, 247, 0.42);
-  --df-line: rgba(245, 245, 247, 0.11);
-  --df-crimson: #E11D48;
-  --df-crimson-bright: #F43F5E;
-  --df-crimson-deep: #BE123C;
-  --df-emerald: #10B981;
+  --df-bg: #030504;
+  --df-text: #e8efe6;
+  --df-muted: #8f9d8e;
+  --df-dim: #6f7d6e;
+  --df-line: rgba(57, 255, 20, 0.18);
+  --df-crimson: #39ff14;
+  --df-crimson-bright: #b7ffb0;
+  --df-crimson-deep: #1c8a0a;
+  --df-emerald: #39ff14;
 }
 
 * {
@@ -23,6 +23,13 @@ body {
   margin: 0;
   padding: 0;
   background: var(--df-bg);
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar {
+  display: none;
 }
 
 body {
@@ -38,7 +45,7 @@ body {
   overflow-x: hidden;
 }
 
-/* Subtle crimson/emerald ambient glow on deep black. Strictly no orange. */
+/* Subtle Latverian neon-green ambient glow on obsidian black. */
 body::before {
   content: "";
   position: fixed;
@@ -46,9 +53,9 @@ body::before {
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(115% 62% at 100% 0%, rgba(225, 29, 72, 0.22) 0%, rgba(225, 29, 72, 0) 58%),
-    radial-gradient(85% 48% at 0% 100%, rgba(16, 185, 129, 0.07) 0%, rgba(16, 185, 129, 0) 62%),
-    #0B0B0D;
+    radial-gradient(115% 62% at 100% 0%, rgba(57, 255, 20, 0.18) 0%, rgba(57, 255, 20, 0) 58%),
+    radial-gradient(85% 48% at 0% 100%, rgba(28, 138, 10, 0.16) 0%, rgba(28, 138, 10, 0) 62%),
+    #030504;
 }
 
 button,
@@ -666,4 +673,182 @@ input {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+
+/* High-contrast dark ink on neon green primary CTA */
+.btn-primary {
+  color: #030504 !important;
+  font-weight: 700 !important;
+  box-shadow: 0 0 18px rgba(57, 255, 20, 0.25);
+}
+
+/* 2-second Dr. Doom green lightning overlay on response */
+.doom-lightning-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 35%, rgba(57, 255, 20, 0.28), rgba(3, 5, 4, 0.88) 72%);
+}
+
+.doom-lightning-overlay.active {
+  animation: doom-lightning-flash 2s ease-out forwards;
+}
+
+.doom-lightning-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 0 10px #39ff14) drop-shadow(0 0 22px #1c8a0a);
+}
+
+.doom-lightning-badge {
+  position: relative;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(3, 5, 4, 0.92);
+  border: 1px solid #39ff14;
+  color: #39ff14;
+  font-family: "Space Mono", ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  box-shadow: 0 0 24px rgba(57, 255, 20, 0.45);
+}
+
+@keyframes doom-lightning-flash {
+  0% { opacity: 0; }
+  8% { opacity: 1; }
+  16% { opacity: 0.35; }
+  26% { opacity: 1; }
+  45% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+
+
+/* Unified Final Conclusion & Report inside the green DoomCheck popup */
+.verdict-report-panel {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #070b07;
+  border: 1px solid rgba(57, 255, 20, 0.28);
+  box-shadow: 0 0 20px rgba(57, 255, 20, 0.08);
+}
+
+.verdict-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.verdict-summary-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid rgba(57, 255, 20, 0.4);
+  background: rgba(57, 255, 20, 0.12);
+  color: #39ff14;
+}
+
+.verdict-summary-pill[data-kind="danger"] {
+  border-color: rgba(255, 59, 48, 0.55);
+  background: rgba(255, 59, 48, 0.15);
+  color: #ff6b6b;
+}
+
+.verdict-report-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.verdict-item {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(3, 5, 4, 0.85);
+  border: 1px solid rgba(57, 255, 20, 0.16);
+}
+
+.verdict-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.verdict-item-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: #39ff14;
+}
+
+.verdict-item-tag[data-kind="danger"] {
+  color: #ff6b6b;
+}
+
+.verdict-item-time {
+  font-size: 10px;
+  color: #6f7d6e;
+  font-family: ui-monospace, monospace;
+}
+
+.verdict-item-headline {
+  font-size: 12px;
+  font-weight: 700;
+  color: #e8efe6;
+  margin-bottom: 3px;
+}
+
+.verdict-item-exp {
+  font-size: 11.5px;
+  color: #aab6a8;
+  line-height: 1.4;
+}
+
+.verdict-item-sources {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.verdict-item-sources a {
+  display: inline-block;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(57, 255, 20, 0.14);
+  border: 1px solid rgba(57, 255, 20, 0.45);
+  font-size: 13px;
+  font-weight: 700;
+  color: #39ff14;
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.verdict-load-more {
+  margin-top: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(57, 255, 20, 0.1);
+  border: 1px dashed rgba(57, 255, 20, 0.45);
+  color: #b7ffb0;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
 }

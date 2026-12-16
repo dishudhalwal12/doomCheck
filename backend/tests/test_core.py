@@ -318,3 +318,56 @@ def test_api_health_demo_and_cache_migration():
     assert migrated.status_code == 200
     assert migrated.json()["deepfake_analysis"]["status"] == "SKIPPED"
     assert migrated.json()["deepfake_status"] == "SKIPPED"
+
+
+def test_analyze_text_endpoint(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "ensure_llm_configured", lambda: None)
+    monkeypatch.setattr(
+        main,
+        "analyze_text_claims",
+        lambda text: {
+            "claims": [
+                {
+                    "id": "claim_1",
+                    "verdict": "VERIFIED",
+                    "claim": text,
+                    "explanation": "Confirmed by web search.",
+                    "sources": [{"title": "Example", "url": "https://example.com"}],
+                }
+            ],
+            "total_claims": 1,
+        },
+    )
+    client = TestClient(main.app)
+    resp = client.post("/analyze-text", json={"text": "Today is 16 December."})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total_claims"] == 1
+    assert data["claims"][0]["verdict"] == "VERIFIED"
+
+
+def test_analyze_image_endpoint(monkeypatch):
+    import base64
+
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        main,
+        "analyze_image_bytes",
+        lambda raw: {
+            "status": "COMPLETED",
+            "verdict": "AUTHENTIC",
+            "deepfake_score": 0.12,
+            "visual_vit_prob": 0.10,
+            "fft_artifact_score": 0.14,
+        },
+    )
+    client = TestClient(main.app)
+    b64 = base64.b64encode(b"fake-image-bytes").decode("ascii")
+    resp = client.post("/analyze-image", json={"image_base64": b64})
+    assert resp.status_code == 200
+    assert resp.json()["deepfake_analysis"]["verdict"] == "AUTHENTIC"

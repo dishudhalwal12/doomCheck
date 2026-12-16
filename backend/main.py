@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import Literal
 
@@ -28,11 +29,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 try:  # Running as a package: uvicorn backend.main:app
     from .cache_db import get_cached_timeline, init_db, save_timeline
+    from .deepfake_service import (
+        analyze_image_bytes,
+        analyze_image_url,
+        build_deepfake_trigger,
+    )
     from .deepfake_service import analyze_video as analyze_deepfake_video
-    from .deepfake_service import build_deepfake_trigger
     from .factcheck_service import (
         FactCheckConfigError,
         FactCheckError,
+        analyze_text_claims,
         build_timeline,
         ensure_llm_configured,
         get_demo_timeline,
@@ -47,11 +53,16 @@ try:  # Running as a package: uvicorn backend.main:app
     )
 except ImportError:  # Running from inside backend/: uvicorn main:app / python main.py
     from cache_db import get_cached_timeline, init_db, save_timeline
+    from deepfake_service import (
+        analyze_image_bytes,
+        analyze_image_url,
+        build_deepfake_trigger,
+    )
     from deepfake_service import analyze_video as analyze_deepfake_video
-    from deepfake_service import build_deepfake_trigger
     from factcheck_service import (
         FactCheckConfigError,
         FactCheckError,
+        analyze_text_claims,
         build_timeline,
         ensure_llm_configured,
         get_demo_timeline,
@@ -64,6 +75,23 @@ except ImportError:  # Running from inside backend/: uvicorn main:app / python m
         fetch_transcript,
         sanitize_transcript_segments,
     )
+
+def _ensure_ffmpeg_on_path() -> None:
+    """If ffmpeg is not on PATH (e.g. fresh winget install), locate it and prepend to PATH."""
+    if shutil.which("ffmpeg"):
+        return
+    local_app_data = os.getenv("LOCALAPPDATA")
+    if not local_app_data:
+        return
+    winget_root = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
+    if not winget_root.is_dir():
+        return
+    for candidate in winget_root.rglob("ffmpeg.exe"):
+        os.environ["PATH"] = f"{candidate.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+        break
+
+
+_ensure_ffmpeg_on_path()
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -233,7 +261,7 @@ def analyze(payload: AnalyzeRequest) -> dict:
     # 1. Local cache first: an already-analyzed URL returns immediately, with no
     # LLM key check, transcript fetch, or live web work.
     cached = get_cached_timeline(url)
-    if cached is not None:
+    if cached is not None and cached.get("deepfake_status") != "FAILED":
         logger.info("Cache hit for %s", url)
         return cached
 
@@ -263,17 +291,28 @@ def analyze(payload: AnalyzeRequest) -> dict:
                 if trusted_hint
                 else fetch_transcript(url)
             )
-        except TranscriptUnavailableError:
+            try:
+                timeline = build_timeline(url, segments)
+            except FactCheckConfigError:
+                raise
+            except FactCheckError as exc:
+                logger.warning("Fact-check failed for %s (%s); continuing with deepfake forensics.", url, exc)
+                timeline = {"url": url, "deepfake_status": "PENDING_V2", "triggers": []}
+        except TranscriptUnavailableError as exc:
             if len(live_hint) >= 3:
                 logger.info(
                     "Using %d extension live-caption segment(s) for %s after backend transcript paths failed.",
                     len(live_hint),
                     url,
                 )
-                segments = live_hint
+                timeline = build_timeline(url, live_hint)
             else:
-                raise
-        timeline = build_timeline(url, segments)
+                logger.info(
+                    "Transcript unavailable for %s (%s); continuing with deepfake forensics only.",
+                    url,
+                    exc,
+                )
+                timeline = {"url": url, "deepfake_status": "PENDING_V2", "triggers": []}
 
         # V2: claim-guided deepfake & lip-sync forensics on the timeline.
         # Fail-soft: forensics problems never discard the fact-check timeline.
@@ -326,6 +365,47 @@ def analyze(payload: AnalyzeRequest) -> dict:
         logger.exception("Could not cache timeline for %s", url)
 
     return timeline
+
+
+class AnalyzeTextRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=12000)
+
+
+class AnalyzeImageRequest(BaseModel):
+    image_url: str | None = None
+    image_base64: str | None = None
+
+
+@app.post("/analyze-text")
+def analyze_text_endpoint(payload: AnalyzeTextRequest) -> dict:
+    """Extract claims from arbitrary text, run parallel web search, and verify via LLM."""
+    try:
+        ensure_llm_configured()
+        return analyze_text_claims(payload.text)
+    except FactCheckConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except FactCheckError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:  # pragma: no cover
+        logger.exception("Unexpected error in /analyze-text")
+        raise HTTPException(status_code=500, detail="Text fact-check failed.") from exc
+
+
+@app.post("/analyze-image")
+def analyze_image_endpoint(payload: AnalyzeImageRequest) -> dict:
+    """Analyze a standalone image URL or base64 payload for AI-generated / deepfake artifacts."""
+    if payload.image_base64:
+        import base64
+
+        raw = payload.image_base64.split(",")[-1]
+        try:
+            image_bytes = base64.b64decode(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid base64 image data.") from exc
+        return {"deepfake_analysis": analyze_image_bytes(image_bytes)}
+    if payload.image_url:
+        return {"deepfake_analysis": analyze_image_url(payload.image_url)}
+    raise HTTPException(status_code=400, detail="Provide either image_url or image_base64.")
 
 
 if __name__ == "__main__":

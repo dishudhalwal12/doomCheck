@@ -5,6 +5,17 @@ services:
       dockerfile: Dockerfile
     env_file:
       - ./backend/.env
+    environment:
+      - HF_HOME=/app/models/huggingface
+      - DEEPFAKE_MODEL_CACHE_DIR=/app/models/deepfake
+      - DOOMFILTER_DB_PATH=/app/data/doomfilter.db
+    volumes:
+      - doomfilter_models:/app/models
+      - doomfilter_data:/app/data
     ports:
       - "8000:8000"
     restart: unless-stopped
+
+volumes:
+  doomfilter_models:
+  doomfilter_data:

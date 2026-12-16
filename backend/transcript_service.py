@@ -749,7 +749,9 @@ def _friendly_youtube_error(exc: Exception) -> str:
 def _transcribe_media_url(url: str) -> list[TranscriptSegment]:
     """Download low-bitrate audio with yt-dlp and transcribe it with faster-whisper."""
 
-    with tempfile.TemporaryDirectory(prefix="doomfilter_audio_") as tmp_dir:
+    tmp_base = Path(__file__).resolve().with_name("tmp_downloads")
+    tmp_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="doomfilter_audio_", dir=str(tmp_base)) as tmp_dir:
         audio_path = _download_audio(url, tmp_dir)
         try:
             segments = _transcribe_audio(audio_path)

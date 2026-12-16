@@ -5,11 +5,11 @@
 
 .doomfilter-overlay-host {
   all: initial;
-  --df-bg: #0B0B0D;
-  --df-text: #F5F5F7;
-  --df-muted: rgba(245, 245, 247, 0.68);
-  --df-dim: rgba(245, 245, 247, 0.44);
-  --df-line: rgba(245, 245, 247, 0.13);
+  --df-bg: #030504;
+  --df-text: #e8efe6;
+  --df-muted: #8f9d8e;
+  --df-dim: #6f7d6e;
+  --df-line: rgba(57, 255, 20, 0.22);
 
   position: fixed !important;
   z-index: 2147483647 !important;
@@ -49,21 +49,21 @@
 /* Theme tokens ------------------------------------------------------------- */
 
 .doomfilter-theme-danger {
-  --df-accent: #E11D48;
-  --df-accent-rgb: 225, 29, 72;
-  --df-accent-soft: rgba(225, 29, 72, 0.14);
-  --df-accent-border: rgba(225, 29, 72, 0.46);
-  --df-accent-ink: #E11D48;
-  --df-on-accent: #FFFFFF;
+  --df-accent: #39ff14;
+  --df-accent-rgb: 57, 255, 20;
+  --df-accent-soft: rgba(57, 255, 20, 0.14);
+  --df-accent-border: rgba(57, 255, 20, 0.48);
+  --df-accent-ink: #ff6b6b;
+  --df-on-accent: #030504;
 }
 
 .doomfilter-theme-verified {
-  --df-accent: #10B981;
-  --df-accent-rgb: 16, 185, 129;
-  --df-accent-soft: rgba(16, 185, 129, 0.13);
-  --df-accent-border: rgba(16, 185, 129, 0.44);
-  --df-accent-ink: #10B981;
-  --df-on-accent: #04130D;
+  --df-accent: #39ff14;
+  --df-accent-rgb: 57, 255, 20;
+  --df-accent-soft: rgba(57, 255, 20, 0.14);
+  --df-accent-border: rgba(57, 255, 20, 0.48);
+  --df-accent-ink: #39ff14;
+  --df-on-accent: #030504;
 }
 
 /* Glass card --------------------------------------------------------------- */
@@ -666,4 +666,23 @@
   .doomfilter-source {
     transition: none !important;
   }
+}
+
+
+/* 2-second Dr. Doom green lightning flash on video checkpoint */
+.doomcheck-lightning-fx {
+  position: absolute !important;
+  inset: 0 !important;
+  z-index: 2 !important;
+  pointer-events: none !important;
+  background: radial-gradient(circle at 50% 40%, rgba(57, 255, 20, 0.32), rgba(3, 5, 4, 0.75) 75%) !important;
+  animation: doomcheck-lightning-overlay 2s ease-out forwards !important;
+}
+
+@keyframes doomcheck-lightning-overlay {
+  0% { opacity: 0; }
+  10% { opacity: 1; }
+  20% { opacity: 0.35; }
+  32% { opacity: 0.95; }
+  100% { opacity: 0; }
 }
