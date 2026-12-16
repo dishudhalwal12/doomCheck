@@ -287,9 +287,9 @@ def fetch_transcript_with_source(
             _log_caption_density(url, "captions", primary_metrics)
             if not _is_sparse_caption_track(primary_metrics):
                 return primary_segments, "captions"
-            # Sparse first track: inspect other en/hi tracks (plus the
-            # any-language listing) and keep whichever carries the most
-            # speech per minute instead of truncating the scan.
+            # Sparse first track: inspect other en/hi tracks only (never an
+            # auto-translated any-language track, however dense) and keep
+            # whichever carries the most speech per minute.
             logger.info(
                 "Sparse captions for %s (words_per_min=%.1f, max_gap_sec=%.1f); inspecting other caption tracks.",
                 url,
@@ -310,15 +310,7 @@ def fetch_transcript_with_source(
                 if alt_segments:
                     alt_metrics = _caption_density(alt_segments)
                     _log_caption_density(url, f"captions_{language}", alt_metrics)
-                    candidates.append(("captions_any_language", alt_segments, alt_metrics))
-            try:
-                any_segments = _fetch_youtube_captions_any_language(video_id)
-                if any_segments:
-                    any_metrics = _caption_density(any_segments)
-                    _log_caption_density(url, "captions_any_language", any_metrics)
-                    candidates.append(("captions_any_language", any_segments, any_metrics))
-            except Exception as exc:  # noqa: BLE001 - listing is best-effort here
-                logger.info("Any-language caption listing unavailable for %s (%s).", video_id, exc)
+                    candidates.append((f"captions_{language}", alt_segments, alt_metrics))
             best_kind, best_segments, best_metrics = max(
                 candidates, key=lambda item: float(item[2].get("words_per_min") or 0.0)
             )

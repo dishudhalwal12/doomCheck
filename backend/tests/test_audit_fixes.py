@@ -1293,7 +1293,7 @@ def test_caption_density_picks_denser_track(monkeypatch):
 
     monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", unavailable)
     segments, kind = ts.fetch_transcript_with_source(_watch(_uid()))
-    assert kind == "captions_any_language"
+    assert kind == "captions_hi"
     assert ts._caption_density(segments)["words_per_min"] >= 55.0
 
 

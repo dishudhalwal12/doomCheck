@@ -395,7 +395,7 @@ Rules:
 - Include sweeping historical/comparative claims when the assertion can state the scope, period, and population actually spoken; skip undefined slogans with nothing checkable behind them ("best ever", "everyone knows").
 - Skip pure opinions, predictions, jokes, greetings, sponsorships, personal anecdotes, calls to action, applause/music cues, and filler with no factual, historical, or attributed content.
 - Prioritise surprising, viral, politically consequential, or context-sensitive claims, especially quotes that may be cropped, old, or attributed to the wrong person.
-- "claim" must be a SHORT near-verbatim quote (max 30 words) taken from ONE chunk. Never invent or merge facts.
+- "claim" must be a SHORT near-verbatim quote (max 30 words) taken from ONE chunk. Never invent or merge facts. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER translate or output Arabic, Urdu, or any script not present in the source transcript.
 - For quotes, preserve the exact wording and include any attribution spoken in the chunk.
 - "assertion" is a precise paraphrase of the testable proposition, including speaker/date/scope/denominator when spoken; never strengthen hedges or drop qualifiers.
 - "specific_detail" is descriptive: the exact number/name/date/event/quote fragment or central topic sources should contain. It may simply name the person/event/place/topic of the assertion when there is no number; fill it with the best available anchor instead of dropping the claim.
@@ -436,7 +436,7 @@ When evidence is sufficient, return:
 - "counterevidence_assessment": brief note on what counterevidence results showed, or "none found" if none were relevant.
 - "confidence": number 0.0-1.0 reflecting evidence strength for the chosen verdict.
 - "voice_script": 1-2 short spoken sentences for text-to-speech, at most 18 words, starting with the core finding. No markdown, URLs, or emoji.
-- "headline", "explanation", and "voice_script" must all be crisp plain English even when the claim was spoken in Hindi or Hinglish, so Chrome's default speechSynthesis voice reads them cleanly.
+- "headline", "explanation", and "voice_script" must all be crisp plain English even when the claim was spoken in Hindi or Hinglish, so Chrome's default speechSynthesis voice reads them cleanly. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER translate or output Arabic, Urdu, or any script not present in the source transcript.
 - "source_indexes": a list of 1-based indexes of the supplied results that directly support your verdict (choose the 1-2 best).
 
 Return ONLY a JSON object with these exact keys:
@@ -919,6 +919,17 @@ def extract_claims(
             )
             if len(assertion) > 380:
                 assertion = _truncate(assertion, 380)
+
+            # Script-drift guard: an Arabic-script claim on a chunk with no
+            # Arabic script is replaced by the clean assertion before it can
+            # pollute dedupe keys, search queries, or the rendered trigger.
+            guarded_claim = _guard_claim_script(claim_text, chunk.text, assertion)
+            if guarded_claim != claim_text:
+                if search_query == claim_text:
+                    search_query = _truncate(guarded_claim, 200)
+                claim_text = guarded_claim
+                if len(claim_text) > 280:
+                    claim_text = _truncate(claim_text, 280)
 
             specific_detail = (
                 _clean_text(raw_claim.get("specific_detail"), 320)
@@ -1609,7 +1620,7 @@ def _trigger_from_verdict_data(
         "verdict": verdict,
         "sticker": VERDICT_TO_STICKER[verdict],
         "headline": headline,
-        "claim": claim.claim,
+        "claim": _guard_claim_script(claim.claim, claim.context, claim.assertion),
         "explanation": explanation,
         "voice_script": voice_script,
         "sources": sources,
@@ -2439,7 +2450,9 @@ def analyze_text_claims(text: str) -> dict[str, Any]:
         "You are a fact-checking claim extractor. Extract concrete, verifiable factual claims "
         "from the user's text. Return JSON: "
         '{"claims": [{"claim": "...", "assertion": "...", "search_query": "...", "counterevidence_query": "..."}]}. '
-        "Keep at most 8 claims. If there are no verifiable claims, return {\"claims\": []}."
+        "Keep at most 8 claims. If there are no verifiable claims, return {\"claims\": []}. "
+        'Output "claim" in crisp English (or verbatim Latin/Devanagari from the source text). '
+        "NEVER translate or output Arabic, Urdu, or any script not present in the source text."
     )
     extracted_raw = _chat_json(
         client=client,
@@ -2532,6 +2545,34 @@ def _truncate(text: str, max_length: int) -> str:
     if " " in cut and len(cut) > max_length * 0.6:
         cut = cut.rsplit(" ", 1)[0].rstrip()
     return cut + "…"
+
+
+# Arabic / Perso-Arabic blocks: Arabic, Arabic Supplement, Arabic Extended-A.
+_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+
+
+def _guard_claim_script(claim_text: str, source_text: str, assertion: str) -> str:
+    """Replace an LLM claim that drifted into Arabic/Perso-Arabic script when
+    the matched source chunk contains no such script (e.g. an Arabic
+    "translation" of a Hindi quote). Fallback: clean English assertion, else
+    the verbatim source chunk. Legitimate Arabic claims (Arabic source) pass
+    through untouched."""
+    if not claim_text or not _ARABIC_SCRIPT_RE.search(claim_text):
+        return claim_text
+    if _ARABIC_SCRIPT_RE.search(source_text or ""):
+        return claim_text
+    if assertion and not _ARABIC_SCRIPT_RE.search(assertion):
+        replacement = assertion
+    elif source_text and source_text.strip():
+        replacement = _truncate(source_text.strip(), 280)
+    else:
+        replacement = assertion or claim_text
+    logger.info(
+        "Script guard replaced Arabic-drifted claim %r with %r (source has no Arabic script).",
+        _truncate(claim_text, 90),
+        _truncate(replacement, 90),
+    )
+    return replacement
 
 
 def _safe_http_url(value: Any) -> str | None:
