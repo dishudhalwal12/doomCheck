@@ -873,6 +873,22 @@ def test_phase1_prompt_density_targets():
     assert "different canonical figure" in fs.VERDICT_SYSTEM
 
 
+def test_verdict_prompt_sufficiency_and_copy_caps():
+    assert 'set "evidence_sufficient": true and issue the best-supported verdict' in fs.VERDICT_SYSTEM
+    assert 'Reserve "evidence_sufficient": false strictly' in fs.VERDICT_SYSTEM
+    assert "at most 5 words" in fs.VERDICT_SYSTEM
+    assert "at most 22 words" in fs.VERDICT_SYSTEM
+    assert "at most 18 words" in fs.VERDICT_SYSTEM
+    assert "crisp plain English even when the claim was spoken in Hindi" in fs.VERDICT_SYSTEM
+
+
+def test_demo_timeline_copy_within_word_caps():
+    for trigger in fs.get_demo_timeline()["triggers"]:
+        assert len(trigger["headline"].split()) <= 5
+        assert len(trigger["explanation"].split()) <= 22, trigger["explanation"]
+        assert len(trigger["voice_script"].split()) <= 18, trigger["voice_script"]
+
+
 class _SequenceCompletions:
     """Fake LLM returning queued JSON payloads, recording call count."""
 

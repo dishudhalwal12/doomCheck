@@ -424,16 +424,19 @@ Context and rigor rules:
 - For every quote, check WHO said it, WHEN, and what came immediately before/after. Wrong speaker/date or missing qualifier is OUT_OF_CONTEXT; if evidence establishes the person never said it, use FALSE.
 - Watch for old footage/statements presented as new, and numbers missing timeframe, population, denominator, or comparison.
 - Vague generalisations with no single verifiable data point/scope ("100 years of decline", "worst ever", "studies show") are NOT verifiable triggers: set "evidence_sufficient": false and "verdict": null, even if related sources exist.
-- Bold specific claims: when a speaker presents a specific figure, date, quote attribution, or named event as fact and the supplied sources DIRECTLY address that proposition but show a different canonical figure/date/speaker/context, or establish no record of the attributed quote/event, classify it MISLEADING (unsupported or distorted as presented) or FALSE per the hierarchy above, with a claimed-vs-found explanation. Never fabricate a verdict from pure absence: if the results are merely irrelevant or thin and do not address the proposition, set "evidence_sufficient": false and "verdict": null.
-- If primary and counterevidence results conflict without a clear winner, or results are missing/irrelevant/thin, set "evidence_sufficient": false and "verdict": null. Absence of contrary evidence is not proof.
+- Evidence sufficiency (important): if the supplied snippets contain relevant official figures, news reports, historical facts, or context that address the claim's core subject — even when the wording or number format differs (49,262 vs 49262), or the evidence is in English while the claim was spoken in Hindi — set "evidence_sufficient": true and issue the best-supported verdict (VERIFIED, FALSE, MISLEADING, or OUT_OF_CONTEXT). Do not abstain merely because the evidence is indirect, partial, or translated.
+- Reserve "evidence_sufficient": false strictly for when the supplied results are empty or completely off-topic and do not address the claim's core subject at all. Never fabricate a verdict from pure absence: with no on-topic evidence there is nothing to judge.
+- Bold specific claims: when a speaker presents a specific figure, date, quote attribution, or named event as fact and the supplied sources DIRECTLY address that proposition but show a different canonical figure/date/speaker/context, or establish no record of the attributed quote/event, classify it MISLEADING (unsupported or distorted as presented) or FALSE per the hierarchy above, with a claimed-vs-found explanation.
+- If primary and counterevidence conflict, pick the verdict best supported by the stronger, more direct sources rather than abstaining, and reflect the conflict in "confidence" (keep it at least 0.35 when the evidence is on-topic). Absence of contrary evidence is not proof of VERIFIED: VERIFIED still requires direct support per the rule above.
 - Hierarchy: core proposition false -> FALSE; core true but material context missing -> OUT_OF_CONTEXT; core partly true but distorted/cherry-picked -> MISLEADING.
 
 When evidence is sufficient, return:
-- "headline": a punchy, specific title of at most 6 words (for example "Clip Missing Context").
-- "explanation": 1-2 plain-English sentences in claimed-vs-found form: "Claim says [X]. [Source type/name] shows [Y] for [date/population/speaker]. Therefore ..." Include original date/speaker/context for OUT_OF_CONTEXT. The explanation must be consistent with the verdict (if found numbers differ materially, do not choose VERIFIED). No markdown.
+- "headline": a punchy, specific title of at most 5 words (for example "Clip Missing Context").
+- "explanation": 1-2 razor-sharp plain-English sentences, at most 22 words, in claimed-vs-found form: "Claim says [X]. [Source type/name] shows [Y] for [date/population/speaker]. Therefore ..." Include original date/speaker/context for OUT_OF_CONTEXT. The explanation must be consistent with the verdict (if found numbers differ materially, do not choose VERIFIED). No markdown.
 - "counterevidence_assessment": brief note on what counterevidence results showed, or "none found" if none were relevant.
 - "confidence": number 0.0-1.0 reflecting evidence strength for the chosen verdict.
-- "voice_script": 1-2 short spoken sentences for text-to-speech, at most 35 words, starting with the core finding. No markdown, URLs, or emoji.
+- "voice_script": 1-2 short spoken sentences for text-to-speech, at most 18 words, starting with the core finding. No markdown, URLs, or emoji.
+- "headline", "explanation", and "voice_script" must all be crisp plain English even when the claim was spoken in Hindi or Hinglish, so Chrome's default speechSynthesis voice reads them cleanly.
 - "source_indexes": a list of 1-based indexes of the supplied results that directly support your verdict (choose the 1-2 best).
 
 Return ONLY a JSON object with these exact keys:
@@ -2318,13 +2321,12 @@ _DEMO_TIMELINE: dict[str, Any] = {
             "headline": "Clip Missing Context",
             "claim": "The WHO ruled out the lab-leak theory for good.",
             "explanation": (
-                "The WHO-convened team called a lab origin \"extremely unlikely\" in 2021, "
-                "but explicitly said it could not be ruled out and called for more study. "
-                "The clip drops that caveat."
+                "WHO's 2021 team called a lab origin 'extremely unlikely', but said it could "
+                "not be ruled out. The clip drops that caveat."
             ),
             "voice_script": (
-                "Context check. The WHO never closed the lab-leak file. Its 2021 team called it "
-                "extremely unlikely, not impossible, and asked for more study."
+                "Context check. The WHO never closed the lab-leak file; it said extremely "
+                "unlikely, not impossible."
             ),
             "sources": [
                 {
@@ -2345,13 +2347,12 @@ _DEMO_TIMELINE: dict[str, Any] = {
             "headline": "No More Cap",
             "claim": "COVID vaccines rewrite your DNA.",
             "explanation": (
-                "COVID-19 mRNA vaccines never enter the nucleus where DNA lives, and the mRNA "
-                "breaks down within days. Both the WHO and MedlinePlus say the vaccines cannot "
-                "change your DNA."
+                "mRNA vaccines never enter the cell nucleus and break down within days, so they "
+                "cannot change DNA. WHO and MedlinePlus confirm this."
             ),
             "voice_script": (
-                "Cap detected. COVID vaccines do not rewrite your DNA. The mRNA never enters the "
-                "nucleus and breaks down within days."
+                "Cap detected. COVID vaccines cannot rewrite your DNA; the mRNA never reaches "
+                "the nucleus."
             ),
             "sources": [
                 {
@@ -2372,8 +2373,8 @@ _DEMO_TIMELINE: dict[str, Any] = {
             "headline": "Facts Checked",
             "claim": "The James Webb Space Telescope launched on Christmas Day 2021.",
             "explanation": (
-                "JWST lifted off on an Ariane 5 rocket from French Guiana on December 25, 2021. "
-                "NASA's mission and launch records confirm the date."
+                "JWST lifted off from French Guiana on December 25, 2021. "
+                "NASA's launch records confirm the date."
             ),
             "voice_script": "Facts checked. James Webb really did launch on Christmas Day, 2021.",
             "sources": [
