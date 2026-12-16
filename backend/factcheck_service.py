@@ -846,19 +846,29 @@ def extract_claims(
             raise FactCheckError("LLM claim extraction did not return a 'claims' list.")
         batch_by_id = {chunk.chunk_id: chunk for chunk in batch}
         accepted: list[ExtractedClaim] = []
-        stats = {"raw": len(raw_claims), "filtered": 0}
+        stats = {"raw": len(raw_claims), "filtered": 0, "non_dict": 0, "invalid_chunk": 0, "empty_claim": 0, "duplicate": 0}
         for raw_claim in raw_claims[: per_batch * 2]:
             if not isinstance(raw_claim, dict):
                 stats["filtered"] += 1
+                stats["non_dict"] += 1
                 continue
             chunk = _resolve_chunk(raw_claim, batch, batch_by_id)
             if chunk is None:
                 stats["filtered"] += 1
+                stats["invalid_chunk"] += 1
+                if stats["invalid_chunk"] <= 2:
+                    logger.info(
+                        "Phase 1 filtered invalid_chunk claim_id=%r end_sec=%r claim=%r (window %.2fs-%.2fs).",
+                        raw_claim.get("chunk_id"), raw_claim.get("end_sec"),
+                        _truncate(str(raw_claim.get("claim") or ""), 80),
+                        batch[0].start, batch[-1].end,
+                    )
                 continue
 
             claim_text = _clean_text(raw_claim.get("claim"), 320)
             if not claim_text:
                 stats["filtered"] += 1
+                stats["empty_claim"] += 1
                 continue
             # Trim overlong quotes on a word boundary while keeping them verbatim.
             if len(claim_text) > 280:
@@ -942,6 +952,7 @@ def extract_claims(
                 or assertion_key in seen_chunk_assertions
             ):
                 stats["filtered"] += 1
+                stats["duplicate"] += 1
                 continue
             seen_claim_triggers.add(claim_key)
             seen_chunk_assertions.add(assertion_key)
@@ -991,12 +1002,17 @@ def extract_claims(
         if not accepted:
             reason = "llm_returned_empty_list" if stats["raw"] == 0 else "all_filtered"
             logger.info(
-                "Phase 1 window %.2fs-%.2fs yielded 0 claims (reason=%s, raw=%d, filtered=%d, "
-                "chars=%d, span=%.1fs).",
+                "Phase 1 window %.2fs-%.2fs yielded 0 claims (reason=%s, raw=%d, filtered=%d "
+                "[non_dict=%d invalid_chunk=%d empty_claim=%d duplicate=%d], chars=%d, span=%.1fs).",
                 batch[0].start, batch[-1].end, reason, stats["raw"], stats["filtered"],
+                stats.get("non_dict", 0), stats.get("invalid_chunk", 0),
+                stats.get("empty_claim", 0), stats.get("duplicate", 0),
                 len(transcript_text), batch_span_sec,
             )
-            if batch_span_sec >= 60.0:
+            # Duplicate-dominated zero: an earlier overlapping window already
+            # accepted these claims; a safety retry would just re-filter them.
+            duplicate_dominated = stats["raw"] > 0 and stats.get("duplicate", 0) >= stats["filtered"]
+            if batch_span_sec >= 60.0 and not duplicate_dominated:
                 # Zero-claim safety pass: one concise retry for the top
                 # checkable assertions/quotes in this window. Fail-soft: a
                 # failed safety pass never discards the primary result.
