@@ -2238,6 +2238,10 @@
       }
 
       var kind = item.kind === "deepfake" ? "deepfake" : "factcheck";
+      // TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
+      if (kind === "deepfake") {
+        return;
+      }
       var rawDeepfakeScore = item.deepfake_score;
       var deepfakeScore =
         rawDeepfakeScore !== null && typeof rawDeepfakeScore !== "undefined" && Number.isFinite(Number(rawDeepfakeScore))

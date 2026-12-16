@@ -380,8 +380,12 @@ def test_server_transcript_caches_normally_with_hint_present(monkeypatch):
         assert cache_db.get_cached_timeline(_watch(vid)) is not None
 
 
-def test_failed_deepfake_with_triggers_cached_short_ttl(monkeypatch):
-    """FAILED forensics + valid triggers: cached, but only for ~2 hours."""
+def test_disabled_deepfake_with_triggers_cached_normal_ttl(monkeypatch):
+    """Fact-check-only mode: forensics placeholder SKIPPED, normal 24h TTL.
+
+    TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: the mocked deepfake result is
+    never consulted; the timeline caches under the regular TTL.
+    """
     monkeypatch.setenv("CACHE_TTL_HOURS", "24")
     monkeypatch.setenv("FAILED_CACHE_TTL_HOURS", "2")
     failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
@@ -391,17 +395,23 @@ def test_failed_deepfake_with_triggers_cached_short_ttl(monkeypatch):
     with TestClient(main.app) as client:
         response = client.post("/analyze", json={"url": _watch(vid)})
         assert response.status_code == 200
-        assert response.json()["deepfake_analysis"]["status"] == "FAILED"
+        assert response.json()["deepfake_analysis"]["status"] == "SKIPPED"
+        assert response.json()["deepfake_analysis"]["verdict"] == "DISABLED_FOR_FACTCHECK_MODE"
         assert response.json()["triggers"]
         assert response.json()["cache_skipped_reason"] is None
         assert cache_db.get_cached_timeline(_watch(vid)) is not None
-    _backdate(_watch(vid), 3600)  # 1h: still inside FAILED TTL
+    _backdate(_watch(vid), 3 * 3600)  # 3h: still inside the normal 24h TTL
     assert cache_db.get_cached_timeline(_watch(vid)) is not None
-    _backdate(_watch(vid), 3 * 3600)  # 3h: expired despite 24h normal TTL
+    _backdate(_watch(vid), 25 * 3600)  # 25h: expired under normal TTL
     assert cache_db.get_cached_timeline(_watch(vid)) is None
 
 
-def test_failed_deepfake_without_triggers_not_cached(monkeypatch):
+def test_disabled_deepfake_without_triggers_cached_empty_ttl(monkeypatch):
+    """Fact-check-only mode: empty timelines cache under the empty TTL.
+
+    TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: no deepfake_failed skip reason.
+    """
+    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
     failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
     _install_pipeline(monkeypatch, deepfake_result=failed, empty_claims=True)
     monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
@@ -410,8 +420,10 @@ def test_failed_deepfake_without_triggers_not_cached(monkeypatch):
         response = client.post("/analyze", json={"url": _watch(vid)})
         assert response.status_code == 200
         assert response.json()["triggers"] == []
-        assert response.json()["cache_skipped_reason"] == "deepfake_failed"
-        assert cache_db.get_cached_timeline(_watch(vid)) is None
+        assert response.json()["cache_skipped_reason"] is None
+        assert cache_db.get_cached_timeline(_watch(vid)) is not None
+    _backdate(_watch(vid), 3600)  # 1h: past the 30m empty TTL
+    assert cache_db.get_cached_timeline(_watch(vid)) is None
 
 
 def test_empty_result_cached_with_short_ttl(monkeypatch):
@@ -1334,10 +1346,17 @@ def test_async_forensics_anchored_on_part1(monkeypatch):
     events = [json.loads(ln) for ln in lines]
     part_events = [e for e in events if e["type"] == "part_ready"]
     first_part = part_events[0]
-    assert first_part["triggers"], "expected a Part 1 trigger to anchor forensics"
-    # Forensics received Part 1 triggers only (spawned after Part 1), not all.
-    assert len(recorded["triggers"]) == len(first_part["triggers"])
-    assert recorded["triggers"][0]["trigger_sec"] == first_part["triggers"][0]["trigger_sec"]
+    assert first_part["triggers"], "expected Part 1 fact-check triggers"
+    # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: video forensics must not run
+    # or inject triggers while fact-check-only mode is on.
+    assert "triggers" not in recorded, "analyze_deepfake_video must not be called for video checkpoints"
+    forensics_events = [e for e in events if e["type"] == "forensics_ready"]
+    assert len(forensics_events) == 1
+    assert forensics_events[0]["deepfake_trigger"] is None
+    assert forensics_events[0]["deepfake_analysis"]["status"] == "SKIPPED"
+    assert forensics_events[0]["deepfake_analysis"]["verdict"] == "DISABLED_FOR_FACTCHECK_MODE"
+    for event in part_events:
+        assert all(t.get("kind") != "deepfake" for t in event["triggers"])
     types = [e["type"] for e in events]
     assert "forensics_ready" in types and types[-1] == "done"
     assert types.index("forensics_ready") < types.index("done")

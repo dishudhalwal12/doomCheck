@@ -433,7 +433,13 @@
       return t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT";
     });
     var hasVerified = triggers.some(function (t) { return t.verdict === "VERIFIED"; });
-    var isDeepfake = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION";
+    var dfStatus = String(df.status || "").toUpperCase();
+    // Fact-check-only mode: DISABLED/SKIPPED forensics never counts here, so
+    // the report (and FLOAT widget) stay pure fact-check.
+    var isDeepfake =
+      dfStatus !== "SKIPPED" &&
+      dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
+      (dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION");
 
     if (hasFalse || isDeepfake) {
       pill.textContent = isDeepfake ? "DEEPFAKE / FALSE" : "FALSE CLAIMS";
@@ -774,7 +780,9 @@
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
     }
-    if (status === "COMPLETED" || status === "FAILED" || status === "SKIPPED") {
+    // SKIPPED (fact-check-only mode placeholder) must not fire lightning
+    // mid-scan; completion paths call maybeFireLightning() explicitly.
+    if (status === "COMPLETED") {
       maybeFireLightning();
     }
     if (els.faceDot) {

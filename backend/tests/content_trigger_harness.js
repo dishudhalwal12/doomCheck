@@ -274,7 +274,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
             explanation: "forensics hit",
             voice_script: "deepfake detected",
             sources: [],
-            kind: "deepfake",
+            // TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: fixture is a fact-check
+            // trigger now; deepfake-kind triggers are dropped at sanitize.
+            kind: "factcheck",
             deepfake_score: 0.9,
             lip_sync_status: "LIP_SYNC_MISMATCH",
             lip_sync_correlation: 0.1
@@ -413,6 +415,27 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     fail("popover was not hidden on dismiss");
   }
   documentFake.fullscreenElement = null;
+
+  // TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: deepfake-kind triggers are
+  // dropped at sanitize time and never arm a checkpoint or marker.
+  const deepAppendResponses = [];
+  messageListener(
+    {
+      type: "DOOMFILTER_APPEND_TRIGGERS",
+      triggers: [{
+        id: "claim_deep", trigger_sec: 70.0, verdict: "MISLEADING", sticker: "TONY_DONT_LIE",
+        headline: "Should Not Arm", claim: "deep claim", explanation: "deep explanation",
+        voice_script: "deep", sources: [], kind: "deepfake", deepfake_score: 0.95
+      }]
+    },
+    {},
+    (r) => deepAppendResponses.push(r)
+  );
+  if (!deepAppendResponses.length || deepAppendResponses[0].checkpoints !== 4) {
+    fail("deepfake trigger was not dropped at sanitize: " + JSON.stringify(deepAppendResponses));
+  }
+  const finalMarkers = findAllByClass(ytProgressContainer, "doomfilter-marker");
+  if (finalMarkers.length !== 4) fail("deepfake trigger created a marker: " + finalMarkers.length);
 
   console.log("PASS content trigger collision preserves both triggers");
   process.exit(0);
