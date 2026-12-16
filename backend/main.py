@@ -473,8 +473,14 @@ def analyze(payload: AnalyzeRequest, request: Request) -> dict:
                 raise
         timeline = build_timeline(url, segments)
 
-        # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
-        deepfake_analysis = dict(_DISABLED_DEEPFAKE_PLACEHOLDER)
+        # V2: claim-guided deepfake & lip-sync forensics on the timeline.
+        # Fail-soft: forensics problems never discard the fact-check timeline.
+        try:
+            deepfake_analysis = analyze_deepfake_video(url, timeline.get("triggers") or [])
+        except Exception:
+            logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
+            deepfake_analysis = dict(timeline.get("deepfake_analysis") or {})
+            deepfake_analysis.update({"status": "FAILED", "verdict": "UNKNOWN"})
         timeline = dict(timeline)
         timeline["deepfake_analysis"] = deepfake_analysis
         timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")
