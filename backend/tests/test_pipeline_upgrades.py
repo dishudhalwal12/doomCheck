@@ -297,6 +297,30 @@ def test_whisper_hindi_pin_helpers(monkeypatch):
     assert ts._perso_arabic_share("مرحبا") == 1.0
 
 
+def test_audio_download_403_hint_mentions_cookies(monkeypatch, tmp_path):
+    monkeypatch.delenv("YTDLP_COOKIES_FILE", raising=False)
+
+    class FakeYDL:
+        def __init__(self, options):
+            self.options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            raise Exception("unable to download video data: HTTP Error 403: Forbidden")
+
+    monkeypatch.setattr(ts, "YoutubeDL", FakeYDL)
+    with pytest.raises(ts.TranscriptUnavailableError) as caught:
+        ts._download_audio("https://www.youtube.com/watch?v=ejfnOQHxBvM", str(tmp_path))
+    detail = str(caught.value)
+    assert "403" in detail
+    assert "YTDLP_COOKIES_FILE" in detail
+
+
 def test_mlx_whisper_opt_in_only(monkeypatch):
     monkeypatch.delenv("WHISPER_BACKEND", raising=False)
     assert ts._try_transcribe_mlx("/nonexistent.wav") is None

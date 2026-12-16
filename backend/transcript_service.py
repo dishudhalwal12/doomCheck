@@ -1345,6 +1345,14 @@ def _download_audio(url: str, tmp_dir: str) -> str:
             hint = "yt-dlp does not support that link."
         elif any(term in lowered for term in ("video unavailable", "not available", "has been removed", "no video")):
             hint = "The video is unavailable, removed, or blocked in this region."
+        elif "403" in lowered or "forbidden" in lowered:
+            hint = (
+                "YouTube rejected the audio download (HTTP 403) — usually a "
+                "temporary IP flag or stale player session. Retry in a few "
+                "minutes, or export your signed-in Chrome cookies to a "
+                "cookies.txt file and set YTDLP_COOKIES_FILE in backend/.env, "
+                "then restart the server."
+            )
         elif "ffmpeg" in lowered:
             hint = "yt-dlp needs ffmpeg for this link. Install ffmpeg and try again."
         else:
