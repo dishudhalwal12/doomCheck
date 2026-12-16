@@ -214,7 +214,7 @@ sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 
 const ctx = vm.createContext(sandbox);
-for (const rel of ["extension/assets/stickers.js", "extension/content.js"]) {
+for (const rel of ["extension/stickers.js", "extension/content.js"]) {
   const code = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
   vm.runInContext(code, ctx, { filename: rel });
 }
@@ -317,7 +317,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   let markers = findAllByClass(ytProgressContainer, "doomfilter-marker");
   if (markers.length !== 2) fail("expected 2 progress markers, got " + markers.length);
   if (markers[0].style.left !== "10%") fail("first marker left=" + markers[0].style.left + " expected 10%");
-  if (!markers[0].title.includes("DEEPFAKE") && !markers[0].title.includes("FALSE")) {
+  const markerLabel = String(markers[0].title || "").toUpperCase();
+  if (!markerLabel.includes("DEEPFAKE") && !markerLabel.includes("CAP DETECTED") && !markerLabel.includes("FALSE")) {
     fail("first marker tooltip missing verdict: " + markers[0].title);
   }
 

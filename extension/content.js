@@ -69,7 +69,7 @@
 
   var VERDICT_LABELS = {
     OUT_OF_CONTEXT: "OUT OF CONTEXT",
-    FALSE: "FALSE / CAP",
+    FALSE: "CAP DETECTED",
     MISLEADING: "MISLEADING",
     VERIFIED: "VERIFIED"
   };
@@ -334,10 +334,40 @@
   }
 
   // -------------------------------------------------------------------------
-  // Sticker rendering (inline SVG imported via DOMParser, no innerHTML)
+  // Sticker rendering: bundled die-cut PNG first (assets/stickers/*.png via
+  // chrome.runtime.getURL), inline SVG fallback via DOMParser, text last.
+  // No innerHTML anywhere. Replacing a PNG file with the same filename is a
+  // zero-code-change art swap.
   // -------------------------------------------------------------------------
 
   function buildStickerNode(stickerKey) {
+    var catalog = root.DoomFilterStickers;
+    var pngFile = null;
+    try {
+      if (catalog && typeof catalog.fileFor === "function") {
+        pngFile = catalog.fileFor(stickerKey);
+      }
+    } catch (error) {
+      pngFile = null;
+    }
+    var runtime = ext && ext.runtime;
+    if (pngFile && runtime && typeof runtime.getURL === "function") {
+      var img = document.createElement("img");
+      img.className = "doomfilter-sticker doomfilter-sticker-png";
+      img.alt = STICKER_FALLBACK_LABELS[stickerKey] || "DOOMFILTER";
+      img.src = runtime.getURL("assets/stickers/" + pngFile);
+      img.addEventListener("error", function () {
+        var fallbackNode = buildStickerSvgNode(stickerKey);
+        if (img.parentNode) {
+          img.parentNode.replaceChild(fallbackNode, img);
+        }
+      });
+      return img;
+    }
+    return buildStickerSvgNode(stickerKey);
+  }
+
+  function buildStickerSvgNode(stickerKey) {
     var catalog = root.DoomFilterStickers;
     if (catalog && typeof catalog.get === "function") {
       var svgText = "";

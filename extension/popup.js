@@ -624,7 +624,7 @@
       await ext.scripting.insertCSS({ target: { tabId: tabId }, files: ["overlay.css"] });
       await ext.scripting.executeScript({
         target: { tabId: tabId },
-        files: ["assets/stickers.js", "content.js"]
+        files: ["stickers.js", "content.js"]
       });
     } catch (error) {
       var message = error && error.message ? error.message : String(error);
