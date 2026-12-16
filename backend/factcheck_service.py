@@ -25,6 +25,7 @@ import math
 import os
 import re
 import time
+import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
@@ -262,12 +263,22 @@ def ensure_llm_configured() -> None:
     get_llm_config()
 
 
+# OpenCode Go requires clients to identify themselves (custom User-Agent,
+# not a generic SDK name) and send a stable x-opencode-session per
+# conversation. Harmless for other OpenAI-compatible providers.
+_LLM_SESSION_ID = os.getenv("DOOMFILTER_LLM_SESSION_ID", "").strip() or uuid.uuid4().hex
+
+
 def _make_client(config: LLMConfig) -> OpenAI:
     return OpenAI(
         api_key=config.api_key,
         base_url=config.base_url,
         timeout=config.timeout,
         max_retries=1,
+        default_headers={
+            "User-Agent": "doomfilter/1.0",
+            "x-opencode-session": _LLM_SESSION_ID,
+        },
     )
 
 

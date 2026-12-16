@@ -555,3 +555,25 @@ def test_content_trigger_collision_preserves_both():
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "PASS" in result.stdout
+
+
+def test_llm_client_sends_go_headers(monkeypatch):
+    """OpenCode Go requires a client UA + stable x-opencode-session header."""
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(fs, "OpenAI", FakeOpenAI)
+    config = fs.LLMConfig(
+        api_key="k", base_url="https://opencode.ai/inference/go/openai/v1",
+        model="muse-ember-1.1", timeout=30.0,
+    )
+    fs._make_client(config)
+    headers = captured["default_headers"]
+    assert headers["User-Agent"] == "doomfilter/1.0"
+    assert headers["x-opencode-session"] == fs._LLM_SESSION_ID
+    first_session = headers["x-opencode-session"]
+    fs._make_client(config)
+    assert captured["default_headers"]["x-opencode-session"] == first_session
