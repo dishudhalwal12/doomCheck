@@ -1,11 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="DoomFilter shield mark">
-  <rect x="4" y="4" width="120" height="120" rx="30" fill="#0B0B0D"/>
-  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="29.25" fill="none" stroke="#F5F5F7" stroke-opacity="0.14" stroke-width="1.5"/>
-  <path d="M64 17L104 31.5V62.5C104 86.5 88.5 104.5 64 114C39.5 104.5 24 86.5 24 62.5V31.5Z" fill="#E11D48"/>
-  <path d="M64 34C48.5 34 40.5 45 40.5 60.5L42.5 76C44.2 87.5 52.8 96 64 99.5C75.2 96 83.8 87.5 85.5 76L87.5 60.5C87.5 45 79.5 34 64 34Z" fill="#F5F5F7"/>
-  <path d="M47 62.2L60.5 65.2L59.2 72.5L48.2 69.8Z" fill="#0B0B0D"/>
-  <path d="M81 62.2L67.5 65.2L68.8 72.5L79.8 69.8Z" fill="#0B0B0D"/>
-  <path d="M55 82H73" fill="none" stroke="#0B0B0D" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M58.5 90.5H69.5" fill="none" stroke="#0B0B0D" stroke-opacity="0.6" stroke-width="4" stroke-linecap="round"/>
-  <path d="M43.5 44.5C48.5 37.5 55.5 34 64 34C72.5 34 79.5 37.5 84.5 44.5" fill="none" stroke="#E11D48" stroke-width="5" stroke-linecap="round"/>
+<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="doomGlow" cx="50%" cy="40%" r="60%">
+      <stop offset="0%" stop-color="#39ff14" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#030504" stop-opacity="1"/>
+    </radialGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#doomGlow)"/>
+  <!-- Dr. Doom Hood -->
+  <path d="M32 6L54 16V33C54 46.5 44.5 55.5 32 59C19.5 55.5 10 46.5 10 33V16L32 6Z" fill="#0a2a07" stroke="#39ff14" stroke-width="2.5"/>
+  <!-- Iron Mask -->
+  <path d="M32 14C23 14 18 20.5 18 29.5L19.5 39C20.5 45.5 25.5 50 32 52C38.5 50 43.5 45.5 44.5 39L46 29.5C46 20.5 41 14 32 14Z" fill="#141c14" stroke="#39ff14" stroke-width="1.6"/>
+  <!-- Glowing Green Eyes -->
+  <path d="M21.5 29L29.5 31.2L28.5 34.4L22.2 32.8Z" fill="#39ff14"/>
+  <path d="M42.5 29L34.5 31.2L35.5 34.4L41.8 32.8Z" fill="#39ff14"/>
+  <!-- Mask Grille -->
+  <path d="M25.5 40.5H38.5M27 44H37" stroke="#39ff14" stroke-width="1.8" stroke-linecap="round"/>
 </svg>

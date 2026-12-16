@@ -311,7 +311,7 @@
       var data = await response.json();
       var status = String((data && data.deepfake_status) || "").toUpperCase();
       if (status === "ACTIVE_LOCAL") {
-        setHealthPill("local", "LOCAL ACTIVE");
+        setHealthPill("local", "LOCAL");
       } else if (status === "ACTIVE_HF_API") {
         setHealthPill("hf", "HF API");
       } else if (status === "DEGRADED_MISSING_DEPS") {
@@ -553,9 +553,9 @@
       zIndex: "2147483647",
       background: "rgba(7, 9, 11, 0.94)",
       color: "#F5F5F7",
-      border: "1px solid rgba(16, 185, 129, 0.5)",
+      border: "1px solid rgba(34, 197, 94, 0.5)",
       borderRadius: "14px",
-      boxShadow: "0 0 32px rgba(16, 185, 129, 0.22), 0 18px 42px rgba(0, 0, 0, 0.75)",
+      boxShadow: "0 0 32px rgba(34, 197, 94, 0.22), 0 18px 42px rgba(0, 0, 0, 0.75)",
       fontFamily: "system-ui, -apple-system, sans-serif",
       fontSize: "12.5px",
       lineHeight: "1.45",
@@ -568,7 +568,7 @@
       inset: "0",
       borderRadius: "14px",
       pointerEvents: "none",
-      background: "radial-gradient(circle at 50% 35%, rgba(16, 185, 129, 0.30), rgba(7, 9, 11, 0.85) 75%)",
+      background: "radial-gradient(circle at 50% 35%, rgba(34, 197, 94, 0.30), rgba(7, 9, 11, 0.85) 75%)",
       transition: "opacity 0.6s ease-out",
       opacity: "1",
       zIndex: "2"
@@ -594,7 +594,7 @@
 
     var title = document.createElement("strong");
     title.textContent = "DOOMFILTER \u00b7 PORTABLE SHIELD (DRAG ME)";
-    title.style.color = "#00E59B";
+    title.style.color = "#39ff14";
     title.style.fontSize = "11px";
     title.style.letterSpacing = "0.08em";
 
@@ -634,7 +634,7 @@
 
     var dfRow = document.createElement("div");
     dfRow.textContent = "Deepfake Forensics: " + dfVerdict + " (" + scoreStr + ")";
-    dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#00E59B";
+    dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
     dfRow.style.fontWeight = "600";
     body.appendChild(dfRow);
 
@@ -655,7 +655,7 @@
         var tag = document.createElement("div");
         tag.textContent = "[" + String(t.verdict || "INFO") + "] " + (t.headline || "");
         tag.style.fontWeight = "700";
-        tag.style.color = (t.verdict === "VERIFIED") ? "#00E59B" : "#FB7185";
+        tag.style.color = (t.verdict === "VERIFIED") ? "#39ff14" : "#FB7185";
         card.appendChild(tag);
 
         if (t.explanation) {
@@ -676,9 +676,9 @@
             marginTop: "6px",
             padding: "5px 8px",
             borderRadius: "6px",
-            background: "rgba(16, 185, 129, 0.12)",
-            border: "1px solid rgba(16, 185, 129, 0.45)",
-            color: "#00E59B",
+            background: "rgba(34, 197, 94, 0.12)",
+            border: "1px solid rgba(34, 197, 94, 0.45)",
+            color: "#39ff14",
             fontSize: "12.5px",
             fontWeight: "700",
             textDecoration: "none"

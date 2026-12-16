@@ -266,7 +266,7 @@
         zIndex: "2147483646",
         pointerEvents: "none",
         background:
-          "radial-gradient(circle at 80% 15%, rgba(16, 185, 129, 0.30), rgba(7, 9, 11, 0.55) 65%)",
+          "radial-gradient(circle at 80% 15%, rgba(34, 197, 94, 0.30), rgba(7, 9, 11, 0.55) 65%)",
         transition: "opacity 0.5s ease-out",
         opacity: "1"
       });
@@ -282,7 +282,7 @@
       var path = document.createElementNS(svgNS, "path");
       path.setAttribute("d", "M78 0 L68 28 L77 32 L62 68 L71 72 L55 100");
       path.setAttribute("fill", "none");
-      path.setAttribute("stroke", "#00E59B");
+      path.setAttribute("stroke", "#39ff14");
       path.setAttribute("stroke-width", "0.8");
       svg.appendChild(path);
       fx.appendChild(svg);
@@ -315,8 +315,8 @@
       fontFamily: "system-ui, -apple-system, sans-serif",
       fontSize: "13px",
       lineHeight: "1.45",
-      boxShadow: "0 0 28px rgba(16, 185, 129, 0.22), 0 12px 32px rgba(0, 0, 0, 0.65)",
-      border: isDanger ? "1px solid rgba(225, 29, 72, 0.55)" : "1px solid rgba(16, 185, 129, 0.5)"
+      boxShadow: "0 0 28px rgba(34, 197, 94, 0.22), 0 12px 32px rgba(0, 0, 0, 0.65)",
+      border: isDanger ? "1px solid rgba(225, 29, 72, 0.55)" : "1px solid rgba(34, 197, 94, 0.5)"
     });
 
     var header = document.createElement("div");
@@ -329,7 +329,7 @@
     titleEl.textContent = verdict ? title + " \u00b7 " + verdict : title;
     titleEl.style.fontSize = "13px";
     titleEl.style.letterSpacing = "0.04em";
-    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#00E59B" : "#F5F5F7";
+    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#39ff14" : "#F5F5F7";
 
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";

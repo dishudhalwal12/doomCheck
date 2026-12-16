@@ -1,7 +1,7 @@
 /* DoomFilter corner HUD — frosted obsidian glass anchored top-right of the
    player so the speaker's face and YouTube captions stay unobstructed.
    Palette: #07090B, rgba(255,255,255,0.12) gunmetal lines, #F5F5F7,
-   emerald #10B981/#00E59B (verified), crimson #E11D48 (alerts). No orange.
+   Doom green #22c55e/#39ff14 (verified), crimson #E11D48 (alerts). No orange.
    All selectors are namespaced with .doomfilter-* so page styles cannot
    collide. Card sits at top:34px so the pop-out sticker (top:-22px) stays
    inside #movie_player's overflow:hidden bounds in every mode. */
@@ -59,11 +59,11 @@
 }
 
 .doomfilter-theme-verified {
-  --df-accent: #10B981;
-  --df-accent-rgb: 16, 185, 129;
-  --df-accent-soft: rgba(16, 185, 129, 0.13);
-  --df-accent-border: rgba(16, 185, 129, 0.52);
-  --df-accent-ink: #10B981;
+  --df-accent: #22c55e;
+  --df-accent-rgb: 34, 197, 94;
+  --df-accent-soft: rgba(34, 197, 94, 0.13);
+  --df-accent-border: rgba(34, 197, 94, 0.52);
+  --df-accent-ink: #39ff14;
   --df-on-accent: #04130D;
 }
 
@@ -502,9 +502,9 @@
 }
 
 .doomfilter-telemetry-ok {
-  background: rgba(16, 185, 129, 0.14) !important;
-  border-color: rgba(16, 185, 129, 0.48) !important;
-  color: #10B981 !important;
+  background: rgba(34, 197, 94, 0.14) !important;
+  border-color: rgba(34, 197, 94, 0.48) !important;
+  color: #22c55e !important;
 }
 
 .doomfilter-telemetry-neutral {
@@ -653,8 +653,8 @@
 }
 
 .doomfilter-marker-verified {
-  background: #10B981 !important;
-  box-shadow: 0 0 9px rgba(16, 185, 129, 0.85), 0 0 2px rgba(16, 185, 129, 0.9) !important;
+  background: #22c55e !important;
+  box-shadow: 0 0 9px rgba(34, 197, 94, 0.85), 0 0 2px rgba(34, 197, 94, 0.9) !important;
 }
 
 .doomfilter-marker:hover,
