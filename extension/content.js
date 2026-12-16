@@ -820,6 +820,20 @@
     host.setAttribute("role", "presentation");
 
     var theme = trigger.verdict === "VERIFIED" ? "verified" : "danger";
+    // Tint inherited CSS accent vars (lightning FX below) from the host.
+    // Clear any stale theme class first so VERIFIED <-> danger switches
+    // always tint accurately.
+    host.classList.remove("doomfilter-theme-danger", "doomfilter-theme-verified");
+    host.classList.add("doomfilter-theme-" + theme);
+
+    // Brief verdict-tinted lightning flash behind the Corner HUD card.
+    var fx = document.createElement("div");
+    fx.className = "doomcheck-lightning-fx";
+    fx.setAttribute("aria-hidden", "true");
+    host.appendChild(fx);
+    window.setTimeout(function () {
+      try { fx.remove(); } catch (error) { /* already detached */ }
+    }, 2000);
     var card = document.createElement("div");
     card.className = "doomfilter-card doomfilter-theme-" + theme;
     card.setAttribute("role", "dialog");
