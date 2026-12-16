@@ -145,25 +145,29 @@ input {
 }
 
 .health-pill[data-state="local"],
-.health-pill[data-state="hf"] {
+.health-pill[data-state="hf"],
+.health-pill[data-state="factcheck"] {
   color: var(--df-emerald);
   border-color: rgba(34, 197, 94, 0.45);
 }
 
 .health-pill[data-state="local"] .health-dot,
-.health-pill[data-state="hf"] .health-dot {
+.health-pill[data-state="hf"] .health-dot,
+.health-pill[data-state="factcheck"] .health-dot {
   background: var(--df-emerald);
   box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
 }
 
 .health-pill[data-state="offline"],
-.health-pill[data-state="degraded"] {
+.health-pill[data-state="degraded"],
+.health-pill[data-state="warn"] {
   color: var(--df-crimson);
   border-color: rgba(225, 29, 72, 0.45);
 }
 
 .health-pill[data-state="offline"] .health-dot,
-.health-pill[data-state="degraded"] .health-dot {
+.health-pill[data-state="degraded"] .health-dot,
+.health-pill[data-state="warn"] .health-dot {
   background: var(--df-crimson);
   box-shadow: 0 0 8px rgba(225, 29, 72, 0.8);
 }
@@ -713,6 +717,42 @@ input {
   border-color: rgba(34, 197, 94, 0.55);
 }
 
+.audio-check-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--df-line);
+}
+
+.audio-check-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--df-text);
+  cursor: pointer;
+}
+
+.audio-file-input {
+  width: 100%;
+  font-size: 11px;
+  color: var(--df-muted);
+}
+
+.audio-check-result {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--df-muted);
+}
+
+.audio-check-result[data-kind="danger"] {
+  color: var(--df-crimson);
+}
+
+.audio-check-result[data-kind="safe"] {
+  color: var(--df-emerald);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .btn-progress.is-indeterminate,
   .status-panel[data-state="loading"] .status-dot {
@@ -744,6 +784,16 @@ input {
 .version-chip:hover {
   color: var(--df-emerald);
   border-color: rgba(34, 197, 94, 0.5);
+}
+
+.version-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.version-chip:disabled:hover {
+  color: var(--df-muted);
+  border-color: var(--df-line);
 }
 
 .eyebrow {

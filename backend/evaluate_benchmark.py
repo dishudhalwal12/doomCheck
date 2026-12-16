@@ -346,6 +346,47 @@ def score_samples(samples: list[tuple[Any, int]]) -> tuple[list[int], list[float
     return y_true, y_scores, latencies_ms
 
 
+def score_samples_ensemble(samples: list[tuple[Any, int]]) -> tuple[list[int], list[float], list[float], list[dict[str, Any]]]:
+    """Ensemble scorer (v1.3.0): Ateeqq + Wvolf/FFT via score_image_ensemble.
+
+    Returns the usual (y_true, y_scores, latencies) plus per-sample detail
+    dicts so main() can report per-model means. Missing secondary models
+    degrade per-signal exactly as the runtime does.
+    """
+    import numpy as np
+    from deepfake_service import score_image_ensemble
+
+    y_true: list[int] = []
+    y_scores: list[float] = []
+    latencies_ms: list[float] = []
+    details: list[dict[str, Any]] = []
+
+    def score_one(image: Any) -> dict[str, Any]:
+        rgb = np.asarray(image.convert("RGB"))
+        bgr = rgb[:, :, ::-1].copy()
+        return score_image_ensemble(bgr)
+
+    if samples:
+        try:
+            score_one(samples[0][0])
+        except Exception as exc:
+            print(f"warning: warm-up ensemble scoring failed: {exc}", file=sys.stderr)
+    for index, (image, label) in enumerate(samples, start=1):
+        started = time.perf_counter()
+        try:
+            result = score_one(image)
+        except Exception as exc:
+            print(f"warning: ensemble scoring failed for sample {index}: {exc}", file=sys.stderr)
+            result = {"deepfake_score": 0.0}
+        latencies_ms.append((time.perf_counter() - started) * 1000.0)
+        y_true.append(int(label))
+        y_scores.append(max(0.0, min(1.0, float(result.get("deepfake_score") or 0.0))))
+        details.append(result)
+        if index % 25 == 0 or index == len(samples):
+            print(f"scored {index}/{len(samples)}")
+    return y_true, y_scores, latencies_ms, details
+
+
 def _latency_stats(latencies_ms: list[float]) -> dict[str, float | None]:
     if not latencies_ms:
         return {"mean": None, "median": None, "p95": None, "min": None, "max": None}
@@ -480,6 +521,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--split", default="train", help="HF split when supported by the dataset config.")
     parser.add_argument("--max-scan", type=int, default=10000, help="Max streamed HF rows to scan (reservoir sampling).")
     parser.add_argument("--threshold", type=float, default=None, help="Fake if deepfake_score >= threshold (default: DEEPFAKE_THRESHOLD env or 0.5).")
+    parser.add_argument("--ensemble", action="store_true", help="Use the v1.3.0 ensemble scorer (Ateeqq + Wvolf/FFT, max fusion) instead of the legacy score_face_image scorer.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", default=str(BACKEND_DIR / "benchmark_results"))
     return parser.parse_args(argv)
@@ -502,7 +544,11 @@ def main(argv: list[str] | None = None) -> int:
 
     threshold = get_detection_threshold() if args.threshold is None else max(0.0, min(1.0, float(args.threshold)))
     print(f"Scoring {len(samples)} samples (real={n_real}, fake={n_fake}) at threshold={threshold:.2f}...")
-    y_true, y_scores, latencies = score_samples(samples)
+    ensemble_details: list[dict[str, Any]] = []
+    if args.ensemble:
+        y_true, y_scores, latencies, ensemble_details = score_samples_ensemble(samples)
+    else:
+        y_true, y_scores, latencies = score_samples(samples)
     metrics, roc_data = compute_metrics(y_true, y_scores, threshold)
 
     output_dir = Path(args.output_dir).expanduser()
@@ -520,10 +566,25 @@ def main(argv: list[str] | None = None) -> int:
         "latency_ms": _latency_stats(latencies),
         "scorer": {
             "visual_models": get_vit_models(),
-            "signals": ["spatial_vit", "fft_artifact"],
-            "note": "score_face_image fusion: 0.65*ViT + 0.35*FFT (FFT-only when ViT unavailable)",
+            "signals": ["spatial_vit", "fft_artifact"] if not args.ensemble else ["ai_image_detector", "spatial_vit", "fft_artifact"],
+            "note": (
+                "score_image_ensemble fusion: max(ai_generated, face_swap) with 0.50/0.78 verdict thresholds"
+                if args.ensemble
+                else "score_face_image fusion: 0.65*ViT + 0.35*FFT (FFT-only when ViT unavailable)"
+            ),
         },
     }
+    if args.ensemble and ensemble_details:
+        def _mean_of(key: str) -> float | None:
+            values = [float(d[key]) for d in ensemble_details if d.get(key) is not None]
+            return round(sum(values) / len(values), 4) if values else None
+
+        summary["ensemble"] = {
+            "ai_generated_score_mean": _mean_of("ai_generated_score"),
+            "face_swap_score_mean": _mean_of("face_swap_score"),
+            "fft_artifact_score_mean": _mean_of("fft_artifact_score"),
+            "models_used": sorted({m for d in ensemble_details for m in (d.get("models_used") or [])}),
+        }
     metrics_path = output_dir / "metrics_summary.json"
     metrics_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     save_confusion_matrix_png(metrics["confusion_matrix"], output_dir / "confusion_matrix.png")

@@ -111,6 +111,11 @@
         <span class="api-key-label">Backend API key <span class="api-key-optional">(optional)</span></span>
         <input type="password" id="apiKeyInput" class="api-key-input" placeholder="Only if DOOMFILTER_API_KEY is set on the backend" autocomplete="off" spellcheck="false">
       </label>
+      <div class="audio-check-row">
+        <label class="audio-check-label" for="audioFileInput">Check Audio Clip (.wav / .mp3)</label>
+        <input type="file" id="audioFileInput" class="audio-file-input" accept="audio/*,.wav,.mp3">
+        <span class="audio-check-result" id="audioCheckResult" role="status">Voice-clone check runs locally on the backend (max 15 MB, first 10s).</span>
+      </div>
     </div>
   </main>
 

@@ -493,7 +493,8 @@
 
   async function handleTextCheck(tabId, selectionText) {
     try {
-      var resp = await postAnalyzeJson("/analyze-text", { text: selectionText });
+      var text = typeof selectionText === "string" ? selectionText.slice(0, 11800) : selectionText;
+      var resp = await postAnalyzeJson("/analyze-text", { text: text });
       var data = await resp.json().catch(function () { return {}; });
       if (!resp.ok) {
         renderToast(tabId, "DoomFilter Error", data.detail || "Request failed.", "ERROR", false);
@@ -539,9 +540,15 @@
       function pct(value) {
         return typeof value === "number" ? Math.round(value * 100) + "%" : "N/A";
       }
-      var msg =
-        "Score: " + pct(df.deepfake_score) + " (ViT: " + pct(df.visual_vit_prob) +
-        ", FFT: " + pct(df.fft_artifact_score) + ")\nStatus: " + (df.status || "UNKNOWN");
+      var lines = ["Score: " + pct(df.deepfake_score) + " (ViT: " + pct(df.visual_vit_prob) + ", FFT: " + pct(df.fft_artifact_score) + ")"];
+      if (typeof df.ai_generated_score === "number") {
+        lines.push("AI-generated: " + pct(df.ai_generated_score));
+      }
+      if (typeof df.face_swap_score === "number") {
+        lines.push("Face-swap: " + pct(df.face_swap_score));
+      }
+      lines.push("Status: " + (df.status || "UNKNOWN"));
+      var msg = lines.join("\n");
       renderToast(tabId, "DoomFilter \u00b7 Image", msg, df.verdict || "UNKNOWN", true);
     } catch (error) {
       renderToast(tabId, "DoomFilter Error", "Backend unreachable at " + BACKEND_URL + ".", "ERROR", false);

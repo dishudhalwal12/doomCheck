@@ -2011,8 +2011,9 @@
     }
   }
 
-  function fireTrigger(trigger, video) {
-    if (!state.enabled || state.overlayTrigger || !video) {
+  function fireTrigger(trigger, video, options) {
+    var manual = Boolean(options && options.manual);
+    if ((!state.enabled && !manual) || state.overlayTrigger || !video) {
       return;
     }
     state.triggeredIds.add(trigger.id);
@@ -2237,7 +2238,7 @@
     } catch (error) { /* ignore */ }
     state.lastTime = seekTo;
     state.seekOrigin = null;
-    fireTrigger(trigger, video);
+    fireTrigger(trigger, video, { manual: true });
   }
 
   function appendTriggers(rawTriggers) {
@@ -2634,6 +2635,97 @@
     });
   }
 
+  // Browser frame capture for POST /analyze-deepfake (zero-403 path).
+  // Grabs up to 6 JPEG frames from the active <video> on an offscreen
+  // canvas. A tainted canvas (SecurityError) reports the video rect so
+  // the popup can fall back to captureVisibleTab cropping.
+  function sleepMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function pickCaptureVideo() {
+    if (state.video && state.video.isConnected) {
+      return state.video;
+    }
+    var videos = document.querySelectorAll("video");
+    var best = null;
+    var bestArea = 0;
+    videos.forEach(function (candidate) {
+      var rect = candidate.getBoundingClientRect();
+      var area = Math.max(0, rect.width) * Math.max(0, rect.height);
+      if (area > bestArea) {
+        bestArea = area;
+        best = candidate;
+      }
+    });
+    return best;
+  }
+
+  async function captureVideoFrames(message) {
+    var video = pickCaptureVideo();
+    if (!video) {
+      return { ok: false, error: "no-video" };
+    }
+    var count = Math.max(1, Math.min(6, Number(message.count) || 6));
+    var intervalMs = Math.max(50, Number(message.intervalMs) || 250);
+    var maxWidth = Math.max(64, Number(message.maxWidth) || 480);
+    var quality = Math.max(0.1, Math.min(1, Number(message.quality) || 0.82));
+    var deadline = Date.now() + 2000;
+    var paused = Boolean(video.paused || video.ended || !(video.duration > 0));
+    var wanted = paused ? 1 : count;
+    var frames = [];
+    var timestamps = [];
+    var lastTimestamp = null;
+    var stallCount = 0;
+    var canvas = document.createElement("canvas");
+    var context = canvas.getContext("2d");
+    if (!context) {
+      return { ok: false, error: "canvas-unavailable" };
+    }
+    for (var i = 0; i < wanted; i++) {
+      if (i > 0) {
+        if (Date.now() >= deadline) break;
+        await sleepMs(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+      }
+      if (!(video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0)) {
+        if (paused) break;
+        continue;
+      }
+      var stamp = Number(video.currentTime) || 0;
+      if (lastTimestamp !== null && Math.abs(stamp - lastTimestamp) < 0.001) {
+        stallCount += 1;
+        if (stallCount >= 2) break;
+      } else {
+        stallCount = 0;
+      }
+      lastTimestamp = stamp;
+      var scale = Math.min(1, maxWidth / Math.max(1, video.videoWidth));
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      try {
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        var dataUrl = canvas.toDataURL("image/jpeg", quality);
+      } catch (error) {
+        var rect = video.getBoundingClientRect();
+        return {
+          ok: false,
+          tainted: true,
+          video_rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+          device_pixel_ratio: window.devicePixelRatio || 1,
+          paused: paused,
+          current_time: stamp
+        };
+      }
+      var comma = dataUrl.indexOf(",");
+      frames.push(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
+      timestamps.push(stamp);
+    }
+    if (!frames.length) {
+      return { ok: false, error: "no-frames" };
+    }
+    return { ok: true, frames_base64: frames, timestamps_sec: timestamps, capture_source: "canvas" };
+  }
+
   function registerMessageListener() {
     ext.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       if (!message || typeof message !== "object") {
@@ -2702,6 +2794,15 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_CAPTURE_FRAMES") {
+        captureVideoFrames(message).then(function (result) {
+          sendResponse(result);
+        }).catch(function (error) {
+          sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+        });
+        return true;
+      }
+
       if (message.type === "DOOMFILTER_GET_LIVE_CAPTIONS") {
         try {
           state.captionPollEnabledUntil = Date.now() + 30000;
@@ -2709,18 +2810,6 @@
         } catch (error) {
           sendResponse({ ok: false, segments: [], error: error && error.message ? error.message : String(error) });
         }
-        return false;
-      }
-
-      if (message.type === "DOOMFILTER_GET_STATE") {
-        sendResponse({
-          ok: true,
-          armed: Boolean(state.timeline),
-          checkpoints: state.triggers.length,
-          videoFound: Boolean(state.video && state.video.isConnected),
-          enabled: state.enabled,
-          voiceMuted: state.voiceMuted
-        });
         return false;
       }
 

@@ -67,8 +67,10 @@ try:  # Running as a package: uvicorn backend.main:app
     )
 except ImportError:  # Running from inside backend/: uvicorn main:app / python main.py
     from deepfake_service import (
+        analyze_audio_bytes,
         analyze_image_bytes,
         analyze_image_url,
+        analyze_video_frames_base64,
         build_deepfake_trigger,
         get_deepfake_runtime_status,
     )
@@ -223,6 +225,11 @@ class DeepfakeAnalysis(BaseModel):
     lip_sync_lag_ms: float | None = None
     sampled_window_sec: list[float] = Field(default_factory=lambda: [5.0, 9.0])
     frames_analyzed: int = Field(default=0, ge=0)
+    ai_generated_score: float | None = Field(default=None, ge=0, le=1)
+    face_swap_score: float | None = Field(default=None, ge=0, le=1)
+    models_used: list[str] = Field(default_factory=list)
+    capture_source: str | None = None
+    face_detected: bool | None = None
 
 
 class TimelineResponse(BaseModel):
@@ -550,6 +557,14 @@ class AnalyzeImageRequest(BaseModel):
     image_base64: str | None = None
 
 
+_AUDIO_MAX_BYTES = 15 * 1024 * 1024
+
+
+class AnalyzeAudioRequest(BaseModel):
+    audio_base64: str = Field(..., min_length=1)
+    filename: str | None = Field(default=None, max_length=255)
+
+
 class AnalyzeDeepfakeRequest(BaseModel):
     url: str = Field(
         ...,
@@ -558,6 +573,19 @@ class AnalyzeDeepfakeRequest(BaseModel):
         description="Video URL to analyze for deepfake artifacts (YouTube, X/Twitter, or Instagram).",
     )
     video_title: str | None = Field(default=None, max_length=300)
+    video_frames: list[str] | None = Field(
+        default=None,
+        max_length=8,
+        description="Optional browser-captured JPEG frames (base64, each <=500 KB decoded). When non-empty, analysis runs in memory with zero yt-dlp/ffmpeg.",
+    )
+    frame_timestamps_sec: list[float] | None = Field(default=None, max_length=8)
+    capture_source: str | None = Field(default=None, max_length=32)
+
+    @field_validator("capture_source", mode="before")
+    @classmethod
+    def _clean_capture_source(cls, value: object) -> str | None:
+        text = str(value or "").strip().lower()
+        return text if text in {"canvas", "tab_capture"} else None
 
     @field_validator("url")
     @classmethod
@@ -584,7 +612,39 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        analysis = analyze_deepfake_video_full(url)
+        if payload.video_frames:
+            import base64 as _b64mod
+
+            valid_frames: list[str] = []
+            valid_timestamps: list[float] = []
+            timestamps_in = payload.frame_timestamps_sec or []
+            for index, frame_text in enumerate(payload.video_frames):
+                raw_text = str(frame_text or "").strip().split(",")[-1].strip()
+                try:
+                    decoded = _b64mod.b64decode(raw_text, validate=False) if raw_text else b""
+                except Exception:
+                    logger.warning("Dropping invalid base64 frame %s at endpoint", index)
+                    continue
+                if not decoded or len(decoded) > 500 * 1024:
+                    logger.warning("Dropping empty/oversize browser frame %s at endpoint", index)
+                    continue
+                valid_frames.append(frame_text)
+                ts_value = timestamps_in[index] if index < len(timestamps_in) else 0.0
+                try:
+                    ts_float = float(ts_value)
+                except (TypeError, ValueError):
+                    ts_float = 0.0
+                valid_timestamps.append(ts_float if math.isfinite(ts_float) and ts_float >= 0 else 0.0)
+            if valid_frames:
+                analysis = analyze_video_frames_base64(
+                    valid_frames, valid_timestamps, payload.capture_source
+                )
+            else:
+                # Frames were supplied but every one invalid: honest FAILED,
+                # no silent yt-dlp fallback (fallback is absent/empty only).
+                analysis = analyze_video_frames_base64([], [], payload.capture_source)
+        else:
+            analysis = analyze_deepfake_video_full(url)
     except Exception:
         logger.exception("Standalone deepfake scan failed for %s", url)
         analysis = {
@@ -653,6 +713,29 @@ def analyze_image_endpoint(payload: AnalyzeImageRequest, request: Request) -> di
     if payload.image_url:
         return {"deepfake_analysis": analyze_image_url(payload.image_url)}
     raise HTTPException(status_code=400, detail="Provide either image_url or image_base64.")
+
+
+@app.post("/analyze-audio")
+def analyze_audio_endpoint(payload: AnalyzeAudioRequest, request: Request) -> dict:
+    """Voice-clone check for a short audio clip (JSON base64).
+
+    Powers the Advanced-panel "Check Audio Clip" picker. Same API-key /
+    rate-limit guard as /analyze. Decoded audio is capped at 15 MB,
+    resampled to 16 kHz mono and truncated to 10 s in the service.
+    """
+    _enforce_analyze_access(request)
+    import base64
+
+    raw_text = payload.audio_base64.strip().split(",")[-1].strip()
+    try:
+        audio_bytes = base64.b64decode(raw_text, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 audio data.") from exc
+    if len(audio_bytes) > _AUDIO_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Audio clip exceeds the 15 MB limit.")
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio data.")
+    return analyze_audio_bytes(audio_bytes)
 
 
 @app.post("/analyze/stream")

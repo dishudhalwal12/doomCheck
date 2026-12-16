@@ -247,6 +247,21 @@
     els.verdictSummaryPill = document.getElementById("verdictSummaryPill");
     els.verdictReportList = document.getElementById("verdictReportList");
     els.floatBtn = document.getElementById("floatBtn");
+    els.audioFileInput = document.getElementById("audioFileInput");
+    els.audioCheckResult = document.getElementById("audioCheckResult");
+  }
+
+  function safeHttpUrl(value) {
+    if (typeof value !== "string") return null;
+    var raw = value.trim();
+    if (!raw) return null;
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed.href;
+    } catch (error) {
+      return null;
+    }
   }
 
   function clearStatusTimers() {
@@ -273,9 +288,10 @@
   }
 
   // Honest backend/forensics status in the header pill (never hardcoded).
-  function setHealthPill(stateName, label) {
+  function setHealthPill(stateName, label, title) {
     if (els.healthPill) {
       els.healthPill.dataset.state = stateName;
+      if (title) els.healthPill.title = title;
     }
     if (els.healthLabel) {
       els.healthLabel.textContent = label;
@@ -304,17 +320,24 @@
       }
       var data = await response.json();
       var status = String((data && data.deepfake_status) || "").toUpperCase();
-      if (status === "ACTIVE_LOCAL") {
-        setHealthPill("local", "LOCAL");
+      var llmConfigured = Boolean(data && data.llm_configured);
+      if (!llmConfigured) {
+        setHealthPill("warn", "NO LLM KEY", "Deepfake detection works locally, but fact-check needs an LLM API key configured on the backend.");
+      } else if (status === "DISABLED") {
+        setHealthPill("factcheck", "FACT-CHECK", "Fact-check is available; local deepfake forensics are disabled on the backend.");
+      } else if (status === "ACTIVE_LOCAL") {
+        setHealthPill("local", "LOCAL", "Local deepfake forensics and fact-check are available.");
       } else if (status === "ACTIVE_HF_API") {
-        setHealthPill("hf", "HF API");
+        setHealthPill("hf", "HF API", "Deepfake forensics via the Hugging Face Inference API; fact-check is available.");
       } else if (status === "DEGRADED_MISSING_DEPS") {
-        setHealthPill("degraded", "DEGRADED");
+        setHealthPill("degraded", "DEGRADED", "Backend reachable but some deepfake dependencies are missing.");
+      } else if (status) {
+        setHealthPill("degraded", "DEGRADED", "Backend reachable with an unexpected forensics status: " + status);
       } else {
-        setHealthPill("offline", "OFFLINE");
+        setHealthPill("offline", "OFFLINE", "Backend health response did not include a forensics status.");
       }
     } catch (error) {
-      setHealthPill("offline", "OFFLINE");
+      setHealthPill("offline", "OFFLINE", "Backend unreachable at " + BACKEND_URL + ".");
     } finally {
       clearTimeout(timer);
     }
@@ -471,6 +494,8 @@
       if (isDeepfakePipeline) {
         if (dfVerdict === "NO_FACE_DETECTED") {
           empty.textContent = "No clear face was found in the sampled video windows, so deepfake detection is inconclusive.";
+        } else if (dfVerdict === "SUSPICIOUS_MANIPULATION") {
+          empty.textContent = "Suspicious manipulation signals were flagged, but the score is below the checkpoint threshold, so no checkpoint was armed.";
         } else if (dfVerdict === "AUTHENTIC") {
           empty.textContent = "No deepfake artifacts were detected in the sampled faces.";
         } else {
@@ -521,15 +546,18 @@
         if (Array.isArray(t.sources) && t.sources.length) {
           var srcs = document.createElement("div");
           srcs.className = "verdict-item-sources";
-          t.sources.slice(0, 2).forEach(function (s) {
-            if (s && s.url) {
-              var a = document.createElement("a");
-              a.href = s.url;
-              a.target = "_blank";
-              a.rel = "noopener noreferrer";
-              a.textContent = "SOURCE OF TRUTH: " + (s.title || s.url);
-              srcs.appendChild(a);
-            }
+          var validSources = [];
+          t.sources.forEach(function (s) {
+            var safeUrl = s ? safeHttpUrl(s.url) : null;
+            if (safeUrl) validSources.push({ title: s.title, url: safeUrl });
+          });
+          validSources.slice(0, 2).forEach(function (s) {
+            var a = document.createElement("a");
+            a.href = s.url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = "SOURCE OF TRUTH: " + (s.title || s.url);
+            srcs.appendChild(a);
           });
           if (srcs.childNodes.length) {
             item.appendChild(srcs);
@@ -565,8 +593,23 @@
   // with createElement/textContent -- zero innerHTML, Trusted Types safe on
   // YouTube, X, and Instagram.
   function mountDraggableDoomWidget(timeline) {
-    var old = document.getElementById("doomfilter-floating-widget");
-    if (old) old.remove();
+    function doomSafeHttpUrl(value) {
+      if (typeof value !== "string") return null;
+      var raw = value.trim();
+      if (!raw) return null;
+      try {
+        var parsed = new URL(raw);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+        return parsed.href;
+      } catch (error) {
+        return null;
+      }
+    }
+    var oldFloat = document.getElementById("doomfilter-floating-widget") || document.getElementById("doomfilter-float-widget");
+    if (oldFloat) {
+      try { if (typeof oldFloat.__doomCleanup === "function") oldFloat.__doomCleanup(); } catch (error) { /* ignore */ }
+      oldFloat.remove();
+    }
 
     var box = document.createElement("div");
     box.id = "doomfilter-floating-widget";
@@ -635,7 +678,10 @@
       cursor: "pointer",
       lineHeight: "1"
     });
-    closeBtn.addEventListener("click", function () { box.remove(); });
+    closeBtn.addEventListener("click", function () {
+      try { if (typeof box.__doomCleanup === "function") box.__doomCleanup(); } catch (error) { /* ignore */ }
+      box.remove();
+    });
 
     head.appendChild(title);
     head.appendChild(closeBtn);
@@ -699,25 +745,33 @@
           exp.style.marginTop = "3px";
           card.appendChild(exp);
         }
-        if (Array.isArray(t.sources) && t.sources.length && t.sources[0] && t.sources[0].url) {
-          var srcLink = document.createElement("a");
-          srcLink.href = t.sources[0].url;
-          srcLink.target = "_blank";
-          srcLink.rel = "noopener noreferrer";
-          srcLink.textContent = "SOURCE OF TRUTH: " + (t.sources[0].title || t.sources[0].url);
-          Object.assign(srcLink.style, {
-            display: "inline-block",
-            marginTop: "6px",
-            padding: "5px 8px",
-            borderRadius: "6px",
-            background: "rgba(34, 197, 94, 0.12)",
-            border: "1px solid rgba(34, 197, 94, 0.45)",
-            color: "#39ff14",
-            fontSize: "12.5px",
-            fontWeight: "700",
-            textDecoration: "none"
+        if (Array.isArray(t.sources) && t.sources.length) {
+          var validFloatSources = [];
+          t.sources.forEach(function (s) {
+            var safeUrl = s ? doomSafeHttpUrl(s.url) : null;
+            if (safeUrl) validFloatSources.push({ title: s.title, url: safeUrl });
           });
-          card.appendChild(srcLink);
+          validFloatSources.slice(0, 2).forEach(function (s) {
+            var srcLink = document.createElement("a");
+            srcLink.href = s.url;
+            srcLink.target = "_blank";
+            srcLink.rel = "noopener noreferrer";
+            srcLink.textContent = "SOURCE OF TRUTH: " + (s.title || s.url);
+            Object.assign(srcLink.style, {
+              display: "inline-block",
+              marginTop: "6px",
+              marginRight: "6px",
+              padding: "5px 8px",
+              borderRadius: "6px",
+              background: "rgba(34, 197, 94, 0.12)",
+              border: "1px solid rgba(34, 197, 94, 0.45)",
+              color: "#39ff14",
+              fontSize: "12.5px",
+              fontWeight: "700",
+              textDecoration: "none"
+            });
+            card.appendChild(srcLink);
+          });
         }
         body.appendChild(card);
       });
@@ -739,16 +793,22 @@
       box.style.left = rect.left + "px";
       box.style.top = rect.top + "px";
     });
-    document.addEventListener("mousemove", function (e) {
+    function onDragMove(e) {
       if (!dragging) return;
       var x = Math.max(8, Math.min(window.innerWidth - box.offsetWidth - 8, e.clientX - offsetX));
       var y = Math.max(8, Math.min(window.innerHeight - 48, e.clientY - offsetY));
       box.style.left = x + "px";
       box.style.top = y + "px";
-    });
-    document.addEventListener("mouseup", function () {
+    }
+    function onDragEnd() {
       dragging = false;
-    });
+    }
+    document.addEventListener("mousemove", onDragMove);
+    document.addEventListener("mouseup", onDragEnd);
+    box.__doomCleanup = function () {
+      document.removeEventListener("mousemove", onDragMove);
+      document.removeEventListener("mouseup", onDragEnd);
+    };
   }
 
   function renderForensics(analysis) {
@@ -828,6 +888,9 @@
     // stay enabled; the deepfake action still waits for the scan to finish.
     els.scanBtn.disabled = !info.scanSupported || (state.busy && !scanning);
     els.deepfakeBtn.disabled = state.busy || !info.scanSupported;
+    if (els.floatBtn) {
+      els.floatBtn.disabled = !state.lastTimeline;
+    }
 
     els.scanBtn.title = info.scanSupported
       ? scanning
@@ -858,7 +921,7 @@
       }
       if (els.scanBtnLabel) {
         els.scanBtnLabel.textContent =
-          "PART " + partNum + "/" + totalNum + " \u00b7 " + (Number(armed) || 0) + " ARMED";
+          "PART " + partNum + "/" + totalNum + " \u00b7 " + (Number(armed) || 0) + " ARMED \u2715 Cancel";
       }
     }
   }
@@ -905,7 +968,12 @@
     } else if (!state.busy) {
       resetDeepfakeProgress();
     }
-    els.scanBtnLabel.textContent = scanning ? "Cancel Scan" : "Scan This Video";
+    els.scanBtnLabel.textContent = scanning ? "Cancel Scan \u2715" : "Scan This Video";
+    if (scanning) {
+      if (typeof els.scanBtn.setAttribute === "function") els.scanBtn.setAttribute("aria-label", "Cancel active scan");
+    } else if (typeof els.scanBtn.removeAttribute === "function") {
+      els.scanBtn.removeAttribute("aria-label");
+    }
     els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Detect Deepfake";
     syncControls();
   }
@@ -2361,6 +2429,98 @@
     }
   }
 
+  function cropScreenshotToJpegBase64(dataUrl, rect, dpr) {
+    return new Promise(function (resolve, reject) {
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var sx = Math.max(0, Math.round((Number(rect.left) || 0) * dpr));
+          var sy = Math.max(0, Math.round((Number(rect.top) || 0) * dpr));
+          var sw = Math.max(1, Math.round((Number(rect.width) || 0) * dpr));
+          var sh = Math.max(1, Math.round((Number(rect.height) || 0) * dpr));
+          var canvas = document.createElement("canvas");
+          var maxW = 480;
+          var scale = Math.min(1, maxW / sw);
+          canvas.width = Math.max(1, Math.round(sw * scale));
+          canvas.height = Math.max(1, Math.round(sh * scale));
+          var ctx = canvas.getContext("2d");
+          ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+          var out = canvas.toDataURL("image/jpeg", 0.82);
+          var comma = out.indexOf(",");
+          resolve(comma >= 0 ? out.slice(comma + 1) : out);
+        } catch (error) {
+          reject(error);
+        }
+      };
+      img.onerror = function () { reject(new Error("screenshot decode failed")); };
+      img.src = dataUrl;
+    });
+  }
+
+  async function captureFramesViaTab(tab, tainted) {
+    var empty = { frames_base64: [], timestamps_sec: [], capture_source: "tab_capture" };
+    if (!ext.tabs || typeof ext.tabs.captureVisibleTab !== "function" || !tab) {
+      return empty;
+    }
+    var windowId = typeof tab.windowId === "number" ? tab.windowId : null;
+    var rect = tainted.video_rect || {};
+    var dpr = Number(tainted.device_pixel_ratio) || window.devicePixelRatio || 1;
+    var baseTime = Number(tainted.current_time) || 0;
+    var wanted = tainted.paused ? 1 : 2;
+    var frames = [];
+    var timestamps = [];
+    for (var i = 0; i < wanted; i++) {
+      if (i > 0) {
+        await new Promise(function (resolve) { setTimeout(resolve, 600); });
+      }
+      try {
+        var shot = await ext.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 82 });
+        var cropped = await cropScreenshotToJpegBase64(shot, rect, dpr);
+        if (cropped) {
+          frames.push(cropped);
+          timestamps.push(baseTime + i * 0.6);
+        }
+      } catch (error) {
+        break;
+      }
+    }
+    return { frames_base64: frames, timestamps_sec: timestamps, capture_source: "tab_capture" };
+  }
+
+  async function collectDeepfakeFrames(tab) {
+    var empty = { frames_base64: [], timestamps_sec: [], capture_source: null };
+    if (!tab || typeof tab.id !== "number" || !ext.tabs || typeof ext.tabs.sendMessage !== "function") {
+      return empty;
+    }
+    var response = null;
+    try {
+      var messagePromise = ext.tabs.sendMessage(tab.id, {
+        type: "DOOMFILTER_CAPTURE_FRAMES",
+        count: 6,
+        intervalMs: 250,
+        maxWidth: 480,
+        quality: 0.82
+      });
+      var timeoutPromise = new Promise(function (resolve) {
+        setTimeout(function () { resolve(null); }, 2600);
+      });
+      response = await Promise.race([messagePromise, timeoutPromise]);
+    } catch (error) {
+      return empty;
+    }
+    if (response && response.ok && Array.isArray(response.frames_base64) && response.frames_base64.length) {
+      return {
+        frames_base64: response.frames_base64.slice(0, 8),
+        timestamps_sec: Array.isArray(response.timestamps_sec) ? response.timestamps_sec.slice(0, 8) : [],
+        capture_source: "canvas"
+      };
+    }
+    if (response && response.tainted) {
+      return captureFramesViaTab(tab, response);
+    }
+    return empty;
+  }
+
   async function handleDeepfakeClick() {
     if (state.busy) {
       return;
@@ -2413,15 +2573,25 @@
     }, 500);
 
     try {
+      var captured = await collectDeepfakeFrames(tab);
+      if (seq !== state.actionSeq) {
+        return;
+      }
+      var deepfakePayload = {
+        url: requestUrl,
+        video_title: cleanVideoTitle(tab) || undefined
+      };
+      if (captured.frames_base64.length) {
+        deepfakePayload.video_frames = captured.frames_base64.slice(0, 8);
+        deepfakePayload.frame_timestamps_sec = captured.timestamps_sec.slice(0, 8);
+        deepfakePayload.capture_source = captured.capture_source || undefined;
+      }
       var data = await requestJson(
         "/analyze-deepfake",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: requestUrl,
-            video_title: cleanVideoTitle(tab) || undefined
-          })
+          body: JSON.stringify(deepfakePayload)
         },
         ANALYZE_TIMEOUT_MS
       );
@@ -2458,6 +2628,14 @@
 
       var verdict = String(analysis.verdict || "UNKNOWN").toUpperCase();
       var risk = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION";
+      var ensembleNote = "";
+      var aiPct = Number(analysis.ai_generated_score);
+      var facePct = Number(analysis.face_swap_score);
+      var ensembleParts = [];
+      if (Number.isFinite(aiPct)) ensembleParts.push("AI-generated " + Math.floor(Math.max(0, Math.min(1, aiPct)) * 100) + "%");
+      if (Number.isFinite(facePct)) ensembleParts.push("Face-swap " + Math.floor(Math.max(0, Math.min(1, facePct)) * 100) + "%");
+      if (analysis.capture_source) ensembleParts.push("via " + String(analysis.capture_source));
+      if (ensembleParts.length) ensembleNote = " " + ensembleParts.join(" \u00b7 ") + ".";
       var armNote = "";
       if (triggers.length) {
         try {
@@ -2480,19 +2658,19 @@
         setStatus(
           "error",
           verdict === "DEEPFAKE_DETECTED" ? "Deepfake detected" : "Suspicious manipulation",
-          (analysis.reason || "Face and lip-sync forensics flagged manipulation.") + armNote
+          (analysis.reason || "Face and lip-sync forensics flagged manipulation.") + ensembleNote + armNote
         );
       } else if (verdict === "NO_FACE_DETECTED") {
         setStatus(
           "success",
           "No face detected",
-          "No clear face was found in the sampled windows, so deepfake detection is inconclusive." + armNote
+          "No clear face was found in the sampled windows, so deepfake detection is inconclusive." + ensembleNote + armNote
         );
       } else {
         setStatus(
           "success",
           "No deepfake detected",
-          (analysis.reason || "The sampled faces look authentic.") + armNote
+          (analysis.reason || "The sampled faces look authentic.") + ensembleNote + armNote
         );
       }
     } catch (error) {
@@ -2553,6 +2731,13 @@
         state.abortController = null;
       }
       setBusy(false, null);
+      state.lastTimeline = null;
+      if (els.verdictReportPanel) {
+        els.verdictReportPanel.hidden = true;
+      }
+      if (els.verdictReportList) {
+        els.verdictReportList.textContent = "";
+      }
       syncControls();
       state.lastDeepfakeAnalysis = null;
       resetForensics();
@@ -2601,6 +2786,64 @@
     }
   }
 
+  async function handleAudioFile(file) {
+    if (!els.audioCheckResult || !file) {
+      return;
+    }
+    var resultEl = els.audioCheckResult;
+    if (file.size > 15 * 1024 * 1024) {
+      resultEl.textContent = "Audio clip is larger than 15 MB.";
+      resultEl.dataset.kind = "danger";
+      return;
+    }
+    resultEl.textContent = "Checking audio clip for voice cloning\u2026";
+    delete resultEl.dataset.kind;
+    if (els.audioFileInput) {
+      els.audioFileInput.disabled = true;
+      els.audioFileInput.value = "";
+    }
+    try {
+      var dataUrl = await new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(String(reader.result || "")); };
+        reader.onerror = function () { reject(new Error("Could not read the selected audio file.")); };
+        reader.readAsDataURL(file);
+      });
+      var comma = dataUrl.indexOf(",");
+      var audioBase64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      var data = await requestJson(
+        "/analyze-audio",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ audio_base64: audioBase64, filename: file.name || undefined })
+        },
+        120000
+      );
+      var verdict = String((data && data.verdict) || "UNKNOWN").replace(/_/g, " ");
+      var fake = Number(data && data.fake_probability);
+      var real = Number(data && data.real_probability);
+      var pctText = "";
+      if (Number.isFinite(fake)) pctText += " Fake " + Math.round(Math.max(0, Math.min(1, fake)) * 100) + "%";
+      if (Number.isFinite(real)) pctText += " \u00b7 Real " + Math.round(Math.max(0, Math.min(1, real)) * 100) + "%";
+      resultEl.textContent = verdict + pctText + (data && data.duration_sec ? " \u00b7 " + Number(data.duration_sec).toFixed(1) + "s analyzed" : "");
+      if (verdict.indexOf("CLONE") >= 0 || verdict.indexOf("SUSPICIOUS") >= 0) {
+        resultEl.dataset.kind = "danger";
+      } else if (data && data.status === "COMPLETED") {
+        resultEl.dataset.kind = "safe";
+      } else {
+        delete resultEl.dataset.kind;
+      }
+    } catch (error) {
+      resultEl.textContent = friendlyError(error);
+      resultEl.dataset.kind = "danger";
+    } finally {
+      if (els.audioFileInput) {
+        els.audioFileInput.disabled = false;
+      }
+    }
+  }
+
   function bindEvents() {
     els.scanBtn.addEventListener("click", function () {
       handleScanClick();
@@ -2638,6 +2881,15 @@
         els.advancedPanel.classList.toggle("is-open", opening);
         els.advancedPanel.hidden = !opening;
         els.advancedToggle.setAttribute("aria-expanded", opening ? "true" : "false");
+      });
+    }
+
+    if (els.audioFileInput) {
+      els.audioFileInput.addEventListener("change", function () {
+        var picked = els.audioFileInput.files && els.audioFileInput.files[0];
+        if (picked) {
+          handleAudioFile(picked);
+        }
       });
     }
 

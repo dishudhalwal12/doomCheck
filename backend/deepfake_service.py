@@ -43,6 +43,16 @@ logger = logging.getLogger(__name__)
 # as primary). Using the inverted model made real videos report ~45% "REAL".
 DEFAULT_VIT_MODEL = "Wvolf/ViT_Deepfake_Detection"
 DEFAULT_VIT_FALLBACK_MODEL = "prithivMLmods/Deep-Fake-Detector-v2-Model"
+DEFAULT_SECONDARY_MODEL = "prithivMLmods/AI-vs-Deepfake-vs-Real-Siglip2"
+DEFAULT_AI_IMAGE_MODEL = "Ateeqq/ai-vs-human-image-detector"
+DEFAULT_AUDIO_MODEL = "MelodyMachine/Deepfake-audio-detection-V2"
+_ENSEMBLE_SUSPICIOUS_THRESHOLD = 0.50
+_ENSEMBLE_DEEPFAKE_THRESHOLD = 0.78
+_MODEL_DISABLE_VALUES = {"off", "false", "none", "0"}
+_MAX_FRAME_BASE64_BYTES = 500 * 1024
+_AUDIO_MAX_BYTES = 15 * 1024 * 1024
+_AUDIO_SAMPLE_RATE = 16000
+_AUDIO_MAX_SECONDS = 10.0
 DEFAULT_DETECTION_THRESHOLD = 0.5
 DEFAULT_WINDOW_SEC = 4.0
 DEFAULT_NO_CLAIM_WINDOW = (5.0, 9.0)
@@ -67,6 +77,12 @@ _FACELANDMARKER_URL = (
 _VIT_LOCK = threading.Lock()
 _VIT_PIPELINES: dict[str, Any] = {}
 _VIT_FAILED_MODELS: set[str] = set()
+_IMAGE_MODEL_LOCK = threading.Lock()
+_IMAGE_PIPELINES: dict[str, Any] = {}
+_IMAGE_FAILED_MODELS: set[str] = set()
+_AUDIO_MODEL_LOCK = threading.Lock()
+_AUDIO_PIPELINES: dict[str, Any] = {}
+_AUDIO_FAILED_MODELS: set[str] = set()
 _FACE_CASCADE: Any | None = None
 _FACE_CASCADE_TRIED = False
 _YUNET_DETECTORS: dict[str, Any] = {}
@@ -141,6 +157,33 @@ def get_vit_models() -> list[str]:
         or DEFAULT_VIT_FALLBACK_MODEL
     )
     return [primary] if primary == fallback else [primary, fallback]
+
+
+def _configured_model(env_name: str, default: str) -> str | None:
+    """Model id from env; unset -> default, disable sentinel -> None."""
+    raw = os.getenv(env_name)
+    if raw is None:
+        return default
+    value = raw.strip()
+    if value.lower() in _MODEL_DISABLE_VALUES:
+        return None
+    return value or default
+
+
+def get_secondary_model() -> str | None:
+    return _configured_model("DEEPFAKE_SECONDARY_MODEL", DEFAULT_SECONDARY_MODEL)
+
+
+def get_ai_image_model() -> str | None:
+    return _configured_model("AI_IMAGE_DETECTOR_MODEL", DEFAULT_AI_IMAGE_MODEL)
+
+
+def get_audio_model() -> str | None:
+    return _configured_model("AUDIO_DEEPFAKE_MODEL", DEFAULT_AUDIO_MODEL)
+
+
+def _hf_token_configured() -> bool:
+    return bool((os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip())
 
 
 def _clamp01(value: float) -> float:
@@ -268,6 +311,11 @@ def _base_analysis(
     frames: int = 0,
     windows_analyzed: Sequence[Sequence[float]] | None = None,
     trigger_sec: float | None = None,
+    ai_generated: float | None = None,
+    face_swap: float | None = None,
+    models_used: Sequence[str] | None = None,
+    capture_source: str | None = None,
+    face_detected: bool | None = None,
 ) -> dict[str, Any]:
     analysis: dict[str, Any] = {
         "status": status,
@@ -288,6 +336,16 @@ def _base_analysis(
         ]
     if trigger_sec is not None and math.isfinite(float(trigger_sec)):
         analysis["trigger_sec"] = round(float(trigger_sec), 3)
+    if ai_generated is not None:
+        analysis["ai_generated_score"] = round(_clamp01(ai_generated), 4)
+    if face_swap is not None:
+        analysis["face_swap_score"] = round(_clamp01(face_swap), 4)
+    if models_used:
+        analysis["models_used"] = [str(m) for m in models_used]
+    if capture_source:
+        analysis["capture_source"] = str(capture_source)
+    if face_detected is not None:
+        analysis["face_detected"] = bool(face_detected)
     return analysis
 
 
@@ -819,6 +877,590 @@ def _vit_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
     if len(results) < len(crops_bgr):
         results = list(results) + [None] * (len(crops_bgr) - len(results))
     return results[: len(crops_bgr)]
+
+
+# ---------------------------------------------------------------------------
+# Ensemble helpers (v1.3.0): label normalization, secondary image models,
+# calibrated late fusion, browser-frame analysis, image ensemble, audio.
+# Legacy fuse_deepfake_scores above is intentionally unchanged.
+# ---------------------------------------------------------------------------
+
+def _label_scores_flat(items: Any) -> list[tuple[str, float]]:
+    flat: list[dict[str, Any]] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            if "label" in value or "score" in value:
+                flat.append(value)
+            else:
+                for nested in value.values():
+                    collect(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                collect(nested)
+
+    collect(items)
+    out: list[tuple[str, float]] = []
+    for item in flat:
+        label = str(item.get("label") or "").strip().lower()
+        if not label:
+            continue
+        try:
+            score = float(item.get("score", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        if score > 1.0 and score <= 100.0:
+            score /= 100.0
+        out.append((label, _clamp01(score)))
+    return out
+
+
+def _siglip2_scores_from_labels(items: Any) -> dict[str, float] | None:
+    """Normalize SigLIP2 output to {real, deepfake, ai_generated} by label name."""
+    groups: dict[str, float] = {}
+    for label, score in _label_scores_flat(items):
+        if "ai" in label or "generated" in label or "artificial" in label or "synthetic" in label:
+            key = "ai_generated"
+        elif "deepfake" in label or "fake" in label or "spoof" in label or "manipulat" in label:
+            key = "deepfake"
+        elif "real" in label or "human" in label or "authentic" in label or "genuine" in label:
+            key = "real"
+        else:
+            continue
+        groups[key] = max(groups.get(key, 0.0), score)
+    if "ai_generated" not in groups and "deepfake" not in groups:
+        return None
+    total = sum(groups.values())
+    if total <= 0:
+        return None
+    return {
+        "real": round(_clamp01(groups.get("real", 0.0) / total), 4),
+        "deepfake": round(_clamp01(groups.get("deepfake", 0.0) / total), 4),
+        "ai_generated": round(_clamp01(groups.get("ai_generated", 0.0) / total), 4),
+    }
+
+
+def _ai_generated_prob_from_labels(items: Any) -> float | None:
+    ai_score: float | None = None
+    human_score: float | None = None
+    for label, score in _label_scores_flat(items):
+        if (
+            "ai-generated" in label or "ai generated" in label or label.startswith("ai")
+            or "artificial" in label or "synthetic" in label or "generated" in label
+        ):
+            ai_score = score if ai_score is None else max(ai_score, score)
+        elif "human" in label or "real" in label or "authentic" in label or "genuine" in label:
+            human_score = score if human_score is None else max(human_score, score)
+    if ai_score is not None and human_score is not None and (ai_score + human_score) > 0:
+        return _clamp01(ai_score / (ai_score + human_score))
+    if ai_score is not None:
+        return _clamp01(ai_score)
+    if human_score is not None:
+        return _clamp01(1.0 - human_score)
+    return None
+
+
+def _audio_probs_from_labels(items: Any) -> tuple[float | None, float | None]:
+    fake_score: float | None = None
+    real_score: float | None = None
+    for label, score in _label_scores_flat(items):
+        if any(t in label for t in ("fake", "spoof", "deepfake", "clone", "synthetic", "generated")):
+            fake_score = score if fake_score is None else max(fake_score, score)
+        elif any(t in label for t in ("real", "human", "bonafide", "bona fide", "authentic", "genuine")):
+            real_score = score if real_score is None else max(real_score, score)
+    if fake_score is not None and real_score is not None and (fake_score + real_score) > 0:
+        fake = _clamp01(fake_score / (fake_score + real_score))
+        return round(fake, 4), round(_clamp01(1.0 - fake), 4)
+    if fake_score is not None:
+        fake = _clamp01(fake_score)
+        return round(fake, 4), round(_clamp01(1.0 - fake), 4)
+    if real_score is not None:
+        real = _clamp01(real_score)
+        return round(_clamp01(1.0 - real), 4), round(real, 4)
+    return None, None
+
+
+def _image_pipeline_raw(model_id: str, images_bgr: Sequence[Any]) -> list[Any]:
+    """Run a lazy local image-classification pipeline; [None]*n on any failure."""
+    none_results: list[Any] = [None] * len(images_bgr)
+    if not model_id or not images_bgr:
+        return none_results
+    try:
+        import cv2
+        from PIL import Image
+        from transformers import pipeline as hf_pipeline
+    except Exception as exc:
+        logger.debug("transformers/Pillow unavailable for image ensemble: %s", exc)
+        return none_results
+    images = []
+    for image in images_bgr:
+        try:
+            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB) if image.ndim == 3 else image
+            images.append(Image.fromarray(rgb))
+        except Exception:
+            return none_results
+    with _IMAGE_MODEL_LOCK:
+        if model_id in _IMAGE_FAILED_MODELS:
+            return none_results
+        classifier = _IMAGE_PIPELINES.get(model_id)
+        if classifier is None:
+            try:
+                classifier = hf_pipeline("image-classification", model=model_id, device=-1)
+                _IMAGE_PIPELINES[model_id] = classifier
+            except Exception as exc:
+                logger.warning("Could not load image model %s: %s", model_id, exc)
+                _IMAGE_FAILED_MODELS.add(model_id)
+                return none_results
+        try:
+            raw = classifier(images)
+        except Exception as exc:
+            logger.warning("Image model %s inference failed: %s", model_id, exc)
+            _IMAGE_FAILED_MODELS.add(model_id)
+            return none_results
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return none_results
+    if len(raw) < len(images_bgr):
+        raw = list(raw) + [None] * (len(images_bgr) - len(raw))
+    return list(raw)[: len(images_bgr)]
+
+
+def _secondary_siglip2_probabilities(images_bgr: Sequence[Any]) -> list[dict[str, float] | None]:
+    """Per-image {real, deepfake, ai_generated} from the SigLIP2 model, or None."""
+    if not images_bgr:
+        return []
+    model_id = get_secondary_model()
+    if model_id is None or _hf_token_configured():
+        # HF-token mode preserves minimal-RAM locals: skip local secondaries.
+        return [None] * len(images_bgr)
+    raw = _image_pipeline_raw(model_id, images_bgr)
+    return [_siglip2_scores_from_labels(item) if item is not None else None for item in raw]
+
+
+def _ai_image_probabilities(images_bgr: Sequence[Any]) -> list[float | None]:
+    """Per-image AI-generated probability from Ateeqq (or configured model)."""
+    if not images_bgr:
+        return []
+    model_id = get_ai_image_model()
+    if model_id is None or _hf_token_configured():
+        return [None] * len(images_bgr)
+    raw = _image_pipeline_raw(model_id, images_bgr)
+    return [_ai_generated_prob_from_labels(item) if item is not None else None for item in raw]
+
+
+def _ensemble_verdict(score: float) -> str:
+    if score >= _ENSEMBLE_DEEPFAKE_THRESHOLD:
+        return "DEEPFAKE_DETECTED"
+    if score >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+        return "SUSPICIOUS_MANIPULATION"
+    return "AUTHENTIC"
+
+
+def fuse_ensemble_frame(
+    wvolf_prob: float | None,
+    siglip_scores: dict[str, float] | None,
+    fft_score: float | None,
+) -> float | None:
+    """Per-frame calibrated fusion (new paths only).
+
+    0.50*Wvolf + 0.35*SigLIP2(fake+ai) + 0.15*FFT; without Model B use
+    0.65*Wvolf + 0.35*FFT; renormalize when a signal is missing.
+    """
+    wvolf = _clamp01(wvolf_prob) if wvolf_prob is not None and math.isfinite(float(wvolf_prob)) else None
+    fft = _clamp01(fft_score) if fft_score is not None and math.isfinite(float(fft_score)) else None
+    siglip_fake_ai: float | None = None
+    if siglip_scores is not None:
+        siglip_fake_ai = _clamp01(
+            float(siglip_scores.get("deepfake", 0.0)) + float(siglip_scores.get("ai_generated", 0.0))
+        )
+    if siglip_fake_ai is None:
+        if wvolf is not None and fft is not None:
+            return _clamp01(0.65 * wvolf + 0.35 * fft)
+        if wvolf is not None:
+            return wvolf
+        return fft
+    components: list[tuple[float, float]] = []
+    if wvolf is not None:
+        components.append((0.50, wvolf))
+    components.append((0.35, siglip_fake_ai))
+    if fft is not None:
+        components.append((0.15, fft))
+    total_weight = sum(weight for weight, _value in components)
+    return _clamp01(sum(weight * value for weight, value in components) / total_weight)
+
+
+def _median_or_none(values: Sequence[float]) -> float | None:
+    clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not clean:
+        return None
+    clean.sort()
+    middle = len(clean) // 2
+    if len(clean) % 2 == 1:
+        return clean[middle]
+    return (clean[middle - 1] + clean[middle]) / 2.0
+
+
+def _decode_base64_frame(frame_b64: str) -> bytes | None:
+    if not isinstance(frame_b64, str) or not frame_b64.strip():
+        return None
+    import base64 as _b64
+
+    raw_text = frame_b64.strip().split(",")[-1].strip()
+    try:
+        decoded = _b64.b64decode(raw_text, validate=False)
+    except Exception:
+        return None
+    if not decoded or len(decoded) > _MAX_FRAME_BASE64_BYTES:
+        return None
+    return decoded
+
+
+def analyze_video_frames_base64(
+    video_frames: Sequence[str],
+    frame_timestamps_sec: Sequence[float] | None = None,
+    capture_source: str | None = None,
+) -> dict[str, Any]:
+    """Analyze browser-captured JPEG frames in memory (zero yt-dlp/ffmpeg).
+
+    Ensemble: Wvolf ViT on face crops + SigLIP2 (real/deepfake/ai) +
+    FFT, fused per frame and aggregated by median. Verdict thresholds
+    0.50/0.78; SUSPICIOUS never arms a checkpoint (build_deepfake_trigger
+    only arms DEEPFAKE_DETECTED).
+    """
+    if not deepfake_enabled():
+        return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0), capture_source=capture_source)
+    timestamps: list[float] = []
+    if frame_timestamps_sec is not None:
+        for value in frame_timestamps_sec:
+            try:
+                ts = float(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                ts = 0.0
+            timestamps.append(ts if math.isfinite(ts) and ts >= 0 else 0.0)
+    try:
+        import cv2
+        import numpy as np
+    except Exception as exc:
+        logger.warning("OpenCV unavailable for browser-frame analysis: %s", exc)
+        return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0), capture_source=capture_source)
+
+    decoded_frames: list[Any] = []
+    decoded_timestamps: list[float] = []
+    for index, frame_b64 in enumerate(video_frames or []):
+        decoded = _decode_base64_frame(frame_b64)
+        if decoded is None:
+            logger.warning("Dropping undecodable/oversize browser frame %s", index)
+            continue
+        try:
+            arr = np.frombuffer(decoded, dtype=np.uint8)
+            frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception:
+            frame_bgr = None
+        if frame_bgr is None:
+            logger.warning("Dropping browser frame %s: cv2 could not decode", index)
+            continue
+        decoded_frames.append(frame_bgr)
+        decoded_timestamps.append(timestamps[index] if index < len(timestamps) else 0.0)
+
+    if not decoded_frames:
+        return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0), capture_source=capture_source)
+
+    window: tuple[float, float] = (min(decoded_timestamps), max(decoded_timestamps))
+    face_entries: list[dict[str, Any]] = []
+    for frame_bgr, ts in zip(decoded_frames, decoded_timestamps, strict=False):
+        box = _detect_face_box(frame_bgr)
+        if box is None:
+            continue
+        try:
+            crop = _crop_face(frame_bgr, box)
+        except Exception:
+            x, y, w, h = box
+            crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
+        if crop is None or getattr(crop, "size", 0) == 0:
+            continue
+        face_entries.append({"crop": crop, "timestamp": float(ts)})
+
+    if not face_entries:
+        return _base_analysis(
+            "COMPLETED", "NO_FACE_DETECTED", window,
+            score=0.0, frames=len(decoded_frames),
+            capture_source=capture_source, face_detected=False,
+        )
+
+    crops = [entry["crop"] for entry in face_entries]
+    resized = [cv2.resize(crop, (TARGET_FACE_SIZE, TARGET_FACE_SIZE)) for crop in crops]
+    fft_scores: list[float] = []
+    for crop_resized in resized:
+        gray = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2GRAY) if crop_resized.ndim == 3 else crop_resized
+        fft_scores.append(float(compute_fft_artifact_score(gray)))
+    try:
+        wvolf_probs = _vit_fake_probabilities(resized)
+    except Exception as exc:
+        logger.warning("Wvolf scoring failed for browser frames: %s", exc)
+        wvolf_probs = [None] * len(resized)
+    try:
+        siglip_results = _secondary_siglip2_probabilities(crops)
+    except Exception as exc:
+        logger.warning("SigLIP2 scoring failed for browser frames: %s", exc)
+        siglip_results = [None] * len(crops)
+
+    fused_scores: list[float] = []
+    face_timestamps: list[float] = []
+    wvolf_values: list[float] = []
+    ai_values: list[float] = []
+    for entry, wvolf, siglip, fft in zip(face_entries, wvolf_probs, siglip_results, fft_scores, strict=False):
+        fused = fuse_ensemble_frame(wvolf, siglip, fft)
+        if fused is None:
+            continue
+        fused_scores.append(fused)
+        face_timestamps.append(float(entry["timestamp"]))
+        if wvolf is not None:
+            wvolf_values.append(float(wvolf))
+        if siglip is not None:
+            ai_values.append(float(siglip.get("ai_generated", 0.0)))
+    if not fused_scores:
+        return _base_analysis(
+            "FAILED", "UNKNOWN", window, frames=len(face_entries),
+            capture_source=capture_source, face_detected=True,
+        )
+    median_score = _median_or_none(fused_scores) or 0.0
+    median_wvolf = _median_or_none(wvolf_values)
+    median_ai = _median_or_none(ai_values)
+    median_fft = _median_or_none(fft_scores)
+    trigger_sec = _median_or_none(face_timestamps)
+    verdict = _ensemble_verdict(median_score)
+    models_used: list[str] = []
+    if wvolf_values:
+        models_used.append(get_vit_models()[0])
+    if ai_values:
+        secondary = get_secondary_model()
+        if secondary:
+            models_used.append(secondary)
+    if fft_scores:
+        models_used.append("FFT")
+    return _base_analysis(
+        "COMPLETED", verdict, window,
+        score=median_score, visual=median_wvolf, fft=median_fft,
+        frames=len(fused_scores),
+        windows_analyzed=[[round(window[0], 3), round(window[1], 3)]],
+        trigger_sec=trigger_sec,
+        ai_generated=median_ai, face_swap=median_wvolf,
+        models_used=models_used, capture_source=capture_source,
+        face_detected=True,
+    )
+
+
+def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
+    """Dual-detector image score: Ateeqq (full image) + Wvolf/FFT (face only).
+
+    Overall score is max(ai_generated, face_swap) when both are present:
+    the detectors catch distinct fake types, so averaging would dilute
+    single-type fakes. Used by analyze_image_bytes and the benchmark's
+    --ensemble mode. score_face_image (legacy benchmark) is untouched.
+    """
+    import numpy as np
+
+    arr = np.asarray(image_bgr)
+    if arr.size == 0:
+        return {
+            "deepfake_score": 0.0, "verdict": "UNKNOWN", "ai_generated_score": None,
+            "face_swap_score": None, "visual_vit_prob": None, "fft_artifact_score": None,
+            "face_detected": False, "models_used": [],
+        }
+    box = _detect_face_box(arr)
+    face_detected = box is not None
+    models_used: list[str] = []
+    try:
+        ai_values = _ai_image_probabilities([arr])
+    except Exception as exc:
+        logger.warning("AI-image detector failed: %s", exc)
+        ai_values = [None]
+    ai_generated = ai_values[0] if ai_values else None
+    if ai_generated is not None and get_ai_image_model():
+        models_used.append(str(get_ai_image_model()))
+    face_swap: float | None = None
+    visual_prob: float | None = None
+    fft_score: float | None = None
+    if face_detected:
+        import cv2
+
+        crop = _crop_face(arr, box) if box is not None else arr
+        if crop.size == 0:
+            crop = arr
+        crop_resized = cv2.resize(crop, (TARGET_FACE_SIZE, TARGET_FACE_SIZE))
+        gray = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2GRAY) if crop_resized.ndim == 3 else crop_resized
+        fft_score = float(compute_fft_artifact_score(gray))
+        try:
+            vit_probs = _vit_fake_probabilities([crop_resized])
+        except Exception as exc:
+            logger.warning("Wvolf scoring failed for image: %s", exc)
+            vit_probs = [None]
+        visual_prob = next((p for p in vit_probs if p is not None), None)
+        if visual_prob is not None:
+            face_swap = _clamp01(0.85 * float(visual_prob) + 0.15 * float(fft_score))
+            models_used.append(get_vit_models()[0])
+        else:
+            face_swap = _clamp01(float(fft_score))
+        models_used.append("FFT")
+    present = [v for v in (ai_generated, face_swap) if v is not None]
+    if not present:
+        return {
+            "deepfake_score": 0.0, "verdict": "UNKNOWN", "ai_generated_score": None,
+            "face_swap_score": round(face_swap, 4) if face_swap is not None else None,
+            "visual_vit_prob": round(float(visual_prob), 4) if visual_prob is not None else None,
+            "fft_artifact_score": round(float(fft_score), 4) if fft_score is not None else None,
+            "face_detected": face_detected, "models_used": models_used,
+        }
+    score = max(float(v) for v in present)
+    return {
+        "deepfake_score": round(_clamp01(score), 4),
+        "verdict": _ensemble_verdict(score),
+        "ai_generated_score": round(float(ai_generated), 4) if ai_generated is not None else None,
+        "face_swap_score": round(float(face_swap), 4) if face_swap is not None else None,
+        "visual_vit_prob": round(float(visual_prob), 4) if visual_prob is not None else None,
+        "fft_artifact_score": round(float(fft_score), 4) if fft_score is not None else None,
+        "face_detected": face_detected,
+        "models_used": models_used,
+    }
+
+
+def _decode_audio_pcm16k(audio_bytes: bytes) -> tuple[Any | None, float]:
+    """Decode audio to 16 kHz mono float32 via PyAV (in-memory, no ffmpeg)."""
+    if not audio_bytes:
+        return None, 0.0
+    try:
+        import av
+        import numpy as np
+    except Exception as exc:
+        logger.warning("PyAV unavailable for audio decoding: %s", exc)
+        return None, 0.0
+    import io
+
+    max_samples = int(_AUDIO_SAMPLE_RATE * _AUDIO_MAX_SECONDS)
+    chunks: list[Any] = []
+    total = 0
+
+    def _frame_float32(frame: Any) -> Any:
+        try:
+            arr = frame.to_ndarray()
+        except TypeError:
+            arr = frame.to_ndarray(format="fltp")
+        arr_np = np.asarray(arr)
+        if arr_np.dtype == np.float32:
+            return arr_np.reshape(-1)
+        if arr_np.dtype == np.float64:
+            return arr_np.astype(np.float32).reshape(-1)
+        if arr_np.dtype in (np.int16, np.int32):
+            return (arr_np.astype(np.float32) / 32768.0).reshape(-1)
+        return arr_np.astype(np.float32).reshape(-1)
+    try:
+        container = av.open(io.BytesIO(audio_bytes), mode="r")
+        try:
+            audio_streams = list(container.streams.audio)
+            if not audio_streams:
+                return None, 0.0
+            stream = audio_streams[0]
+            resampler = av.audio.resampler.AudioResampler(
+                format="fltp", layout="mono", rate=_AUDIO_SAMPLE_RATE
+            )
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    samples = _frame_float32(resampled)
+                    if samples.size:
+                        chunks.append(samples)
+                        total += int(samples.size)
+                if total >= max_samples:
+                    break
+            for resampled in resampler.resample(None):
+                samples = _frame_float32(resampled)
+                if samples.size:
+                    chunks.append(samples)
+                    total += int(samples.size)
+        finally:
+            container.close()
+    except Exception as exc:
+        logger.warning("Audio decode failed: %s", exc)
+        return None, 0.0
+    if not chunks:
+        return None, 0.0
+    import numpy as np
+
+    merged = np.concatenate(chunks)[:max_samples].astype(np.float32, copy=False)
+    if merged.size == 0:
+        return None, 0.0
+    return merged, round(float(merged.size) / float(_AUDIO_SAMPLE_RATE), 3)
+
+
+def _audio_fake_probabilities(samples: Any) -> tuple[float | None, float | None, str | None]:
+    """Run the audio-classification pipeline on raw PCM dict input."""
+    model_id = get_audio_model()
+    if model_id is None:
+        return None, None, None
+    try:
+        from transformers import pipeline as hf_pipeline
+    except Exception as exc:
+        logger.debug("transformers unavailable for audio scoring: %s", exc)
+        return None, None, model_id
+    with _AUDIO_MODEL_LOCK:
+        if model_id in _AUDIO_FAILED_MODELS:
+            return None, None, model_id
+        classifier = _AUDIO_PIPELINES.get(model_id)
+        if classifier is None:
+            try:
+                classifier = hf_pipeline("audio-classification", model=model_id, device=-1)
+                _AUDIO_PIPELINES[model_id] = classifier
+            except Exception as exc:
+                logger.warning("Could not load audio model %s: %s", model_id, exc)
+                _AUDIO_FAILED_MODELS.add(model_id)
+                return None, None, model_id
+        try:
+            raw = classifier({"raw": samples, "sampling_rate": _AUDIO_SAMPLE_RATE})
+        except Exception as exc:
+            logger.warning("Audio model %s inference failed: %s", model_id, exc)
+            _AUDIO_FAILED_MODELS.add(model_id)
+            return None, None, model_id
+    fake, real = _audio_probs_from_labels(raw)
+    return fake, real, model_id
+
+
+def analyze_audio_bytes(audio_bytes: bytes) -> dict[str, Any]:
+    """Voice-clone check: 16 kHz mono (<=10 s) through the audio classifier."""
+    base: dict[str, Any] = {
+        "status": "FAILED", "verdict": "UNKNOWN", "fake_probability": None,
+        "real_probability": None, "model_used": None, "duration_sec": 0.0,
+    }
+    if not deepfake_enabled():
+        return {**base, "status": "SKIPPED"}
+    if not audio_bytes:
+        return base
+    samples, duration_sec = _decode_audio_pcm16k(audio_bytes)
+    if samples is None:
+        return base
+    try:
+        fake, real, model_used = _audio_fake_probabilities(samples)
+    except Exception as exc:
+        logger.warning("Audio fake scoring failed: %s", exc)
+        fake, real, model_used = None, None, get_audio_model()
+    base["model_used"] = model_used
+    base["duration_sec"] = duration_sec
+    if fake is None:
+        return base
+    fake_value = _clamp01(float(fake))
+    real_value = _clamp01(float(real)) if real is not None else _clamp01(1.0 - fake_value)
+    if fake_value >= _ENSEMBLE_DEEPFAKE_THRESHOLD:
+        verdict = "VOICE_CLONE_DETECTED"
+    elif fake_value >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+        verdict = "SUSPICIOUS_MANIPULATION"
+    else:
+        verdict = "AUTHENTIC"
+    return {
+        "status": "COMPLETED", "verdict": verdict,
+        "fake_probability": round(fake_value, 4), "real_probability": round(real_value, 4),
+        "model_used": model_used, "duration_sec": duration_sec,
+    }
 
 
 def score_face_image(image_bgr: Any) -> dict[str, Any]:
@@ -1641,12 +2283,16 @@ def analyze_video_full(url: str, window_sec: float | None = None) -> dict[str, A
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
-    """Analyze a standalone image (bytes) for AI-generated / deepfake artifacts."""
+    """Analyze a standalone image (bytes) for AI-generated / deepfake artifacts.
+
+    Runs BOTH the full-image AI detector (Ateeqq) and, when a face is
+    detected, Wvolf + FFT on the face crop. Overall score is max() of the
+    two distinct fake-type signals (see score_image_ensemble).
+    """
     if os.getenv("DEEPFAKE_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}:
         return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0))
     if not image_bytes:
         return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
-
     try:
         import cv2
         import numpy as np
@@ -1655,38 +2301,21 @@ def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
         frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame_bgr is None:
             return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
-
-        box = _detect_face_box(frame_bgr)
-        if box is not None:
-            x, y, w, h = box
-            crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
-        else:
-            crop = frame_bgr
-
-        if crop.size == 0:
-            crop = frame_bgr
-
-        crop_resized = cv2.resize(crop, (TARGET_FACE_SIZE, TARGET_FACE_SIZE))
-        gray = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2GRAY)
-        fft_score = compute_fft_artifact_score(gray)
-
-        vit_probs = _vit_fake_probabilities([crop_resized])
-        visual_prob = next((p for p in vit_probs if p is not None), None)
-
-        verdict, score = fuse_deepfake_scores(
-            visual_prob, fft_score, None, "UNKNOWN", 1
-        )
+        result = score_image_ensemble(frame_bgr)
+        if result["verdict"] == "UNKNOWN":
+            return _base_analysis(
+                "FAILED", "UNKNOWN", (0.0, 0.0),
+                visual=result["visual_vit_prob"], fft=result["fft_artifact_score"],
+                ai_generated=result["ai_generated_score"], face_swap=result["face_swap_score"],
+                models_used=result["models_used"], face_detected=result["face_detected"],
+            )
         return _base_analysis(
-            "COMPLETED",
-            verdict,
-            (0.0, 0.0),
-            score=score,
-            visual=visual_prob,
-            fft=fft_score,
-            corr=None,
-            lip_status="UNKNOWN",
-            lag_ms=None,
-            frames=1,
+            "COMPLETED", result["verdict"], (0.0, 0.0),
+            score=float(result["deepfake_score"]),
+            visual=result["visual_vit_prob"], fft=result["fft_artifact_score"],
+            frames=1, ai_generated=result["ai_generated_score"],
+            face_swap=result["face_swap_score"], models_used=result["models_used"],
+            face_detected=result["face_detected"],
         )
     except Exception as exc:
         logger.warning("Image deepfake analysis failed: %s", exc)
