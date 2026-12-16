@@ -134,6 +134,11 @@
     overlayMuteButton: null,
     overlayResumeButton: null,
     overlayRafId: 0,
+    overlayKeydownAttached: false,
+    overlayKeyupAttached: false,
+    overlayKeyupTimer: 0,
+    ignoreNextKeyup: false,
+    markerTooltip: null,
     speechUtterance: null,
     discoveryTimer: 0,
     discoveryIntervalId: 0,
@@ -598,6 +603,7 @@
     var opts = options || {};
     var wasActive = Boolean(state.overlayTrigger);
     state.overlayTrigger = null;
+    detachOverlayKeyboard();
 
     if (state.overlayRafId) {
       try {
@@ -690,7 +696,112 @@
     closeOverlay({ resume: true, stopSpeech: true });
   }
 
+  // Space/Escape resume while the HUD is open. Capture phase + stopImmediate-
+  // Propagation wins over YouTube's own space play/pause handler; the matching
+  // keyup is swallowed right after resuming so the player cannot double-toggle.
+  function isSpaceKey(event) {
+    return Boolean(event) && (event.key === " " || event.key === "Spacebar");
+  }
+
+  function stopOverlayKey(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === "function") {
+      event.stopImmediatePropagation();
+    }
+  }
+
+  function isEditableKeyTarget(target) {
+    if (!target) {
+      return false;
+    }
+    var tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+  }
+
+  function onOverlayKeydown(event) {
+    if (!state.overlayTrigger || isEditableKeyTarget(event.target)) {
+      return;
+    }
+    if (isSpaceKey(event)) {
+      if (event.repeat) {
+        stopOverlayKey(event);
+        return;
+      }
+      stopOverlayKey(event);
+      state.ignoreNextKeyup = true;
+      resumeFromOverlay();
+    } else if (event.key === "Escape") {
+      stopOverlayKey(event);
+      resumeFromOverlay();
+    }
+  }
+
+  function onOverlayKeyup(event) {
+    if (state.ignoreNextKeyup && isSpaceKey(event)) {
+      state.ignoreNextKeyup = false;
+      stopOverlayKey(event);
+      detachOverlayKeyup();
+    }
+  }
+
+  function attachOverlayKeyboard() {
+    try {
+      if (!state.overlayKeydownAttached && typeof document.addEventListener === "function") {
+        document.addEventListener("keydown", onOverlayKeydown, true);
+        state.overlayKeydownAttached = true;
+      }
+      if (!state.overlayKeyupAttached && typeof document.addEventListener === "function") {
+        document.addEventListener("keyup", onOverlayKeyup, true);
+        state.overlayKeyupAttached = true;
+      }
+    } catch (error) {
+      /* Keyboard resume is a convenience; buttons still work without it. */
+    }
+  }
+
+  function detachOverlayKeyup() {
+    if (state.overlayKeyupAttached && typeof document.removeEventListener === "function") {
+      try {
+        document.removeEventListener("keyup", onOverlayKeyup, true);
+      } catch (error) {
+        /* ignore */
+      }
+    }
+    state.overlayKeyupAttached = false;
+    if (state.overlayKeyupTimer) {
+      window.clearTimeout(state.overlayKeyupTimer);
+      state.overlayKeyupTimer = 0;
+    }
+  }
+
+  function detachOverlayKeyboard() {
+    if (state.overlayKeydownAttached && typeof document.removeEventListener === "function") {
+      try {
+        document.removeEventListener("keydown", onOverlayKeydown, true);
+      } catch (error) {
+        /* ignore */
+      }
+    }
+    state.overlayKeydownAttached = false;
+    if (state.ignoreNextKeyup) {
+      // Keep swallowing the pending Space keyup briefly so YouTube's handler
+      // does not see it and re-pause right after we resumed playback.
+      if (state.overlayKeyupTimer) {
+        window.clearTimeout(state.overlayKeyupTimer);
+      }
+      state.overlayKeyupTimer = window.setTimeout(function () {
+        state.ignoreNextKeyup = false;
+        state.overlayKeyupTimer = 0;
+        detachOverlayKeyup();
+      }, 1000);
+    } else {
+      detachOverlayKeyup();
+    }
+  }
+
   function showOverlay(trigger) {
+    detachOverlayKeyboard();
     if (state.overlayHost) {
       if (state.overlayRafId) {
         cancelAnimationFrame(state.overlayRafId);
@@ -713,75 +824,48 @@
     card.className = "doomfilter-card doomfilter-theme-" + theme;
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "false");
-    card.setAttribute(
-      "aria-label",
-      "DoomFilter fact check: " + (VERDICT_LABELS[trigger.verdict] || trigger.verdict)
-    );
+    var pillLabel = trigger.kind === "deepfake"
+      ? "DEEPFAKE RISK"
+      : (VERDICT_LABELS[trigger.verdict] || trigger.verdict);
+    card.setAttribute("aria-label", "DoomFilter fact check: " + pillLabel);
     card.tabIndex = -1;
 
-    // Header: sticker badge + verdict pill + checkpoint timestamp.
-    var top = createEl("div", "doomfilter-top");
+    // Pop-out die-cut PNG sticker overlapping the card's top-left corner.
     var stickerWrap = createEl("div", "doomfilter-sticker-wrap");
     stickerWrap.appendChild(buildStickerNode(trigger.sticker));
-    top.appendChild(stickerWrap);
+    card.appendChild(stickerWrap);
 
-    var verdictCol = createEl("div", "doomfilter-verdict-col");
-    verdictCol.appendChild(
-      createEl("span", "doomfilter-verdict-pill", VERDICT_LABELS[trigger.verdict] || trigger.verdict)
-    );
-    verdictCol.appendChild(createEl("span", "doomfilter-checkpoint", "CHECKPOINT " + formatTime(trigger.trigger_sec)));
-    top.appendChild(verdictCol);
+    // Header strip: verdict pill + timestamp badge + dismiss.
+    var top = createEl("div", "doomfilter-top");
+    top.appendChild(createEl("span", "doomfilter-verdict-pill", pillLabel));
+    top.appendChild(createEl("span", "doomfilter-checkpoint", formatTime(trigger.trigger_sec)));
+    var dismissButton = document.createElement("button");
+    dismissButton.type = "button";
+    dismissButton.className = "doomfilter-dismiss";
+    dismissButton.textContent = "\u00d7";
+    dismissButton.setAttribute("aria-label", "Dismiss and resume video");
+    dismissButton.title = "Dismiss";
+    dismissButton.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      resumeFromOverlay();
+    });
+    top.appendChild(dismissButton);
     card.appendChild(top);
 
-    // Headline.
+    // Headline (one punchy line).
     card.appendChild(createEl("h2", "doomfilter-headline", trigger.headline || "Fact Check"));
 
-    // Claim quote.
+    // Claim quote: compact italic with a thin left accent bar.
     if (trigger.claim) {
       var claimBox = createEl("div", "doomfilter-claim-box");
-      claimBox.appendChild(createEl("span", "doomfilter-label", "THE CLAIM"));
       claimBox.appendChild(createEl("p", "doomfilter-claim", "\u201C" + trigger.claim + "\u201D"));
       card.appendChild(claimBox);
     }
 
-    // Explanation.
+    // Explanation (1-2 razor-sharp sentences from the backend).
     if (trigger.explanation) {
       card.appendChild(createEl("p", "doomfilter-explanation", trigger.explanation));
-    }
-
-    // Clickable live sources.
-    if (trigger.sources && trigger.sources.length) {
-      var sourcesSection = createEl("div", "doomfilter-sources");
-      sourcesSection.appendChild(createEl("span", "doomfilter-label", "SOURCES"));
-      var list = document.createElement("ul");
-      list.className = "doomfilter-source-list";
-      trigger.sources.forEach(function (source) {
-        var url = safeHttpUrl(source && source.url);
-        if (!url) {
-          return;
-        }
-        var item = document.createElement("li");
-        item.className = "doomfilter-source-item";
-
-        var link = document.createElement("a");
-        link.className = "doomfilter-source";
-        link.href = url;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.title = url;
-        link.appendChild(createEl("span", "doomfilter-source-title", cleanText(source.title, 140) || hostnameFor(url)));
-
-        var arrow = createEl("span", "doomfilter-source-arrow", "\u2197");
-        arrow.setAttribute("aria-hidden", "true");
-        link.appendChild(arrow);
-
-        item.appendChild(link);
-        list.appendChild(item);
-      });
-      if (list.childNodes.length > 0) {
-        sourcesSection.appendChild(list);
-        card.appendChild(sourcesSection);
-      }
     }
 
     // Deepfake / lip-sync forensics badge (only on forensics triggers).
@@ -829,13 +913,45 @@
       card.appendChild(telemetry);
     }
 
-    // Actions: Resume Video + Mute Voice.
+    // Clickable live sources: compact pills (domain badge + short title), max 2.
+    if (trigger.sources && trigger.sources.length) {
+      var sourcesSection = createEl("div", "doomfilter-sources");
+      var list = createEl("div", "doomfilter-source-list");
+      trigger.sources.forEach(function (source) {
+        if (list.childNodes.length >= 2) {
+          return;
+        }
+        var url = safeHttpUrl(source && source.url);
+        if (!url) {
+          return;
+        }
+        var link = document.createElement("a");
+        link.className = "doomfilter-source";
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.title = url;
+        var domain = hostnameFor(url).replace(/^www\./, "").toUpperCase();
+        link.appendChild(createEl("span", "doomfilter-source-domain", domain));
+        link.appendChild(createEl("span", "doomfilter-source-title", cleanText(source.title, 140) || domain));
+        list.appendChild(link);
+      });
+      if (list.childNodes.length > 0) {
+        sourcesSection.appendChild(list);
+        card.appendChild(sourcesSection);
+      }
+    }
+
+    // Actions: Resume (+ Space hint) + Mute Voice toggle.
     var actions = createEl("div", "doomfilter-actions");
 
     var resumeButton = document.createElement("button");
     resumeButton.type = "button";
     resumeButton.className = "doomfilter-btn doomfilter-btn-resume";
-    resumeButton.textContent = "Resume Video";
+    resumeButton.textContent = "Resume";
+    var kbdHint = createEl("span", "doomfilter-kbd", "Space");
+    kbdHint.setAttribute("aria-hidden", "true");
+    resumeButton.appendChild(kbdHint);
     resumeButton.addEventListener("click", function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -875,6 +991,7 @@
     state.overlayResumeButton = resumeButton;
     state.overlayMuteButton = muteButton;
     updateMuteButtonLabel();
+    attachOverlayKeyboard();
 
     updateOverlayPosition();
     if (!state.overlayHost) {
@@ -1526,10 +1643,64 @@
   // -------------------------------------------------------------------------
 
   function clearMarkers() {
+    if (state.markerTooltip) {
+      try { state.markerTooltip.remove(); } catch (error) { /* ignore */ }
+      state.markerTooltip = null;
+    }
     if (state.markerTrack) {
       try { state.markerTrack.remove(); } catch (error) { /* ignore */ }
       state.markerTrack = null;
       state.markerTrackKind = null;
+    }
+  }
+
+  // One shared floating tooltip for all markers, appended to the marker
+  // track's parent (never inside a .ytp-progress-bar button, where YouTube
+  // clips overflow) and positioned from live rects on hover/focus.
+  function ensureMarkerTooltip() {
+    var track = state.markerTrack;
+    if (!track || !track.parentNode) {
+      return null;
+    }
+    if (state.markerTooltip && state.markerTooltip.isConnected && state.markerTooltip.parentNode === track.parentNode) {
+      return state.markerTooltip;
+    }
+    var tip = document.createElement("div");
+    tip.className = "doomfilter-marker-tooltip";
+    tip.setAttribute("aria-hidden", "true");
+    track.parentNode.appendChild(tip);
+    state.markerTooltip = tip;
+    return tip;
+  }
+
+  function showMarkerTooltip(marker, label) {
+    try {
+      var tip = ensureMarkerTooltip();
+      if (!tip) {
+        return;
+      }
+      tip.textContent = label;
+      var rect = marker.getBoundingClientRect();
+      var parent = tip.offsetParent || tip.parentNode;
+      if (!rect || !parent || typeof parent.getBoundingClientRect !== "function") {
+        return;
+      }
+      var parentRect = parent.getBoundingClientRect();
+      var x = rect.left - parentRect.left + rect.width / 2;
+      var y = rect.top - parentRect.top - 10;
+      var maxX = Math.max(80, parentRect.width - 80);
+      x = Math.min(Math.max(x, 60), maxX);
+      tip.style.left = x + "px";
+      tip.style.top = y + "px";
+      tip.classList.add("doomfilter-marker-tooltip-visible");
+    } catch (error) {
+      /* Native title fallback remains available. */
+    }
+  }
+
+  function hideMarkerTooltip() {
+    if (state.markerTooltip) {
+      state.markerTooltip.classList.remove("doomfilter-marker-tooltip-visible");
     }
   }
 
@@ -1595,8 +1766,11 @@
       marker.className = "doomfilter-marker " +
         (trigger.verdict === "VERIFIED" ? "doomfilter-marker-verified" : "doomfilter-marker-risk");
       marker.style.left = ((Number(trigger.trigger_sec) / duration) * 100) + "%";
+      var verdictLabel = trigger.kind === "deepfake"
+        ? "DEEPFAKE RISK"
+        : (VERDICT_LABELS[trigger.verdict] || trigger.verdict);
       var label = formatTime(trigger.trigger_sec) + " \u00b7 " +
-        (VERDICT_LABELS[trigger.verdict] || trigger.verdict) +
+        verdictLabel +
         (trigger.headline ? " \u2014 " + trigger.headline : "");
       marker.title = label;
       marker.setAttribute("aria-label", label);
@@ -1606,6 +1780,14 @@
         event.stopPropagation();
         openCheckpointFromMarker(trigger);
       });
+      marker.addEventListener("mouseenter", function () {
+        showMarkerTooltip(marker, label);
+      });
+      marker.addEventListener("mouseleave", hideMarkerTooltip);
+      marker.addEventListener("focus", function () {
+        showMarkerTooltip(marker, label);
+      });
+      marker.addEventListener("blur", hideMarkerTooltip);
       track.appendChild(marker);
     });
     updateMarkersPosition();
