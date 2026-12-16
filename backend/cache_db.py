@@ -232,10 +232,20 @@ def init_db() -> None:
         _initialized_paths.add(key)
 
 
+def get_failed_cache_ttl_hours() -> float:
+    """TTL (hours) for timelines whose forensics FAILED but fact-checks hit."""
+    return max(0.0, _env_float("FAILED_CACHE_TTL_HOURS", 2.0))
+
+
 def _effective_ttl_seconds(timeline: dict[str, Any]) -> float:
     triggers = timeline.get("triggers")
     if isinstance(triggers, list) and len(triggers) == 0:
         return get_empty_cache_ttl_minutes() * 60.0
+    analysis = timeline.get("deepfake_analysis") or {}
+    if isinstance(analysis, dict) and str(analysis.get("status") or "") == "FAILED":
+        # Valid fact-checks with failed forensics: short TTL so forensics
+        # retries soon, but repeat scans stay instant meanwhile.
+        return get_failed_cache_ttl_hours() * 3600.0
     return get_cache_ttl_hours() * 3600.0
 
 

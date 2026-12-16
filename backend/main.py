@@ -13,6 +13,7 @@ Endpoints:
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import math
 import os
@@ -30,6 +31,7 @@ load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import StreamingResponse  # noqa: E402
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator  # noqa: E402
 
 try:  # Running as a package: uvicorn backend.main:app
@@ -54,6 +56,7 @@ try:  # Running as a package: uvicorn backend.main:app
         ensure_llm_configured,
         get_demo_timeline,
         get_llm_config,
+        iter_part_timelines,
     )
     from .transcript_service import (
         TranscriptError,
@@ -85,6 +88,7 @@ except ImportError:  # Running from inside backend/: uvicorn main:app / python m
         ensure_llm_configured,
         get_demo_timeline,
         get_llm_config,
+        iter_part_timelines,
     )
     from transcript_service import (
         TranscriptError,
@@ -103,6 +107,17 @@ logging.basicConfig(
 for _noisy_logger in ("primp", "httpx", "httpx2", "httpcore", "httpcore2"):
     logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
 logger = logging.getLogger("doomfilter")
+
+
+class _NoisyAccessLogFilter(logging.Filter):
+    """Silence health/model-probe access lines; keep analyze + errors visible."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return '"GET /health' not in message and "/v1/models" not in message
+
+
+logging.getLogger("uvicorn.access").addFilter(_NoisyAccessLogFilter())
 
 Verdict = Literal["OUT_OF_CONTEXT", "FALSE", "MISLEADING", "VERIFIED"]
 Sticker = Literal["TONY_DONT_LIE", "HULK_NO_CAP", "DOOM_CONTEXT", "VERIFIED_SHIELD"]
@@ -473,7 +488,10 @@ def analyze(payload: AnalyzeRequest, request: Request) -> dict:
     elif (
         str(deepfake_analysis.get("status") or "") == "FAILED"
         and deepfake_enabled()
+        and not timeline.get("triggers")
     ):
+        # FAILED forensics WITH fact-check triggers still caches (2h TTL on
+        # read) instead of re-burning minutes of LLM calls on every rescan.
         cache_skipped_reason = "deepfake_failed"
     if cache_skipped_reason is not None:
         timeline = dict(timeline)
@@ -488,6 +506,164 @@ def analyze(payload: AnalyzeRequest, request: Request) -> dict:
             logger.exception("Could not cache timeline for %s", url)
 
     return timeline
+
+
+def _resolve_segments(payload: AnalyzeRequest, url: str) -> tuple[list, bool, str]:
+    """Resolve transcript segments + client-hint reliance for stream/sync paths."""
+    raw_hint = payload.transcript_segments if payload.transcript_segments else None
+    hint_source = (payload.transcript_source or "").strip().lower()
+    trusted_hint = (
+        raw_hint if hint_source in {"youtube-timedtext", "timedtext", "player"} else None
+    )
+    live_hint = (
+        sanitize_transcript_segments(raw_hint) if hint_source == "live-captions" else []
+    )
+    try:
+        segments, transcript_kind = (
+            fetch_transcript_with_source(url, fallback_segments=trusted_hint)
+            if trusted_hint
+            else fetch_transcript_with_source(url)
+        )
+        return segments, transcript_kind == "extension_hint", transcript_kind
+    except TranscriptUnavailableError:
+        if len(live_hint) >= 3:
+            logger.info(
+                "Using %d extension live-caption segment(s) for %s after backend transcript paths failed.",
+                len(live_hint), url,
+            )
+            return live_hint, True, "live-captions"
+        raise
+
+
+@app.post("/analyze/stream")
+def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingResponse:
+    """Progressive NDJSON streaming: cached | meta | part_ready* | forensics_ready | done."""
+    _enforce_analyze_access(request)
+    url = payload.url
+    cache_key = canonicalize_url(url)
+
+    if not payload.force_refresh:
+        cached = get_cached_timeline(cache_key)
+        if cached is not None:
+            logger.info("Cache hit (stream) for %s", cache_key)
+
+            def _cached_stream():
+                yield json.dumps({"type": "cached", "payload": cached}, ensure_ascii=False) + "\n"
+
+            return StreamingResponse(_cached_stream(), media_type="application/x-ndjson")
+
+    try:
+        classify_video_url(url)
+    except UnsupportedUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        ensure_llm_configured()
+    except FactCheckConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    def _generate():
+        def emit(obj: dict) -> str:
+            return json.dumps(obj, ensure_ascii=False) + "\n"
+
+        try:
+            segments, relied_on_client_hint, transcript_source = _resolve_segments(payload, url)
+        except TranscriptUnavailableError as exc:
+            yield emit({"type": "error", "detail": str(exc)})
+            return
+        except UnsupportedUrlError as exc:
+            yield emit({"type": "error", "detail": str(exc)})
+            return
+        except Exception:
+            logger.exception("Streaming transcript resolution failed for %s", url)
+            yield emit({"type": "error", "detail": "Transcript resolution failed. Check server logs."})
+            return
+
+        all_triggers: list[dict] = []
+        timeline: dict | None = None
+        duration_sec = 0.0
+        try:
+            for event in iter_part_timelines(url, segments):
+                kind = event.get("kind")
+                if kind == "meta":
+                    duration_sec = float(event.get("duration_sec") or 0.0)
+                    yield emit({
+                        "type": "meta",
+                        "total_parts": event.get("total_parts"),
+                        "duration_sec": duration_sec,
+                        "transcript_source": transcript_source,
+                    })
+                elif kind == "part":
+                    part_triggers = list(event.get("triggers") or [])
+                    all_triggers = [*all_triggers, *part_triggers]
+                    yield emit({
+                        "type": "part_ready",
+                        "part": event.get("part"),
+                        "total_parts": event.get("total_parts"),
+                        "triggers": part_triggers,
+                    })
+                elif kind == "done":
+                    timeline = dict(event.get("timeline") or {})
+        except LLMRateLimitError as exc:
+            yield emit({"type": "error", "detail": str(exc), "error": "rate_limited"})
+            return
+        except FactCheckError as exc:
+            logger.warning("Streaming fact-check failed for %s: %s", url, exc)
+            yield emit({"type": "error", "detail": str(exc)})
+            return
+        except Exception:
+            logger.exception("Unexpected streaming error for %s", url)
+            yield emit({"type": "error", "detail": "Unexpected DoomFilter backend error."})
+            return
+
+        if timeline is None:
+            yield emit({"type": "error", "detail": "Fact-check pipeline produced no timeline."})
+            return
+
+        try:
+            deepfake_analysis = analyze_deepfake_video(url, all_triggers)
+        except Exception:
+            logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
+            deepfake_analysis = dict(timeline.get("deepfake_analysis") or {})
+            deepfake_analysis.update({"status": "FAILED", "verdict": "UNKNOWN"})
+        deepfake_trigger = build_deepfake_trigger(deepfake_analysis, len(all_triggers))
+        yield emit({
+            "type": "forensics_ready",
+            "deepfake_analysis": deepfake_analysis,
+            "deepfake_trigger": deepfake_trigger,
+        })
+
+        merged = list(all_triggers)
+        if deepfake_trigger is not None:
+            merged = [*merged, deepfake_trigger]
+            merged.sort(key=lambda item: float(item.get("trigger_sec") or 0.0))
+        timeline = dict(timeline)
+        timeline["deepfake_analysis"] = deepfake_analysis
+        timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")
+        timeline["triggers"] = merged
+
+        cache_skipped_reason: str | None = None
+        if relied_on_client_hint:
+            cache_skipped_reason = "client_hint"
+        elif (
+            str(deepfake_analysis.get("status") or "") == "FAILED"
+            and deepfake_enabled()
+            and not merged
+        ):
+            cache_skipped_reason = "deepfake_failed"
+        cached_flag = False
+        if cache_skipped_reason is not None:
+            timeline["cache_skipped_reason"] = cache_skipped_reason
+            logger.info("Not caching streamed timeline for %s (reason: %s)", cache_key, cache_skipped_reason)
+        else:
+            try:
+                save_timeline(cache_key, timeline)
+                cached_flag = True
+            except Exception:
+                logger.exception("Could not cache streamed timeline for %s", url)
+
+        yield emit({"type": "done", "total_triggers": len(merged), "cached": cached_flag})
+
+    return StreamingResponse(_generate(), media_type="application/x-ndjson")
 
 
 if __name__ == "__main__":

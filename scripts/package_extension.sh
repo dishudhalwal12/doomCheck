@@ -24,6 +24,7 @@ rm -f "$CHROME_ZIP" "$FIREFOX_XPI"
 # Deterministic zip: sorted entries, fixed 1980 timestamps/permissions, so
 # rebuilding the same tree yields identical hashes on the same toolchain.
 python3 - "$EXT_DIR" "$CHROME_ZIP" "$FIREFOX_XPI" <<'PY'
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -42,7 +43,14 @@ for out in outputs:
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             info.create_system = 3
-            zf.writestr(info, path.read_bytes())
+            data = path.read_bytes()
+            if out == outputs[0] and path.name == "manifest.json":
+                # Chrome MV3 needs service_worker; source manifest uses
+                # "scripts" (Firefox + web-ext lint clean). Rewrite only here.
+                manifest = json.loads(data)
+                manifest["background"] = {"service_worker": "background.js"}
+                data = json.dumps(manifest, indent=2, sort_keys=True).encode()
+            zf.writestr(info, data)
 PY
 
 if command -v sha256sum >/dev/null 2>&1; then

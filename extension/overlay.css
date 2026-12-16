@@ -667,3 +667,60 @@
     transition: none !important;
   }
 }
+
+
+/* Checkpoint markers + absolute-mounted overlay host --------------------- */
+
+.doomfilter-host-absolute {
+  position: absolute !important;
+}
+
+.doomfilter-marker-track {
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  top: 0 !important;
+  bottom: 0 !important;
+  height: 100% !important;
+  pointer-events: none !important;
+  z-index: 60 !important;
+}
+
+.doomfilter-marker-strip {
+  position: fixed !important;
+  left: auto !important;
+  right: auto !important;
+  top: auto !important;
+  bottom: auto !important;
+  height: 16px !important;
+  z-index: 2147483646 !important;
+}
+
+.doomfilter-marker {
+  position: absolute !important;
+  top: 50% !important;
+  width: 11px !important;
+  height: 11px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: 50% !important;
+  border: 2px solid #0B0B0D !important;
+  transform: translate(-50%, -50%) !important;
+  pointer-events: auto !important;
+  cursor: pointer !important;
+  appearance: none !important;
+  -webkit-appearance: none !important;
+}
+
+.doomfilter-marker-risk {
+  background: #E11D48 !important;
+}
+
+.doomfilter-marker-verified {
+  background: #10B981 !important;
+}
+
+.doomfilter-marker:hover {
+  width: 14px !important;
+  height: 14px !important;
+}

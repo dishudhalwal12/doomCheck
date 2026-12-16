@@ -380,7 +380,10 @@ def test_server_transcript_caches_normally_with_hint_present(monkeypatch):
         assert cache_db.get_cached_timeline(_watch(vid)) is not None
 
 
-def test_failed_deepfake_not_cached(monkeypatch):
+def test_failed_deepfake_with_triggers_cached_short_ttl(monkeypatch):
+    """FAILED forensics + valid triggers: cached, but only for ~2 hours."""
+    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
+    monkeypatch.setenv("FAILED_CACHE_TTL_HOURS", "2")
     failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
     _install_pipeline(monkeypatch, deepfake_result=failed)
     monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
@@ -389,6 +392,24 @@ def test_failed_deepfake_not_cached(monkeypatch):
         response = client.post("/analyze", json={"url": _watch(vid)})
         assert response.status_code == 200
         assert response.json()["deepfake_analysis"]["status"] == "FAILED"
+        assert response.json()["triggers"]
+        assert response.json()["cache_skipped_reason"] is None
+        assert cache_db.get_cached_timeline(_watch(vid)) is not None
+    _backdate(_watch(vid), 3600)  # 1h: still inside FAILED TTL
+    assert cache_db.get_cached_timeline(_watch(vid)) is not None
+    _backdate(_watch(vid), 3 * 3600)  # 3h: expired despite 24h normal TTL
+    assert cache_db.get_cached_timeline(_watch(vid)) is None
+
+
+def test_failed_deepfake_without_triggers_not_cached(monkeypatch):
+    failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
+    _install_pipeline(monkeypatch, deepfake_result=failed, empty_claims=True)
+    monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
+    vid = _uid()
+    with TestClient(main.app) as client:
+        response = client.post("/analyze", json={"url": _watch(vid)})
+        assert response.status_code == 200
+        assert response.json()["triggers"] == []
         assert response.json()["cache_skipped_reason"] == "deepfake_failed"
         assert cache_db.get_cached_timeline(_watch(vid)) is None
 
@@ -588,3 +609,240 @@ def test_default_vit_model_order(monkeypatch):
         "Wvolf/ViT_Deepfake_Detection",
         "prithivMLmods/Deep-Fake-Detector-v2-Model",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Progressive streaming / EN queries / search fallbacks / concurrency
+# ---------------------------------------------------------------------------
+
+def test_stream_cached_event_immediate(monkeypatch):
+    vid = _uid()
+    url = _watch(vid)
+    cache_db.save_timeline(url, _timeline_payload(url, [_TRIGGER]))
+    with TestClient(main.app) as client:
+        with client.stream("POST", "/analyze/stream", json={"url": url}) as resp:
+            assert resp.status_code == 200
+            lines = [ln for ln in resp.iter_lines() if ln]
+    events = [json.loads(ln) for ln in lines]
+    assert events[0]["type"] == "cached"
+    assert events[0]["payload"]["triggers"][0]["trigger_sec"] == 5.0
+
+
+def test_stream_parts_events(monkeypatch):
+    _install_pipeline(monkeypatch, transcript_kind="captions")
+    vid = _uid()
+    with TestClient(main.app) as client:
+        with client.stream("POST", "/analyze/stream", json={"url": _watch(vid)}) as resp:
+            assert resp.status_code == 200
+            assert resp.headers.get("content-type", "").startswith("application/x-ndjson")
+            lines = [ln for ln in resp.iter_lines() if ln]
+    events = [json.loads(ln) for ln in lines]
+    types = [e["type"] for e in events]
+    assert types[0] == "meta"
+    assert "part_ready" in types and types[-1] == "done"
+    assert "forensics_ready" in types
+    assert events[-1]["total_triggers"] >= 1
+    assert events[-1]["cached"] is True
+
+
+def test_stream_long_video_five_parts(monkeypatch):
+    _install_pipeline(monkeypatch, transcript_kind="captions")
+    long_segments = [
+        {"start": float(i * 40), "end": float(i * 40 + 30), "text": f"Lecture sentence number {i} about neural networks."}
+        for i in range(12)
+    ]
+    monkeypatch.setattr(
+        main, "fetch_transcript_with_source",
+        lambda url, fallback_segments=None: (long_segments, "captions"),
+    )
+    vid = _uid()
+    with TestClient(main.app) as client:
+        with client.stream("POST", "/analyze/stream", json={"url": _watch(vid)}) as resp:
+            lines = [ln for ln in resp.iter_lines() if ln]
+    events = [json.loads(ln) for ln in lines]
+    meta = next(e for e in events if e["type"] == "meta")
+    assert meta["total_parts"] == 5
+    part_events = [e for e in events if e["type"] == "part_ready"]
+    assert [e["part"] for e in part_events] == [1, 2, 3, 4, 5]
+
+
+class _SimpleFakeClient:
+    """Minimal OpenAI-shaped fake returning fixed JSON content."""
+
+    def __init__(self, content):
+        completions = SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+            )
+        )
+        self.chat = SimpleNamespace(completions=completions)
+
+    def close(self):
+        pass
+
+
+def test_english_queries_searched_first(monkeypatch):
+    recorded: list[str] = []
+
+    def fake_search(q):
+        recorded.append(q)
+        if "Ambedkar" in q:
+            return [{"title": "T", "url": "https://example.com/a", "snippet": "s"}]
+        return []
+
+    monkeypatch.setattr(fs, "search_web", fake_search)
+    claim = fs.ExtractedClaim(
+        "वो 22 शपथ अंबेडकर ने ली थी", "अंबेडकर 22 शपथ", 9, 20.0, 1,
+        "वो 22 शपथ अंबेडकर ने ली थी।",
+        assertion="Ambedkar took 22 vows",
+        counterevidence_query="अंबेडकर शपथ गलत",
+        primary_query_en="BR Ambedkar 22 vows 1956 fact check",
+        counterevidence_query_en="Ambedkar 22 vows debunked",
+    )
+    results = fs._search_claim_evidence(claim)
+    assert recorded[0] == "BR Ambedkar 22 vows 1956 fact check"
+    assert results  # english primary hit, native not needed for primary
+    assert all("अंबेडकर" != q for q in recorded[:1])
+
+
+def test_extract_claims_english_fields(monkeypatch):
+    segments = [
+        {"start": 0.0, "end": 2.0, "text": "The WHO ruled out the lab leak for good."},
+    ]
+    chunks = fs.group_transcript(segments)
+    payload = json.dumps({"claims": [{
+        "chunk_id": 1, "claim": "The WHO ruled out the lab leak for good.",
+        "assertion": "WHO eliminated lab-leak origin in 2021.",
+        "specific_detail": "WHO 2021 lab leak extremely unlikely",
+        "search_query": "WHO lab leak 2021", "counterevidence_query": "WHO lab leak not ruled out",
+        "primary_query_en": "WHO lab leak origin 2021 report",
+        "counterevidence_query_en": "WHO said lab leak not ruled out",
+        "importance": 9,
+    }]})
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=30.0)
+    claims = fs.extract_claims(chunks, _SimpleFakeClient(payload), config)
+    assert claims[0].primary_query_en == "WHO lab leak origin 2021 report"
+    assert claims[0].counterevidence_query_en == "WHO said lab leak not ruled out"
+
+
+def test_ddgs_backend_and_fallback(monkeypatch):
+    captured = {}
+
+    class FakeDDGS:
+        def __init__(self, timeout=None, **kw):
+            captured["timeout"] = timeout
+
+        def text(self, query=None, max_results=None, backend=None, **kw):
+            captured["backend"] = backend
+            captured["query"] = query
+            return []
+
+    monkeypatch.setattr(fs, "DDGS", FakeDDGS)
+    monkeypatch.setattr(fs, "_search_wikipedia", lambda q: [
+        {"title": "Wiki", "url": "https://en.wikipedia.org/wiki/X", "snippet": "s"}
+    ])
+    out = fs.search_web("some query")
+    assert captured["timeout"] == 6
+    assert "startpage" not in (captured["backend"] or "")
+    assert "duckduckgo" in (captured["backend"] or "")
+    assert out and out[0]["title"] == "Wiki"
+
+
+def test_reasoning_effort_gating(monkeypatch):
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    go = fs.LLMConfig("k", "https://opencode.ai/inference/go/openai/v1", "muse-ember-1.1", 30)
+    other = fs.LLMConfig("k", "https://openrouter.ai/api/v1", "some/model", 30)
+    assert fs._reasoning_effort_for(go) == "low"
+    assert fs._reasoning_effort_for(other) is None
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "medium")
+    assert fs._reasoning_effort_for(other) == "medium"
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "off")
+    assert fs._reasoning_effort_for(go) is None
+
+
+def test_phase2_concurrency_bound_and_order(monkeypatch):
+    import threading as _threading
+    monkeypatch.setenv("PHASE2_CONCURRENCY", "3")
+    monkeypatch.setenv("VERIFICATION_DELAY_SEC", "0")
+    monkeypatch.setattr(fs, "_search_claim_evidence", lambda claim: [
+        {"title": "T", "url": "https://example.com/x", "snippet": "s", "search_angle": "primary"}
+    ])
+    state = {"cur": 0, "max": 0}
+    lock = _threading.Lock()
+
+    def fake_verify(claim, results, client, config):
+        with lock:
+            state["cur"] += 1
+            state["max"] = max(state["max"], state["cur"])
+        time.sleep(0.08)
+        with lock:
+            state["cur"] -= 1
+        return {
+            "trigger_sec": claim.trigger_sec, "verdict": "VERIFIED",
+            "sticker": "VERIFIED_SHIELD", "headline": "H", "claim": claim.claim,
+            "explanation": "E", "voice_script": "V",
+            "sources": [{"title": "T", "url": "https://example.com/x"}],
+        }
+
+    monkeypatch.setattr(fs, "verify_claim", fake_verify)
+    claims = [
+        fs.ExtractedClaim(f"c{i}", f"q{i}", 5, float(i * 30), i + 1, f"c{i}")
+        for i in range(6)
+    ]
+    config = fs.LLMConfig("k", None, "m", 30)
+    out = fs._verify_claims_sequentially(claims, _SimpleFakeClient("{}"), config)
+    assert 2 <= state["max"] <= 3
+    assert [t["trigger_sec"] for t in out] == [c.trigger_sec for c in claims]
+    assert [t["id"] for t in out] == [f"claim_{i+1}" for i in range(6)]
+
+
+def test_ffmpeg_direct_command_builder(monkeypatch):
+    info = {"formats": [
+        {"url": "https://cdn.example/v360.mp4", "vcodec": "avc1", "acodec": "aac", "height": 360},
+        {"url": "https://cdn.example/v720.mp4", "vcodec": "avc1", "acodec": "aac", "height": 720},
+        {"url": "https://cdn.example/vonly.mp4", "vcodec": "avc1", "acodec": "none", "height": 480},
+        {"url": "https://cdn.example/aonly.m4a", "vcodec": "none", "acodec": "mp4a"},
+    ]}
+    monkeypatch.setattr(ds.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    cmds = ds._build_ffmpeg_direct_commands(info, [10.0, 14.0], ds.Path("/tmp/clip.mp4"))
+    assert cmds, "expected at least one ffmpeg command"
+    first = cmds[0]
+    assert "-nostdin" in first and "scale=640:-2" in first
+    assert "https://cdn.example/v360.mp4" in first  # combined <=480 preferred
+    assert "-ss" in first and "10.000" in first and "-t" in first and "4.000" in first
+    assert ds._build_ffmpeg_direct_commands({}, [0.0, 4.0], ds.Path("/tmp/x.mp4")) or True
+
+
+def test_dynamic_max_triggers_and_pacing_default(monkeypatch):
+    monkeypatch.delenv("MAX_TRIGGERS", raising=False)
+    monkeypatch.delenv("TRIGGER_MIN_SPACING_SEC", raising=False)
+    assert fs.get_max_triggers(1200) == 50
+    assert fs.get_max_triggers(60) == 20
+    assert fs.get_max_triggers(100000) == 60
+    assert fs.get_max_triggers() == 20
+    monkeypatch.setenv("MAX_TRIGGERS", "7")
+    assert fs.get_max_triggers(1200) == 7
+    monkeypatch.delenv("MAX_TRIGGERS", raising=False)
+    assert fs.get_min_spacing_seconds() == 20.0
+
+
+def test_access_log_filter():
+    filt = main._NoisyAccessLogFilter()
+    def rec(msg):
+        return logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, msg, (), None)
+    assert filt.filter(rec('127.0.0.1 - "GET /health HTTP/1.1" 200 OK')) is False
+    assert filt.filter(rec('127.0.0.1 - "GET /v1/models HTTP/1.1" 404 Not Found')) is False
+    assert filt.filter(rec('127.0.0.1 - "POST /analyze HTTP/1.1" 200 OK')) is True
+
+
+def test_background_stream_harness():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the background harness")
+    harness = REPO_ROOT / "backend" / "tests" / "background_stream_harness.js"
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(REPO_ROOT),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "PASS" in result.stdout

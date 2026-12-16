@@ -19,6 +19,8 @@
     abortController: null,
     statusTimers: [],
     elapsedTimer: 0,
+    scanPollTimer: 0,
+    streamStatusText: "",
     apiKeyValue: "",
     initialized: false
   };
@@ -248,6 +250,18 @@
     if (state.elapsedTimer) {
       clearInterval(state.elapsedTimer);
       state.elapsedTimer = 0;
+    }
+    if (state.scanPollTimer) {
+      clearInterval(state.scanPollTimer);
+      state.scanPollTimer = 0;
+    }
+    state.streamStatusText = "";
+  }
+
+  function stopScanPoll() {
+    if (state.scanPollTimer) {
+      clearInterval(state.scanPollTimer);
+      state.scanPollTimer = 0;
     }
   }
 
@@ -959,8 +973,118 @@
   // Actions: Scan + Demo
   // -------------------------------------------------------------------------
 
+  function applyScanState(scanState, seq) {
+    if (!scanState || seq !== state.actionSeq) {
+      return;
+    }
+    if (scanState.status === "running") {
+      if (scanState.part) {
+        state.streamStatusText = "Part " + scanState.part + "/" + (scanState.totalParts || "?") +
+          " armed (" + (scanState.armed || 0) + " checkpoints) \u2014 scanning rest in background\u2026";
+      } else {
+        state.streamStatusText = "Scanning in background\u2026";
+      }
+      if (scanState.deepfakeAnalysis) {
+        renderForensics(scanState.deepfakeAnalysis);
+      }
+      return;
+    }
+    stopScanPoll();
+    clearStatusTimers();
+    setBusy(false, null);
+    if (scanState.status === "complete") {
+      if (scanState.deepfakeAnalysis) {
+        renderForensics(scanState.deepfakeAnalysis);
+      }
+      var count = Number(scanState.totalTriggers || scanState.armed || 0);
+      setStatus(
+        "success",
+        "Armed: " + count + " checkpoints ready",
+        "Close this popup and keep watching." +
+          (scanState.firstTriggerSec !== null && typeof scanState.firstTriggerSec !== "undefined"
+            ? " First checkpoint at " + formatTime(scanState.firstTriggerSec) + "."
+            : "")
+      );
+    } else {
+      setStatus("error", "Scan failed", scanState.detail || "Background scan failed.");
+      setForensicsPanel("FAILED", "\u2014", "unknown", "\u2014", "unknown", false);
+    }
+  }
+
+  function pollScanState(seq, tabId) {
+    stopScanPoll();
+    var tick = function () {
+      if (seq !== state.actionSeq) {
+        stopScanPoll();
+        return;
+      }
+      try {
+        var pending = ext.runtime.sendMessage({ type: "DOOMFILTER_GET_SCAN_STATE", tabId: tabId });
+        if (pending && typeof pending.then === "function") {
+          pending.then(function (response) {
+            if (response && response.state) {
+              applyScanState(response.state, seq);
+            }
+          }).catch(function () {});
+        }
+      } catch (error) {
+        /* background unavailable mid-poll; direct fallback already decided */
+      }
+    };
+    tick();
+    state.scanPollTimer = setInterval(tick, 700);
+  }
+
   async function handleScanClick(forceRefresh) {
     if (state.busy) {
+      return;
+    }
+    var tab = state.activeTab;
+    var info = state.tabInfo;
+    if (!tab || typeof tab.url !== "string" || !info.scanSupported) {
+      setStatus("error", "Open a video first", info.detail || "This tab can't be scanned.");
+      return;
+    }
+    try {
+      await ensureContentScript(tab.id);
+      var resp = await ext.runtime.sendMessage({
+        type: "DOOMFILTER_START_SCAN",
+        tabId: tab.id,
+        url: canonicalizeScanUrl(tab.url),
+        forceRefresh: Boolean(forceRefresh),
+        apiKey: state.apiKeyValue
+      });
+      if (!resp || !resp.ok) {
+        throw new Error("background unavailable");
+      }
+    } catch (bgErr) {
+      return handleScanClickDirect(forceRefresh, false);
+    }
+    var seq = ++state.actionSeq;
+    clearStatusTimers();
+    setBusy(true, forceRefresh ? "force" : "scan");
+    setStatus("loading", "Fetching transcript...", "Starting background scan. (0:00)");
+    setForensicsAnalyzing();
+    var scanStartedAt = Date.now();
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
+      var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (state.streamStatusText) {
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 closing this popup won\u2019t stop it.");
+      } else if (elapsedSec < 5) {
+        setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio." + suffix);
+      } else {
+        setStatus("loading", "Cross-checking sources & forensics...", "Verifying claims against live sources." + suffix);
+      }
+    }, 500);
+    pollScanState(seq, tab.id);
+  }
+
+  async function handleScanClickDirect(forceRefresh, alreadyRunning) {
+    if (state.busy && !alreadyRunning) {
       return;
     }
     var tab = state.activeTab;
@@ -991,6 +1115,10 @@
       }
       var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
       var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (state.streamStatusText) {
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 closing this popup won\u2019t stop it.");
+        return;
+      }
       if (elapsedSec < 5) {
         setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio locally." + suffix);
       } else if (elapsedSec < 20) {

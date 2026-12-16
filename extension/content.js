@@ -120,6 +120,8 @@
     triggeredIds: new Set(),
     pendingTriggers: [],
     pendingFireTimer: 0,
+    markerTrack: null,
+    markerTrackKind: null,
     armedLocationKey: null,
     pendingDemoCue: false,
     video: null,
@@ -408,15 +410,54 @@
   }
 
   function handleFullscreenChange() {
-    if (!state.overlayHost) {
-      return;
-    }
     var fs = getFullscreenElement();
     if (fs && fs === state.video) {
       exitFullscreenSafely();
       return;
     }
+    rebuildMarkers();
+    if (!state.overlayHost) {
+      return;
+    }
     updateOverlayPosition();
+  }
+
+  function getPlayerContainer(video) {
+    if (!video) {
+      return null;
+    }
+    var fs = getFullscreenElement();
+    if (fs && fs !== video) {
+      return fs;
+    }
+    try {
+      if (typeof video.closest === "function") {
+        var known = video.closest("#movie_player") || video.closest(".html5-video-player");
+        if (known) {
+          return known;
+        }
+      }
+    } catch (error) {
+      /* fall through to the rect-matching ancestor search */
+    }
+    var rect = null;
+    try { rect = video.getBoundingClientRect(); } catch (error) { return null; }
+    var el = video.parentElement || null;
+    var depth = 0;
+    while (el && depth < 5) {
+      try {
+        var r = el.getBoundingClientRect();
+        if (r.width >= rect.width * 0.98 && r.height >= rect.height * 0.98 &&
+            Math.abs(r.left - rect.left) < 4 && Math.abs(r.top - rect.top) < 4) {
+          return el;
+        }
+      } catch (error) {
+        return null;
+      }
+      el = el.parentElement || null;
+      depth += 1;
+    }
+    return null;
   }
 
   function updateOverlayPosition() {
@@ -432,7 +473,12 @@
 
     var fs = getFullscreenElement();
     var fsIsMount = Boolean(fs && fs !== video && fs.nodeType === 1 && typeof fs.appendChild === "function");
-    var mount = fsIsMount ? fs : getNormalMount();
+    var containerMountEl = null;
+    if (!fsIsMount) {
+      try { containerMountEl = getPlayerContainer(video); } catch (error) { containerMountEl = null; }
+    }
+    var containerIsMount = Boolean(containerMountEl && containerMountEl !== video && containerMountEl.nodeType === 1 && typeof containerMountEl.appendChild === "function");
+    var mount = fsIsMount ? fs : containerIsMount ? containerMountEl : getNormalMount();
     if (!mount) {
       return;
     }
@@ -448,11 +494,11 @@
     var width = 0;
     var height = 0;
 
-    if (fsIsMount) {
-      // Inside a fullscreen container, absolute coordinates follow the container's
+    if (fsIsMount || containerIsMount) {
+      // Inside a fullscreen/player container, absolute coordinates follow the container's
       // own coordinate system even if it is transformed. Fixed children of a
       // transformed fullscreen element would otherwise be offset.
-      var mountRect = fs.getBoundingClientRect();
+      var mountRect = (fsIsMount ? fs : containerMountEl).getBoundingClientRect();
       var fx1 = Math.max(rect.left, mountRect.left);
       var fy1 = Math.max(rect.top, mountRect.top);
       var fx2 = Math.min(rect.right, mountRect.right);
@@ -490,6 +536,7 @@
       host.style.visibility = "visible";
     }
 
+    host.classList.toggle("doomfilter-host-absolute", Boolean(fsIsMount || containerIsMount));
     host.classList.toggle("doomfilter-compact", width < 640 || height < 500);
     host.classList.toggle("doomfilter-narrow", width < 520);
   }
@@ -1448,6 +1495,151 @@
   // Video attachment + demo cueing
   // -------------------------------------------------------------------------
 
+  function clearMarkers() {
+    if (state.markerTrack) {
+      try { state.markerTrack.remove(); } catch (error) { /* ignore */ }
+      state.markerTrack = null;
+      state.markerTrackKind = null;
+    }
+  }
+
+  function handleMarkersDirty() {
+    rebuildMarkers();
+  }
+
+  function updateMarkersPosition() {
+    var track = state.markerTrack;
+    if (!track || state.markerTrackKind !== "strip") {
+      return;
+    }
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      return;
+    }
+    var rect = video.getBoundingClientRect();
+    track.style.left = Math.max(0, rect.left) + "px";
+    track.style.top = Math.max(0, rect.bottom - 16) + "px";
+    track.style.width = Math.max(0, rect.width) + "px";
+  }
+
+  function rebuildMarkers() {
+    clearMarkers();
+    var video = state.video;
+    if (!video || !video.isConnected || !state.triggers.length) {
+      return;
+    }
+    var duration = Number(video.duration);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return;
+    }
+    var track = document.createElement("div");
+    track.className = "doomfilter-marker-track";
+    track.setAttribute("data-doomfilter", "marker-track");
+    var ytBar = null;
+    try {
+      ytBar = document.querySelector(".ytp-progress-bar") || document.querySelector(".ytp-progress-container");
+    } catch (error) {
+      ytBar = null;
+    }
+    if (ytBar && ytBar.parentElement) {
+      ytBar.parentElement.appendChild(track);
+      state.markerTrackKind = "youtube";
+    } else {
+      var mount = null;
+      try { mount = getPlayerContainer(video) || getNormalMount(); } catch (error) { mount = getNormalMount(); }
+      if (!mount) {
+        return;
+      }
+      try {
+        mount.appendChild(track);
+      } catch (error) {
+        return;
+      }
+      track.classList.add("doomfilter-marker-strip");
+      state.markerTrackKind = "strip";
+    }
+    state.markerTrack = track;
+    state.triggers.forEach(function (trigger) {
+      var marker = document.createElement("button");
+      marker.type = "button";
+      marker.className = "doomfilter-marker " +
+        (trigger.verdict === "VERIFIED" ? "doomfilter-marker-verified" : "doomfilter-marker-risk");
+      marker.style.left = ((Number(trigger.trigger_sec) / duration) * 100) + "%";
+      var label = formatTime(trigger.trigger_sec) + " \u00b7 " +
+        (VERDICT_LABELS[trigger.verdict] || trigger.verdict) +
+        (trigger.headline ? " \u2014 " + trigger.headline : "");
+      marker.title = label;
+      marker.setAttribute("aria-label", label);
+      marker.setAttribute("data-trigger-id", trigger.id);
+      marker.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        openCheckpointFromMarker(trigger);
+      });
+      track.appendChild(marker);
+    });
+    updateMarkersPosition();
+  }
+
+  function openCheckpointFromMarker(trigger) {
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      return;
+    }
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    }
+    try {
+      video.pause();
+    } catch (error) { /* ignore */ }
+    var seekTo = Math.max(0, Number(trigger.trigger_sec) - 0.3);
+    try {
+      video.currentTime = seekTo;
+    } catch (error) { /* ignore */ }
+    state.lastTime = seekTo;
+    state.seekOrigin = null;
+    fireTrigger(trigger, video);
+  }
+
+  function appendTriggers(rawTriggers) {
+    var clean;
+    try {
+      clean = sanitizeTimeline({ triggers: Array.isArray(rawTriggers) ? rawTriggers : [] });
+    } catch (error) {
+      return { appended: 0, checkpoints: state.triggers.length };
+    }
+    if (!state.timeline) {
+      state.timeline = { url: "", deepfake_status: "SKIPPED", deepfake_analysis: null, triggers: [] };
+    }
+    if (!state.armedLocationKey) {
+      state.armedLocationKey = currentLocationKey();
+    }
+    var byId = {};
+    state.triggers.forEach(function (existing) { byId[existing.id] = existing; });
+    var appended = 0;
+    clean.triggers.forEach(function (trigger) {
+      if (!Object.prototype.hasOwnProperty.call(byId, trigger.id)) {
+        appended += 1;
+      }
+      byId[trigger.id] = trigger;
+      state.triggeredIds.delete(trigger.id);
+    });
+    var merged = Object.keys(byId).map(function (id) { return byId[id]; });
+    merged.sort(function (left, right) {
+      var diff = left.trigger_sec - right.trigger_sec;
+      if (Math.abs(diff) > 0.000001) {
+        return diff;
+      }
+      var leftRank = left.kind === "deepfake" ? 0 : 1;
+      var rightRank = right.kind === "deepfake" ? 0 : 1;
+      return leftRank - rightRank;
+    });
+    state.triggers = merged;
+    state.timeline.triggers = merged;
+    rebuildMarkers();
+    return { appended: appended, checkpoints: merged.length };
+  }
+
   function getVideoHandlers() {
     if (!state.boundVideoHandlers) {
       state.boundVideoHandlers = {
@@ -1455,7 +1647,9 @@
         seeking: handleVideoSeeking,
         seeked: handleVideoSeeked,
         emptied: handleEmptied,
-        play: handlePlayWhileOverlay
+        play: handlePlayWhileOverlay,
+        loadedmetadata: handleMarkersDirty,
+        durationchange: handleMarkersDirty
       };
     }
     return state.boundVideoHandlers;
@@ -1468,6 +1662,8 @@
     video.addEventListener("seeked", handlers.seeked);
     video.addEventListener("emptied", handlers.emptied);
     video.addEventListener("play", handlers.play);
+    video.addEventListener("loadedmetadata", handlers.loadedmetadata);
+    video.addEventListener("durationchange", handlers.durationchange);
   }
 
   function detachVideo(video) {
@@ -1480,6 +1676,8 @@
     video.removeEventListener("seeked", handlers.seeked);
     video.removeEventListener("emptied", handlers.emptied);
     video.removeEventListener("play", handlers.play);
+    video.removeEventListener("loadedmetadata", handlers.loadedmetadata);
+    video.removeEventListener("durationchange", handlers.durationchange);
   }
 
   function cueDemoPlayback(video) {
@@ -1582,6 +1780,7 @@
 
     if (next) {
       attachVideo(next);
+      rebuildMarkers();
       var current = Number(next.currentTime);
       state.lastTime = Number.isFinite(current) ? current : 0;
       if (state.pendingDemoCue) {
@@ -1597,6 +1796,7 @@
     state.triggers = [];
     state.triggeredIds.clear();
     clearPendingTriggers();
+    clearMarkers();
     state.pendingDemoCue = false;
     state.armedLocationKey = null;
     state.seekOrigin = null;
@@ -1810,6 +2010,8 @@
       setActiveVideo(null);
     }
 
+    rebuildMarkers();
+
     return {
       armed: true,
       checkpoints: clean.triggers.length,
@@ -1911,6 +2113,19 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_APPEND_TRIGGERS") {
+        try {
+          if (message.deepfake_analysis && state.timeline) {
+            state.timeline.deepfake_analysis = message.deepfake_analysis;
+          }
+          var appendResult = appendTriggers(message.triggers);
+          sendResponse(Object.assign({ ok: true }, appendResult));
+        } catch (error) {
+          sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+        }
+        return false;
+      }
+
       if (message.type === "DOOMFILTER_GET_LIVE_CAPTIONS") {
         try {
           sendResponse({ ok: true, segments: getLiveCaptionSegments() });
@@ -1966,6 +2181,8 @@
       }
     });
     window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("resize", updateMarkersPosition);
+    window.addEventListener("scroll", updateMarkersPosition, { passive: true });
     window.addEventListener("beforeunload", handlePageHide);
   }
 

@@ -958,12 +958,112 @@ def _locate_downloaded_file(tmp_dir: str) -> Path | None:
     return files[0]
 
 
+def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
+    """Pick (combined, video_only, audio_only) direct URLs at ≤480p from yt-dlp formats."""
+    combined: tuple[str, int] | None = None
+    video_only: tuple[str, int] | None = None
+    audio_only: str | None = None
+    formats = info.get("formats") if isinstance(info, dict) else None
+    for fmt in formats or []:
+        if not isinstance(fmt, dict):
+            continue
+        fmt_url = str(fmt.get("url") or "")
+        if not fmt_url:
+            continue
+        vcodec = str(fmt.get("vcodec") or "none")
+        acodec = str(fmt.get("acodec") or "none")
+        try:
+            height = int(fmt.get("height") or 0)
+        except (TypeError, ValueError):
+            height = 0
+        if vcodec != "none" and acodec != "none" and height <= 480:
+            if combined is None or height > combined[1]:
+                combined = (fmt_url, height)
+        elif vcodec != "none" and acodec == "none" and height <= 480:
+            if video_only is None or height > video_only[1]:
+                video_only = (fmt_url, height)
+        elif acodec != "none" and vcodec == "none" and audio_only is None:
+            audio_only = fmt_url
+    return (
+        combined[0] if combined else None,
+        video_only[0] if video_only else None,
+        audio_only,
+    )
+
+
+def _build_ffmpeg_direct_commands(info: Any, window: Sequence[float], out_path: Path) -> list[list[str]]:
+    """FFmpeg argv builder for direct-URL clip extraction (pure, testable)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return []
+    start, end = float(window[0]), float(window[1])
+    duration = max(0.5, end - start)
+    combined, video_url, audio_url = _direct_format_urls(info)
+    base = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    video_filter = ["-vf", "scale=640:-2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+    audio_codec = ["-c:a", "aac", "-b:a", "64k"]
+    tail = ["-movflags", "+faststart", str(out_path)]
+    commands: list[list[str]] = []
+    if combined:
+        commands.append(base + ["-ss", f"{start:.3f}", "-i", combined, "-t", f"{duration:.3f}", *video_filter, *audio_codec, *tail])
+    if video_url and audio_url:
+        commands.append(base + ["-ss", f"{start:.3f}", "-i", video_url, "-ss", f"{start:.3f}", "-i", audio_url, "-t", f"{duration:.3f}", "-map", "0:v:0", "-map", "1:a:0", *video_filter, *audio_codec, *tail])
+    elif video_url:
+        commands.append(base + ["-ss", f"{start:.3f}", "-i", video_url, "-t", f"{duration:.3f}", *video_filter, *tail])
+    return commands
+
+
+def _download_clip_direct(url: str, window: Sequence[float], tmp_dir: str) -> Path | None:
+    """Resolve direct media URLs and extract the clip with ffmpeg (primary path).
+
+    Returns the clip path, or None on any failure so callers fall back to the
+    yt-dlp ranged-download path (fail-soft; never raises for expected issues).
+    """
+    try:
+        from yt_dlp import YoutubeDL
+    except Exception as exc:
+        logger.debug("yt-dlp unavailable for direct clip: %s", exc)
+        return None
+    options: dict[str, Any] = {
+        "quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 30,
+    }
+    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_path:
+        cookie_file = Path(cookies_path).expanduser()
+        if not cookie_file.is_file():
+            return None
+        options["cookiefile"] = str(cookie_file)
+    try:
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        logger.debug("Direct clip URL resolution failed for %s: %s", url, exc)
+        return None
+    out_path = Path(tmp_dir) / "direct.mp4"
+    for command in _build_ffmpeg_direct_commands(info, window, out_path):
+        try:
+            completed = subprocess.run(command, capture_output=True, timeout=30, check=False)
+        except Exception as exc:
+            logger.debug("Direct ffmpeg clip failed: %s", exc)
+            continue
+        if completed.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 10_000:
+            return out_path
+        logger.debug("Direct ffmpeg clip rc=%s; trying next command shape.", completed.returncode)
+    return None
+
+
 def _download_clip(url: str, window: Sequence[float], tmp_dir: str) -> tuple[Path, float]:
     """Download only the sampled window (<=480p). Returns (path, clip_offset_sec).
 
     ``clip_offset_sec`` is 0.0 when ffmpeg extracted an exact 4s clip, or the
     window start when the ranged download itself is used as-is.
     """
+    # Primary: direct media URL + ffmpeg extraction (avoids fragile
+    # yt-dlp ranged downloads that failed with ffmpeg code 8 in live logs).
+    direct = _download_clip_direct(url, window, tmp_dir)
+    if direct is not None:
+        return direct, 0.0
+
     from yt_dlp import YoutubeDL
 
     start, end = float(window[0]), float(window[1])

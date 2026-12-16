@@ -45,6 +45,9 @@ class FakeEl {
     this.children = [];
     this.childNodes = this.children;
     this.parentNode = null;
+    Object.defineProperty(this, "parentElement", {
+      get() { return this.parentNode; }
+    });
     this._classes = new Set();
     this.classList = new FakeClassList(this);
     this.style = {
@@ -116,6 +119,7 @@ class FakeVideo extends FakeEl {
   constructor() {
     super("video");
     this.currentTime = 0;
+    this.duration = 100;
     this.paused = true;
     this.seeking = false;
     this.readyState = 4;
@@ -134,10 +138,16 @@ const video = new FakeVideo();
 const body = new FakeEl("body");
 const docEl = new FakeEl("html");
 
+const ytProgressContainer = new FakeEl("div");
+const ytProgressBar = new FakeEl("div");
+ytProgressContainer.appendChild(ytProgressBar);
+
 const documentFake = {
   createElement: (tag) => new FakeEl(tag),
   querySelectorAll: (sel) => (sel === "*" ? [video] : []),
-  querySelector: () => null,
+  querySelector: (sel) =>
+    sel === ".ytp-progress-bar" ? ytProgressBar :
+    sel === ".ytp-progress-container" ? ytProgressContainer : null,
   body,
   documentElement: docEl,
   addEventListener: () => {},
@@ -296,6 +306,50 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     fail("deferred second trigger not shown ~2s after Resume; saw: " + text);
   }
   if (!video.paused) fail("deferred second trigger did not pause playback again");
+
+  // --- Progress-bar markers: built at arm, clickable, live-appended ---
+  function findAllByClass(el, name, out) {
+    out = out || [];
+    if (el._classes && el._classes.has(name)) out.push(el);
+    el.children.forEach((child) => findAllByClass(child, name, out));
+    return out;
+  }
+  let markers = findAllByClass(ytProgressContainer, "doomfilter-marker");
+  if (markers.length !== 2) fail("expected 2 progress markers, got " + markers.length);
+  if (markers[0].style.left !== "10%") fail("first marker left=" + markers[0].style.left + " expected 10%");
+  if (!markers[0].title.includes("DEEPFAKE") && !markers[0].title.includes("FALSE")) {
+    fail("first marker tooltip missing verdict: " + markers[0].title);
+  }
+
+  // Click first marker: seeks to trigger-0.3, pauses, opens its card now.
+  markers[0].dispatch("click");
+  if (Math.abs(Number(video.currentTime) - 9.7) > 0.001) {
+    fail("marker click seek wrong: currentTime=" + video.currentTime);
+  }
+  text = collectText(body);
+  if (!text.includes("Deepfake Detected")) fail("marker click did not open deepfake card; saw: " + text);
+  if (video.paused !== true) fail("marker click did not pause");
+
+  // Live append (streaming part): new trigger merges + marker repaints.
+  const appendResponses = [];
+  messageListener(
+    {
+      type: "DOOMFILTER_APPEND_TRIGGERS",
+      triggers: [{
+        id: "claim_9", trigger_sec: 50.0, verdict: "VERIFIED", sticker: "VERIFIED_SHIELD",
+        headline: "Appended Fact", claim: "appended claim", explanation: "appended",
+        voice_script: "appended fact", sources: []
+      }]
+    },
+    {},
+    (r) => appendResponses.push(r)
+  );
+  if (!appendResponses.length || !appendResponses[0].ok || appendResponses[0].checkpoints !== 3) {
+    fail("append did not merge to 3 checkpoints: " + JSON.stringify(appendResponses));
+  }
+  markers = findAllByClass(ytProgressContainer, "doomfilter-marker");
+  if (markers.length !== 3) fail("expected 3 markers after append, got " + markers.length);
+  if (markers[2].style.left !== "50%") fail("appended marker left=" + markers[2].style.left + " expected 50%");
 
   console.log("PASS content trigger collision preserves both triggers");
   process.exit(0);
