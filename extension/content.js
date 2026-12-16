@@ -495,6 +495,59 @@
     return null;
   }
 
+  // Popover top-layer promotion for fullscreen: moving a node auto-closes
+  // any open popover, so ensureHostPopover must run AFTER the host has been
+  // appended into the fullscreen element (called from updateOverlayPosition
+  // right after reparenting, and on every tick while in fullscreen).
+  function popoverSupported(host) {
+    return Boolean(
+      host &&
+      typeof host.showPopover === "function" &&
+      typeof host.hidePopover === "function"
+    );
+  }
+
+  function hostPopoverIsOpen(host) {
+    try {
+      return Boolean(host && typeof host.matches === "function" && host.matches(":popover-open"));
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function ensureHostPopover(host) {
+    if (!popoverSupported(host)) {
+      return false;
+    }
+    try {
+      host.setAttribute("popover", "manual");
+      if (!hostPopoverIsOpen(host)) {
+        host.showPopover();
+      }
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function releaseHostPopover(host) {
+    if (!host || typeof host.getAttribute !== "function" || !host.getAttribute("popover")) {
+      return;
+    }
+    try {
+      if (popoverSupported(host) && hostPopoverIsOpen(host)) {
+        host.hidePopover();
+      }
+    } catch (error) {
+      /* ignore */
+    }
+    try {
+      host.removeAttribute("popover");
+    } catch (error) {
+      /* ignore */
+    }
+  }
+
   function updateOverlayPosition() {
     var host = state.overlayHost;
     if (!host) {
@@ -525,6 +578,18 @@
       }
     }
 
+    // Fullscreen promotion runs AFTER any reparenting above (moving the node
+    // auto-closes popovers): re-open into the top layer inside fsEl so the
+    // HUD renders above the fullscreen video and YouTube's controls.
+    var popoverActive = false;
+    if (fsIsMount) {
+      host.classList.add("doomfilter-overlay-host--fullscreen");
+      popoverActive = ensureHostPopover(host);
+    } else {
+      host.classList.remove("doomfilter-overlay-host--fullscreen");
+      releaseHostPopover(host);
+    }
+
     var rect = video.getBoundingClientRect();
     var width = 0;
     var height = 0;
@@ -544,12 +609,28 @@
         host.style.visibility = "hidden";
         return;
       }
-      host.style.setProperty("position", "absolute", "important");
-      host.style.setProperty("left", (fx1 - mountRect.left) + "px", "important");
-      host.style.setProperty("top", (fy1 - mountRect.top) + "px", "important");
-      host.style.setProperty("width", width + "px", "important");
-      host.style.setProperty("height", height + "px", "important");
-      host.style.visibility = "visible";
+      if (popoverActive) {
+        // Fullscreen CSS owns geometry (fixed inset-0 host); drop the
+        // player-relative inline geometry so it cannot fight the stylesheet.
+        try {
+          if (typeof host.style.removeProperty === "function") {
+            host.style.removeProperty("left");
+            host.style.removeProperty("top");
+            host.style.removeProperty("width");
+            host.style.removeProperty("height");
+          }
+        } catch (error) {
+          /* ignore */
+        }
+        host.style.visibility = "visible";
+      } else {
+        host.style.setProperty("position", "absolute", "important");
+        host.style.setProperty("left", (fx1 - mountRect.left) + "px", "important");
+        host.style.setProperty("top", (fy1 - mountRect.top) + "px", "important");
+        host.style.setProperty("width", width + "px", "important");
+        host.style.setProperty("height", height + "px", "important");
+        host.style.visibility = "visible";
+      }
     } else {
       var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
       var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -614,6 +695,7 @@
       state.overlayRafId = 0;
     }
     if (state.overlayHost) {
+      releaseHostPopover(state.overlayHost);
       try {
         state.overlayHost.remove();
       } catch (error) {

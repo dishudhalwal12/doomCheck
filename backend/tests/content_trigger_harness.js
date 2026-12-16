@@ -86,6 +86,20 @@ class FakeEl {
   getAttribute(name) {
     return this.attrs[name];
   }
+  removeAttribute(name) {
+    delete this.attrs[name];
+  }
+  matches(sel) {
+    return sel === ":popover-open" ? Boolean(this._popoverOpen) : false;
+  }
+  showPopover() {
+    this._popoverOpen = true;
+    this._showPopoverCalls = (this._showPopoverCalls || 0) + 1;
+  }
+  hidePopover() {
+    this._popoverOpen = false;
+    this._hidePopoverCalls = (this._hidePopoverCalls || 0) + 1;
+  }
   addEventListener(type, fn) {
     (this.listeners[type] = this.listeners[type] || []).push(fn);
   }
@@ -351,6 +365,54 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   markers = findAllByClass(ytProgressContainer, "doomfilter-marker");
   if (markers.length !== 3) fail("expected 3 markers after append, got " + markers.length);
   if (markers[2].style.left !== "50%") fail("appended marker left=" + markers[2].style.left + " expected 50%");
+
+  // --- Fullscreen popover: host reparents into fsEl + top-layer promotion ---
+  const resumeNow = findByClass(body, "doomfilter-btn-resume");
+  if (!resumeNow) fail("resume button missing before fullscreen scenario");
+  resumeNow.dispatch("click");
+  await sleep(30);
+
+  const fsEl = new FakeEl("div");
+  fsEl.nodeType = 1;
+  const fsAppendResponses = [];
+  messageListener(
+    {
+      type: "DOOMFILTER_APPEND_TRIGGERS",
+      triggers: [{
+        id: "claim_10", trigger_sec: 60.0, verdict: "FALSE", sticker: "HULK_NO_CAP",
+        headline: "Fullscreen Fact", claim: "fs claim", explanation: "fs explanation",
+        voice_script: "fullscreen fact", sources: []
+      }]
+    },
+    {},
+    (r) => fsAppendResponses.push(r)
+  );
+  if (!fsAppendResponses.length || fsAppendResponses[0].checkpoints !== 4) {
+    fail("fullscreen-scenario append did not merge to 4: " + JSON.stringify(fsAppendResponses));
+  }
+  documentFake.fullscreenElement = fsEl;
+  const fsMarkers = findAllByClass(ytProgressContainer, "doomfilter-marker");
+  if (fsMarkers.length !== 4) fail("expected 4 markers before fullscreen click, got " + fsMarkers.length);
+  fsMarkers[3].dispatch("click");
+  await sleep(30);
+  const fsHost = findByClass(fsEl, "doomfilter-overlay-host");
+  if (!fsHost) fail("overlay host was not mounted inside the fullscreen element");
+  if (!fsHost._classes.has("doomfilter-overlay-host--fullscreen")) {
+    fail("fullscreen host class missing: " + fsHost.className);
+  }
+  if (fsHost.attrs.popover !== "manual") fail("host popover attr not manual: " + JSON.stringify(fsHost.attrs));
+  if (!fsHost._popoverOpen || !(fsHost._showPopoverCalls >= 1)) {
+    fail("host popover was not opened in fullscreen");
+  }
+  const fsText = collectText(fsEl);
+  if (!fsText.includes("Fullscreen Fact")) fail("fullscreen card text missing; saw: " + fsText);
+  const fsResume = findByClass(fsEl, "doomfilter-btn-resume");
+  if (!fsResume) fail("fullscreen resume button not found inside fsEl");
+  fsResume.dispatch("click");
+  if (!(fsHost._hidePopoverCalls >= 1) || fsHost._popoverOpen) {
+    fail("popover was not hidden on dismiss");
+  }
+  documentFake.fullscreenElement = null;
 
   console.log("PASS content trigger collision preserves both triggers");
   process.exit(0);

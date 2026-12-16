@@ -726,3 +726,40 @@
     opacity: 0 !important;
   }
 }
+
+/* Fullscreen immunity: host lives inside document.fullscreenElement (and,
+   where supported, is promoted to the top layer via the Popover API), so
+   YouTube's .ytp-autohide / overflow clipping can never hide the HUD. */
+
+.doomfilter-overlay-host--fullscreen,
+.doomfilter-overlay-host[popover="manual"] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  overflow: visible !important;
+  z-index: 2147483647 !important;
+  pointer-events: none !important;
+  display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+.doomfilter-overlay-host[popover]:popover-open {
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+.doomfilter-overlay-host--fullscreen .doomfilter-card {
+  position: fixed !important;
+  top: 36px !important;
+  right: 24px !important;
+  pointer-events: auto !important;
+  z-index: 2147483647 !important;
+}
