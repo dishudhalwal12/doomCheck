@@ -17,11 +17,11 @@ import json
 import logging
 import math
 import os
+import queue
 import shutil
 import threading
 import time
 from collections import deque
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,18 +36,10 @@ from fastapi.responses import StreamingResponse  # noqa: E402
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator  # noqa: E402
 
 try:  # Running as a package: uvicorn backend.main:app
-    from .cache_db import (
-        canonicalize_url,
-        get_cache_ttl_hours,
-        get_cached_timeline,
-        init_db,
-        save_timeline,
-    )
     from .deepfake_service import (
         analyze_image_bytes,
         analyze_image_url,
         build_deepfake_trigger,  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
-        deepfake_enabled,
         get_deepfake_runtime_status,
     )
     from .deepfake_service import analyze_video as analyze_deepfake_video  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
@@ -72,18 +64,10 @@ try:  # Running as a package: uvicorn backend.main:app
         sanitize_transcript_segments,
     )
 except ImportError:  # Running from inside backend/: uvicorn main:app / python main.py
-    from cache_db import (
-        canonicalize_url,
-        get_cache_ttl_hours,
-        get_cached_timeline,
-        init_db,
-        save_timeline,
-    )
     from deepfake_service import (
         analyze_image_bytes,
         analyze_image_url,
         build_deepfake_trigger,  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
-        deepfake_enabled,
         get_deepfake_runtime_status,
     )
     from deepfake_service import analyze_video as analyze_deepfake_video  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
@@ -171,9 +155,13 @@ class AnalyzeRequest(BaseModel):
         ),
     )
     transcript_source: str | None = Field(default=None, max_length=40)
-    force_refresh: bool = Field(
-        default=False,
-        description="Bypass the SQLite cache and run a fresh scan (overwrites the cached timeline).",
+    video_title: str | None = Field(
+        default=None,
+        max_length=300,
+        description=(
+            "Optional active-tab page title (extension strips ' - YouTube' / ' / X'). "
+            "Injected into Phase-1/Phase-2 prompts for speaker/event/topic resolution."
+        ),
     )
 
     @field_validator("url")
@@ -233,10 +221,6 @@ class TimelineResponse(BaseModel):
     # "PENDING_V2" placeholder is retired; old caches migrate to SKIPPED).
     deepfake_status: str = "SKIPPED"
     triggers: list[Trigger]
-    # Set only when this response was deliberately not written to the shared
-    # cache (e.g. "client_hint" for extension-supplied transcripts).
-    cache_skipped_reason: str | None = None
-
     @model_validator(mode="before")
     @classmethod
     def _fill_deepfake_defaults(cls, data: object) -> object:
@@ -251,13 +235,6 @@ class TimelineResponse(BaseModel):
         return data
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Initialize the SQLite cache at startup (not at import time)."""
-    init_db()
-    yield
-
-
 app = FastAPI(
     title="DoomFilter API",
     description=(
@@ -267,7 +244,6 @@ app = FastAPI(
         "deepfake_analysis on every timeline."
     ),
     version="2.0.0",
-    lifespan=lifespan,
 )
 
 
@@ -342,16 +318,6 @@ _DISABLED_DEEPFAKE_PLACEHOLDER: dict = {
 }
 
 
-def _strip_deepfake_triggers(timeline: dict) -> dict:
-    """Drop deepfake-kind triggers (e.g. from pre-disable cache rows)."""
-    triggers = timeline.get("triggers")
-    if isinstance(triggers, list):
-        kept = [t for t in triggers if not (isinstance(t, dict) and t.get("kind") == "deepfake")]
-        if len(kept) != len(triggers):
-            timeline = {**timeline, "triggers": kept}
-    return timeline
-
-
 def _enforce_analyze_access(request: Request) -> None:
     """Optional API-key check + per-IP rate limit for ``POST /analyze``.
 
@@ -391,13 +357,12 @@ def root() -> dict[str, str]:
 
 @app.get("/health")
 def health() -> dict:
-    """Honest runtime status: real forensics mode, LLM config, cache TTL."""
+    """Honest runtime status: real forensics mode and LLM config."""
     try:
         get_llm_config()
         llm_configured = True
     except Exception:
         llm_configured = False
-    ttl_hours = get_cache_ttl_hours()
     return {
         "status": "ok",
         "service": "DoomFilter",
@@ -405,7 +370,6 @@ def health() -> dict:
         "deepfake_status": get_deepfake_runtime_status()["status"],
         "deepfake_engine": "multimodal-v2",
         "llm_configured": llm_configured,
-        "cache_ttl_hours": int(ttl_hours) if float(ttl_hours).is_integer() else ttl_hours,
     }
 
 
@@ -417,22 +381,13 @@ def demo_timeline() -> dict:
 
 @app.post("/analyze", response_model=TimelineResponse)
 def analyze(payload: AnalyzeRequest, request: Request) -> dict:
-    """Analyze a video URL, returning a cached timeline when available."""
+    """Analyze a video URL live. Every call is 100% fresh — no caching."""
 
     _enforce_analyze_access(request)
 
     url = payload.url
-    cache_key = canonicalize_url(url)
 
-    # 1. Local cache first: an already-analyzed URL returns immediately, with no
-    # LLM key check, transcript fetch, or live web work. ``force_refresh``
-    # bypasses the lookup (the fresh result overwrites the row on success).
-    cached = None if payload.force_refresh else get_cached_timeline(cache_key)
-    if cached is not None:
-        logger.info("Cache hit for %s", cache_key)
-        return _strip_deepfake_triggers(cached)
-
-    # 2. Validate the URL shape before config/transcription so users get an
+    # Validate the URL shape before config/transcription so users get an
     # immediate, specific error for unsupported or non-video links.
     try:
         classify_video_url(url)
@@ -442,36 +397,8 @@ def analyze(payload: AnalyzeRequest, request: Request) -> dict:
     try:
         # Fail before downloading audio / running Whisper if the LLM is not configured.
         ensure_llm_configured()
-        raw_hint = payload.transcript_segments if payload.transcript_segments else None
-        hint_source = (payload.transcript_source or "").strip().lower()
-        trusted_hint = (
-            raw_hint
-            if hint_source in {"youtube-timedtext", "timedtext", "player"}
-            else None
-        )
-        live_hint = (
-            sanitize_transcript_segments(raw_hint) if hint_source == "live-captions" else []
-        )
-        relied_on_client_hint = False
-        try:
-            segments, transcript_kind = (
-                fetch_transcript_with_source(url, fallback_segments=trusted_hint)
-                if trusted_hint
-                else fetch_transcript_with_source(url)
-            )
-            relied_on_client_hint = transcript_kind == "extension_hint"
-        except TranscriptUnavailableError:
-            if len(live_hint) >= 3:
-                logger.info(
-                    "Using %d extension live-caption segment(s) for %s after backend transcript paths failed.",
-                    len(live_hint),
-                    url,
-                )
-                segments = live_hint
-                relied_on_client_hint = True
-            else:
-                raise
-        timeline = build_timeline(url, segments)
+        segments, _relied_on_client_hint, _transcript_kind = _resolve_segments(payload, url)
+        timeline = build_timeline(url, segments, video_title=_clean_video_title(payload))
 
         # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
         deepfake_analysis = dict(_DISABLED_DEEPFAKE_PLACEHOLDER)
@@ -531,59 +458,39 @@ def analyze(payload: AnalyzeRequest, request: Request) -> dict:
             detail="Unexpected DoomFilter backend error. Check the server logs and try again.",
         ) from exc
 
-    # Cache policy: never persist client-hint-derived results (poisoning
-    # guard) or FAILED-forensics results (transient; retry next scan). Empty
-    # timelines ARE cached but expire under EMPTY_CACHE_TTL_MINUTES on read.
-    cache_skipped_reason: str | None = None
-    if relied_on_client_hint:
-        cache_skipped_reason = "client_hint"
-    elif (
-        str(deepfake_analysis.get("status") or "") == "FAILED"
-        and deepfake_enabled()
-        and not timeline.get("triggers")
-    ):
-        # FAILED forensics WITH fact-check triggers still caches (2h TTL on
-        # read) instead of re-burning minutes of LLM calls on every rescan.
-        cache_skipped_reason = "deepfake_failed"
-    if cache_skipped_reason is not None:
-        timeline = dict(timeline)
-        timeline["cache_skipped_reason"] = cache_skipped_reason
-        logger.info(
-            "Not caching timeline for %s (reason: %s)", cache_key, cache_skipped_reason
-        )
-    else:
-        try:
-            save_timeline(cache_key, timeline)
-        except Exception:  # A cache-write failure should not throw away a completed analysis.
-            logger.exception("Could not cache timeline for %s", url)
-
     return timeline
 
 
-def _resolve_segments(payload: AnalyzeRequest, url: str) -> tuple[list, bool, str]:
-    """Resolve transcript segments + client-hint reliance for stream/sync paths."""
+def _clean_video_title(payload: AnalyzeRequest) -> str | None:
+    """Sanitized video title for prompt context (None when absent/blank)."""
+    title = " ".join(str(payload.video_title or "").split()).strip()
+    return title[:300] or None
+
+
+def _resolve_segments(
+    payload: AnalyzeRequest, url: str, *, warn_callback: Any | None = None
+) -> tuple[list, bool, str]:
+    """Resolve transcript segments + client-hint reliance for stream/sync paths.
+
+    The sanitized browser hint is always offered to the transcript service,
+    which uses it instantly when healthy (>=10 segments, browser-first) and
+    otherwise only after backend caption paths fail. A >=3-segment hint is
+    also the final last-resort rescue if every backend path raises.
+    """
     raw_hint = payload.transcript_segments if payload.transcript_segments else None
-    hint_source = (payload.transcript_source or "").strip().lower()
-    trusted_hint = (
-        raw_hint if hint_source in {"youtube-timedtext", "timedtext", "player"} else None
-    )
-    live_hint = (
-        sanitize_transcript_segments(raw_hint) if hint_source == "live-captions" else []
-    )
+    hint = sanitize_transcript_segments(raw_hint) if raw_hint else []
     try:
-        segments, transcript_kind = (
-            fetch_transcript_with_source(url, fallback_segments=trusted_hint)
-            if trusted_hint
-            else fetch_transcript_with_source(url)
+        segments, transcript_kind = fetch_transcript_with_source(
+            url, fallback_segments=hint or None, warn_callback=warn_callback
         )
         return segments, transcript_kind == "extension_hint", transcript_kind
     except TranscriptUnavailableError:
-        if len(live_hint) >= 3:
+        if len(hint) >= 3:
             logger.info(
-                "Using %d extension live-caption segment(s) for %s after backend transcript paths failed.",
-                len(live_hint), url,
+                "Using %d extension-supplied segment(s) for %s after backend transcript paths failed.",
+                len(hint), url,
             )
-            return live_hint, True, "live-captions"
+            return hint, True, "live-captions"
         raise
 
 
@@ -640,20 +547,10 @@ def analyze_image_endpoint(payload: AnalyzeImageRequest, request: Request) -> di
 
 @app.post("/analyze/stream")
 def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingResponse:
-    """Progressive NDJSON streaming: cached | meta | part_ready* | forensics_ready | done."""
+    """Progressive NDJSON streaming (always live, never cached):
+    step* | meta | (forensics_ready | part_ready)* | step(scan done) | done."""
     _enforce_analyze_access(request)
     url = payload.url
-    cache_key = canonicalize_url(url)
-
-    if not payload.force_refresh:
-        cached = get_cached_timeline(cache_key)
-        if cached is not None:
-            logger.info("Cache hit (stream) for %s", cache_key)
-
-            def _cached_stream():
-                yield json.dumps({"type": "cached", "payload": _strip_deepfake_triggers(cached)}, ensure_ascii=False) + "\n"
-
-            return StreamingResponse(_cached_stream(), media_type="application/x-ndjson")
 
     try:
         classify_video_url(url)
@@ -668,8 +565,38 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         def emit(obj: dict) -> str:
             return json.dumps(obj, ensure_ascii=False) + "\n"
 
+        stream_start = time.monotonic()
+        step_queue: queue.Queue = queue.Queue()
+
+        def _step_obj(step_id: str, status: str, message: str) -> dict:
+            return {
+                "type": "step",
+                "step_id": step_id,
+                "status": status,
+                "message": message,
+                "elapsed_sec": round(time.monotonic() - stream_start, 1),
+            }
+
+        def _step_cb(step_id: str, status: str, message: str) -> None:
+            # Thread-safe: part workers call this; elapsed is stamped now.
+            step_queue.put(_step_obj(step_id, status, message))
+
+        def _warn_cb(message: str) -> None:
+            step_queue.put(_step_obj("transcript-warn", "warn", message))
+
+        def _drain_steps() -> list[dict]:
+            drained: list[dict] = []
+            while True:
+                try:
+                    drained.append(step_queue.get_nowait())
+                except queue.Empty:
+                    return drained
+
+        yield emit(_step_obj("transcript", "running", "Receiving browser subtitles…"))
         try:
-            segments, relied_on_client_hint, transcript_source = _resolve_segments(payload, url)
+            segments, _relied_on_client_hint, transcript_source = _resolve_segments(
+                payload, url, warn_callback=_warn_cb
+            )
         except TranscriptUnavailableError as exc:
             yield emit({"type": "error", "detail": str(exc)})
             return
@@ -680,6 +607,28 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
             logger.exception("Streaming transcript resolution failed for %s", url)
             yield emit({"type": "error", "detail": "Transcript resolution failed. Check server logs."})
             return
+
+        for _queued_step in _drain_steps():
+            yield emit(_queued_step)
+        _source_labels = {
+            "extension_hint": "browser",
+            "yt_dlp_subtitles": "yt-dlp subtitles",
+            "whisper-groq": "Groq Whisper",
+            "whisper": "local Whisper",
+            "live-captions": "browser live captions",
+        }
+        _duration = 0.0
+        try:
+            _duration = float(segments[-1].get("end") or 0.0) if segments else 0.0
+        except Exception:  # noqa: BLE001 - label is best-effort telemetry
+            _duration = 0.0
+        _mins, _secs = int(_duration // 60), int(_duration % 60)
+        _duration_label = f"{_mins}m {_secs:02d}s" if _mins else f"{_secs}s"
+        yield emit(_step_obj(
+            "transcript", "done",
+            f"✓ Transcript ready ({len(segments)} segments · {_duration_label} via "
+            f"{_source_labels.get(transcript_source, transcript_source)})",
+        ))
 
         all_triggers: list[dict] = []
         timeline: dict | None = None
@@ -751,7 +700,11 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
             }
 
         try:
-            for event in iter_part_timelines(url, segments):
+            for event in iter_part_timelines(
+                url, segments, video_title=_clean_video_title(payload), step_callback=_step_cb
+            ):
+                for _queued_step in _drain_steps():
+                    yield emit(_queued_step)
                 kind = event.get("kind")
                 if kind == "meta":
                     duration_sec = float(event.get("duration_sec") or 0.0)
@@ -822,27 +775,14 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")
         timeline["triggers"] = merged
 
-        cache_skipped_reason: str | None = None
-        if relied_on_client_hint:
-            cache_skipped_reason = "client_hint"
-        elif (
-            str(deepfake_analysis.get("status") or "") == "FAILED"
-            and deepfake_enabled()
-            and not merged
-        ):
-            cache_skipped_reason = "deepfake_failed"
-        cached_flag = False
-        if cache_skipped_reason is not None:
-            timeline["cache_skipped_reason"] = cache_skipped_reason
-            logger.info("Not caching streamed timeline for %s (reason: %s)", cache_key, cache_skipped_reason)
-        else:
-            try:
-                save_timeline(cache_key, timeline)
-                cached_flag = True
-            except Exception:
-                logger.exception("Could not cache streamed timeline for %s", url)
-
-        yield emit({"type": "done", "total_triggers": len(merged), "cached": cached_flag})
+        for _queued_step in _drain_steps():
+            yield emit(_queued_step)
+        _elapsed = round(time.monotonic() - stream_start, 1)
+        yield emit(_step_obj(
+            "scan", "done",
+            f"✓ Scan complete — {len(merged)} checkpoint(s) armed in {_elapsed:.1f}s",
+        ))
+        yield emit({"type": "done", "total_triggers": len(merged)})
 
     return StreamingResponse(_generate(), media_type="application/x-ndjson")
 
