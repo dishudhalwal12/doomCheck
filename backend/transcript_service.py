@@ -1264,7 +1264,9 @@ def _transcribe_media_url(
     Returns ``(segments, "whisper-groq" | "whisper")``.
     """
 
-    with tempfile.TemporaryDirectory(prefix="doomfilter_audio_") as tmp_dir:
+    tmp_base = Path(__file__).resolve().with_name("tmp_downloads")
+    tmp_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="doomfilter_audio_", dir=str(tmp_base)) as tmp_dir:
         audio_path = _download_audio(url, tmp_dir)
         segments: list[TranscriptSegment] = []
         source = "whisper"

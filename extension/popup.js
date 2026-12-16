@@ -6,7 +6,6 @@
 
   var BACKEND_URL = "http://127.0.0.1:8000";
   var ANALYZE_TIMEOUT_MS = 15 * 60 * 1000;
-  var DEMO_TIMEOUT_MS = 30 * 1000;
   var YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
   var els = {};
@@ -72,8 +71,7 @@
       platform: "other",
       platformLabel: "NO TAB",
       scanSupported: false,
-      demoSupported: false,
-      detail: "Open a YouTube, X, or Instagram video to scan."
+      detail: "Open a YouTube, X, or Instagram video to analyze."
     };
 
     if (typeof rawUrl !== "string" || !rawUrl) {
@@ -92,7 +90,6 @@
         platform: "other",
         platformLabel: "BROWSER PAGE",
         scanSupported: false,
-        demoSupported: false,
         detail: "Browser pages can't be scanned or scripted. Open a YouTube, X, or Instagram video."
       };
     }
@@ -112,10 +109,9 @@
         platform: "youtube",
         platformLabel: videoId ? "YOUTUBE" : "YOUTUBE · NO VIDEO",
         scanSupported: Boolean(videoId),
-        demoSupported: true,
         detail: videoId
-          ? "Ready to scan this YouTube video."
-          : "Open an individual video or Short to enable scanning. The demo overlay still works on any page with a video."
+          ? "Ready to fact-check or detect deepfakes in this YouTube video."
+          : "Open an individual video or Short to enable scanning and deepfake detection."
       };
     }
 
@@ -125,10 +121,9 @@
         platform: "x",
         platformLabel: isPost ? "X / TWITTER" : "X / TWITTER · NO POST",
         scanSupported: isPost,
-        demoSupported: true,
         detail: isPost
-          ? "Ready to scan this X video post."
-          : "Open an individual post with a video to enable scanning. The demo overlay still works on any page with a video."
+          ? "Ready to fact-check or detect deepfakes in this X video post."
+          : "Open an individual post with a video to enable scanning and deepfake detection."
       };
     }
 
@@ -143,10 +138,9 @@
         platform: "instagram",
         platformLabel: isInstagramVideo ? "INSTAGRAM" : "INSTAGRAM · NO VIDEO",
         scanSupported: isInstagramVideo,
-        demoSupported: true,
         detail: isInstagramVideo
-          ? "Ready to scan this Instagram reel or video post."
-          : "Open an individual reel or video post to enable scanning. The demo overlay still works on any page with a video."
+          ? "Ready to fact-check or detect deepfakes in this Instagram reel or video post."
+          : "Open an individual reel or video post to enable scanning and deepfake detection."
       };
     }
 
@@ -154,8 +148,7 @@
       platform: "other",
       platformLabel: "OTHER PAGE",
       scanSupported: false,
-      demoSupported: true,
-      detail: "Scanning supports YouTube, X/Twitter, and Instagram videos. The demo overlay still works on any page with a video."
+      detail: "Open a YouTube, X/Twitter, or Instagram video to fact-check or detect deepfakes."
     };
   }
 
@@ -226,15 +219,16 @@
     els.tabUrl = document.getElementById("tabUrl");
     els.platformPill = document.getElementById("platformPill");
     els.scanBtn = document.getElementById("scanBtn");
-    els.demoBtn = document.getElementById("demoBtn");
+    els.deepfakeBtn = document.getElementById("deepfakeBtn");
     els.scanBtnLabel = els.scanBtn.querySelector(".btn-label");
-    els.demoBtnLabel = els.demoBtn.querySelector(".btn-label");
+    els.deepfakeBtnLabel = els.deepfakeBtn.querySelector(".btn-label");
     els.pipelineFeed = document.getElementById("pipelineFeed");
     els.pipelineLog = document.getElementById("pipelineLog");
     els.apiKeyInput = document.getElementById("apiKeyInput");
     els.healthPill = document.getElementById("healthPill");
     els.healthLabel = document.getElementById("healthLabel");
     els.scanProgress = document.getElementById("scanProgress");
+    els.deepfakeProgress = document.getElementById("deepfakeProgress");
     els.advancedToggle = document.getElementById("advancedToggle");
     els.advancedPanel = document.getElementById("advancedPanel");
     els.faceDot = document.getElementById("faceDot");
@@ -341,11 +335,9 @@
       return;
     }
     if (info.scanSupported) {
-      setStatus("idle", "Ready to scan.", "Fetch timestamped transcript, verify claims live, and arm auto-pausing checkpoints.");
-    } else if (info.demoSupported) {
-      setStatus("idle", "Demo available.", info.detail);
+      setStatus("idle", "Ready.", "Scan this video for false claims, or run Detect Deepfake for face and lip-sync forensics.");
     } else {
-      setStatus("idle", "Scanning unavailable.", info.detail);
+      setStatus("idle", "Analysis unavailable.", info.detail);
     }
   }
 
@@ -387,7 +379,9 @@
       return "";
     }
     var clamped = Math.max(0, Math.min(1, value));
-    return " • " + String(Math.round(clamped * 100)) + "%";
+    // Floor (never round a sub-threshold score up to the next integer) so an
+    // AUTHENTIC verdict can never display as "REAL • 45%" when threshold=0.45/0.5.
+    return " • " + String(Math.floor(clamped * 100)) + "%";
   }
 
   function formatForensicsCorr(corr) {
@@ -433,13 +427,22 @@
       return t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT";
     });
     var hasVerified = triggers.some(function (t) { return t.verdict === "VERIFIED"; });
+    var hasDeepfakeTrigger = triggers.some(function (t) {
+      return t && t.kind === "deepfake" &&
+        (t.verdict === "FALSE" || t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT");
+    });
     var dfStatus = String(df.status || "").toUpperCase();
-    // Fact-check-only mode: DISABLED/SKIPPED forensics never counts here, so
-    // the report (and FLOAT widget) stay pure fact-check.
+    // DISABLED/SKIPPED fact-check-mode placeholders never count as forensics.
     var isDeepfake =
-      dfStatus !== "SKIPPED" &&
-      dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
-      (dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION");
+      hasDeepfakeTrigger ||
+      (dfStatus !== "SKIPPED" &&
+        dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
+        (dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION"));
+    var isDeepfakePipeline =
+      (timeline && timeline.pipeline === "deepfake") ||
+      dfVerdict === "AUTHENTIC" ||
+      dfVerdict === "NO_FACE_DETECTED" ||
+      (isDeepfake && !triggers.some(function (t) { return t && t.kind !== "deepfake"; }));
 
     if (hasFalse || isDeepfake) {
       pill.textContent = isDeepfake ? "DEEPFAKE / FALSE" : "FALSE CLAIMS";
@@ -450,6 +453,12 @@
     } else if (hasVerified) {
       pill.textContent = "VERIFIED TRUE";
       pill.dataset.kind = "safe";
+    } else if (isDeepfakePipeline && dfVerdict === "NO_FACE_DETECTED") {
+      pill.textContent = "NO FACE DETECTED";
+      pill.dataset.kind = "safe";
+    } else if (isDeepfakePipeline && dfStatus === "COMPLETED") {
+      pill.textContent = "NO DEEPFAKE FOUND";
+      pill.dataset.kind = "safe";
     } else {
       pill.textContent = "NO FLAGGED CLAIMS";
       pill.dataset.kind = "safe";
@@ -459,7 +468,17 @@
     if (!triggers.length) {
       var empty = document.createElement("div");
       empty.className = "verdict-item";
-      empty.textContent = "No checkable or misleading claims were flagged in this video.";
+      if (isDeepfakePipeline) {
+        if (dfVerdict === "NO_FACE_DETECTED") {
+          empty.textContent = "No clear face was found in the sampled video windows, so deepfake detection is inconclusive.";
+        } else if (dfVerdict === "AUTHENTIC") {
+          empty.textContent = "No deepfake artifacts were detected in the sampled faces.";
+        } else {
+          empty.textContent = "No deepfake manipulation was flagged in the sampled video windows.";
+        }
+      } else {
+        empty.textContent = "No checkable or misleading claims were flagged in this video.";
+      }
       list.appendChild(empty);
     } else {
       var renderTriggerCard = function (t) {
@@ -635,18 +654,27 @@
     var dfStatus = String(df.status || "NOT RUN").toUpperCase();
     var dfVerdict = String(df.verdict || "UNKNOWN").toUpperCase();
     var scoreStr = (typeof df.deepfake_score === "number" && dfStatus === "COMPLETED")
-      ? (Math.round(df.deepfake_score * 100) + "%")
+      ? (Math.floor(Math.max(0, Math.min(1, df.deepfake_score)) * 100) + "%")
       : "\u2014";
+    var hasDeepfakeResult =
+      dfStatus !== "SKIPPED" &&
+      dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
+      dfStatus !== "NOT RUN";
 
-    var dfRow = document.createElement("div");
-    dfRow.textContent = "Deepfake Forensics: " + dfVerdict + " (" + scoreStr + ")";
-    dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
-    dfRow.style.fontWeight = "600";
-    body.appendChild(dfRow);
+    if (hasDeepfakeResult) {
+      var dfRow = document.createElement("div");
+      dfRow.textContent = "Deepfake Forensics: " + dfVerdict.replace(/_/g, " ") + " (" + scoreStr + ")";
+      dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
+      dfRow.style.fontWeight = "600";
+      body.appendChild(dfRow);
+    }
 
     if (!triggers.length) {
       var none = document.createElement("div");
-      none.textContent = "No false or misleading claims flagged.";
+      none.textContent =
+        timeline && timeline.pipeline === "deepfake"
+          ? "No deepfake manipulation flagged."
+          : "No false or misleading claims flagged.";
       none.style.color = "rgba(245, 245, 247, 0.6)";
       body.appendChild(none);
     } else {
@@ -736,10 +764,11 @@
     var verdict = String(analysis.verdict || "").toUpperCase();
     var lipStatus = String(analysis.lip_sync_status || "").toUpperCase();
     var score = Number(analysis.deepfake_score);
+    // Trust the backend verdict (the single source of truth); never invent a
+    // second, conflicting threshold in the UI (that caused "REAL • 45%").
     var risk =
       verdict === "DEEPFAKE_DETECTED" ||
-      verdict === "SUSPICIOUS_MANIPULATION" ||
-      lipStatus === "LIP_SYNC_MISMATCH";
+      verdict === "SUSPICIOUS_MANIPULATION";
     els.forensicsPanel.dataset.state = status ? status.toLowerCase() : "unknown";
     els.forensicsPanel.dataset.risk = risk ? "true" : "false";
 
@@ -753,9 +782,8 @@
       els.faceIntegrityValue.textContent = "NO FACE";
       els.faceIntegrityValue.dataset.kind = "unknown";
     } else if (Number.isFinite(score)) {
-      var faceRisk = risk || score >= 0.45;
-      els.faceIntegrityValue.textContent = (faceRisk ? "DEEPFAKE RISK" : "REAL") + formatForensicsPercent(score);
-      els.faceIntegrityValue.dataset.kind = faceRisk ? "risk" : "real";
+      els.faceIntegrityValue.textContent = (risk ? "DEEPFAKE RISK" : "REAL") + formatForensicsPercent(score);
+      els.faceIntegrityValue.dataset.kind = risk ? "risk" : "real";
     } else if (verdict === "AUTHENTIC") {
       els.faceIntegrityValue.textContent = "REAL";
       els.faceIntegrityValue.dataset.kind = "real";
@@ -795,19 +823,24 @@
 
   function syncControls() {
     var info = state.tabInfo;
-    els.scanBtn.disabled = state.busy || !info.scanSupported;
-    els.demoBtn.disabled = state.busy || !info.demoSupported;
+    var scanning = state.busy && state.activeAction === "scan";
+    // While a scan is running the Scan button becomes Cancel Scan, so it must
+    // stay enabled; the deepfake action still waits for the scan to finish.
+    els.scanBtn.disabled = !info.scanSupported || (state.busy && !scanning);
+    els.deepfakeBtn.disabled = state.busy || !info.scanSupported;
 
     els.scanBtn.title = info.scanSupported
-      ? state.busy
-        ? "Working…"
-        : "Scan this video and arm fact-check checkpoints"
+      ? scanning
+        ? "Click to cancel the running scan"
+        : state.busy
+          ? "Working…"
+          : "Fact-check claims in this video with live web search and arm checkpoints"
       : info.detail;
-    els.demoBtn.title = info.demoSupported
+    els.deepfakeBtn.title = info.scanSupported
       ? state.busy
         ? "Working…"
-        : "Load three demo checkpoints onto the current video"
-      : "Open a normal webpage with an HTML5 video to test the overlay.";
+        : "Run deepfake face and lip-sync forensics on this video"
+      : info.detail;
   }
 
   function setScanProgress(part, total, armed) {
@@ -840,14 +873,25 @@
     }
   }
 
+  function resetDeepfakeProgress() {
+    if (els.deepfakeProgress) {
+      els.deepfakeProgress.classList.remove("is-indeterminate");
+      els.deepfakeProgress.style.width = "0";
+    }
+    if (els.deepfakeBtn) {
+      els.deepfakeBtn.classList.remove("is-armed");
+    }
+  }
+
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
     state.activeAction = state.busy ? action || null : null;
     var scanning = state.busy && action === "scan";
-    var demoing = state.busy && action === "demo";
+    var detecting = state.busy && action === "deepfake";
     els.scanBtn.classList.toggle("is-busy", scanning);
-    els.demoBtn.classList.toggle("is-busy", demoing);
+    els.deepfakeBtn.classList.toggle("is-busy", detecting);
     els.scanBtn.setAttribute("aria-busy", scanning ? "true" : "false");
+    els.deepfakeBtn.setAttribute("aria-busy", detecting ? "true" : "false");
     if (state.busy) {
       state.lightningFiredForScan = false;
     }
@@ -856,10 +900,13 @@
     } else if (!state.busy) {
       resetScanProgress();
     }
-    els.demoBtn.setAttribute("aria-busy", demoing ? "true" : "false");
+    if (detecting && els.deepfakeProgress) {
+      els.deepfakeProgress.classList.add("is-indeterminate");
+    } else if (!state.busy) {
+      resetDeepfakeProgress();
+    }
     els.scanBtnLabel.textContent = scanning ? "Cancel Scan" : "Scan This Video";
-    els.scanBtn.title = scanning ? "Click to cancel the running scan" : "DoomFilter — Scan this video";
-    els.demoBtnLabel.textContent = demoing ? "Arming demo…" : "Test Demo Overlay";
+    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Detect Deepfake";
     syncControls();
   }
 
@@ -1105,7 +1152,7 @@
       var message = error && error.message ? error.message : String(error);
       if (/cannot access|chrome:\/\/|extensions gallery|web store|missing host permission|permission|not allowed|about:/i.test(message)) {
         throw new RequestError(
-          "This page blocks extensions. Open a YouTube, X, or Instagram video (or any normal webpage with a video for the demo) and try again.",
+          "This page blocks extensions. Open a YouTube, X, or Instagram video and try again.",
           "inject"
         );
       }
@@ -1113,14 +1160,13 @@
     }
   }
 
-  async function armTab(tabId, timeline, demo) {
+  async function armTab(tabId, timeline) {
     await ensureContentScript(tabId);
     var response;
     try {
       response = await ext.tabs.sendMessage(tabId, {
         type: "DOOMFILTER_ARM",
-        timeline: timeline,
-        demo: Boolean(demo)
+        timeline: timeline
       });
     } catch (error) {
       var message = error && error.message ? error.message : String(error);
@@ -1787,8 +1833,8 @@
     return fallback;
   }
 
-
-  // Actions: Scan + Demo
+  // -------------------------------------------------------------------------
+  // Actions: Scan (fact-check / web search) + Detect Deepfake (independent)
   // -------------------------------------------------------------------------
 
   async function fetchBackgroundScanState(tabId) {
@@ -1817,11 +1863,6 @@
     var seq = ++state.actionSeq;
     clearStatusTimers();
     setBusy(true, "scan");
-    if (existingState && existingState.deepfakeAnalysis) {
-      renderForensics(existingState.deepfakeAnalysis);
-    } else {
-      setForensicsAnalyzing();
-    }
     if (existingState) {
       applyScanState(existingState, seq);
     }
@@ -1857,9 +1898,6 @@
       } else {
         state.streamStatusText = "Scanning in background\u2026";
       }
-      if (scanState.deepfakeAnalysis) {
-        renderForensics(scanState.deepfakeAnalysis);
-      }
       if (scanState.part) {
         setScanProgress(scanState.part, scanState.totalParts, scanState.armed);
       }
@@ -1877,12 +1915,10 @@
     clearStatusTimers();
     setBusy(false, null);
     if (scanState.status === "complete") {
-      if (scanState.deepfakeAnalysis) {
-        renderForensics(scanState.deepfakeAnalysis);
-      }
+      // Fact-check pipeline only: never mix in deepfake state here.
       renderVerdictReport({
         triggers: Array.isArray(scanState.triggers) ? scanState.triggers : [],
-        deepfake_analysis: scanState.deepfakeAnalysis || state.lastDeepfakeAnalysis
+        deepfake_analysis: null
       });
       maybeFireLightning();
       var count = Number(scanState.totalTriggers || scanState.armed || 0);
@@ -1896,7 +1932,6 @@
       );
     } else {
       setStatus("error", "Scan failed", scanState.detail || "Background scan failed.");
-      setForensicsPanel("FAILED", "\u2014", "unknown", "\u2014", "unknown", false);
     }
   }
 
@@ -2011,8 +2046,7 @@
     clearStatusTimers();
     renderPipelineSteps([]);
     setBusy(true, "scan");
-    setStatus("loading", "Fetching transcript...", "Starting background scan. (0:00)");
-    setForensicsAnalyzing();
+    setStatus("loading", "Fetching transcript...", "Starting background fact-check scan. (0:00)");
     var scanStartedAt = Date.now();
     state.elapsedTimer = setInterval(function () {
       if (seq !== state.actionSeq || !state.busy) {
@@ -2025,7 +2059,7 @@
       } else if (elapsedSec < 5) {
         setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio." + suffix);
       } else {
-        setStatus("loading", "Cross-checking sources & forensics...", "Verifying claims against live sources." + suffix);
+        setStatus("loading", "Cross-checking sources...", "Verifying claims against live sources." + suffix);
       }
     }, 500);
     pollScanState(seq, tab.id);
@@ -2054,7 +2088,6 @@
       "Fetching transcript...",
       "Pulling timestamped captions or transcribing the audio locally. (0:00)"
     );
-    setForensicsAnalyzing();
     // Live elapsed counter + rotating phase hints so long scans never look hung.
     var scanStartedAt = Date.now();
     state.elapsedTimer = setInterval(function () {
@@ -2072,7 +2105,7 @@
       } else if (elapsedSec < 20) {
         setStatus("loading", "Extracting claims...", "Reading the transcript for checkable claims." + suffix);
       } else {
-        setStatus("loading", "Cross-checking sources & forensics...", "Verifying claims against live sources; long videos can take a minute." + suffix);
+        setStatus("loading", "Cross-checking sources...", "Verifying claims against live sources; long videos can take a minute." + suffix);
       }
     }, 500);
 
@@ -2259,8 +2292,12 @@
                 "Part " + streamEvent.part + "/" + (streamEvent.total_parts || "?") +
                 " armed (" + streamedCount + " checkpoints) \u2014 keep this popup open\u2026";
             } else if (streamEvent.type === "forensics_ready") {
-              if (streamEvent.deepfake_analysis) {
-                renderForensics(streamEvent.deepfake_analysis);
+              // Fact-check mode ignores the SKIPPED placeholder; only a real
+              // completed forensics result would be shown (legacy compatibility).
+              var streamAnalysis = streamEvent.deepfake_analysis;
+              var streamDfStatus = String(streamAnalysis && streamAnalysis.status || "").toUpperCase();
+              if (streamAnalysis && streamDfStatus === "COMPLETED") {
+                renderForensics(streamAnalysis);
               }
               if (streamEvent.deepfake_trigger) {
                 appendStreamedTriggers([streamEvent.deepfake_trigger]);
@@ -2290,9 +2327,10 @@
           ? Number(streamedDoneTotal)
           : streamedCount;
       clearStatusTimers();
+      // Fact-check pipeline only: never mix in standalone deepfake state.
       renderVerdictReport({
         triggers: streamedTriggers,
-        deepfake_analysis: state.lastDeepfakeAnalysis
+        deepfake_analysis: null
       });
       maybeFireLightning();
       if (streamedFinalCount <= 0) {
@@ -2315,7 +2353,6 @@
       }
       clearStatusTimers();
       setStatus("error", "Scan failed", friendlyError(error));
-      setForensicsPanel("FAILED", "—", "unknown", "—", "unknown", false);
     } finally {
       clearStatusTimers();
       if (seq === state.actionSeq) {
@@ -2324,63 +2361,150 @@
     }
   }
 
-  async function handleDemoClick() {
+  async function handleDeepfakeClick() {
     if (state.busy) {
       return;
     }
     var tab = state.activeTab;
     var info = state.tabInfo;
-    if (!tab || !info.demoSupported) {
-      setStatus("error", "Open a webpage first", "The demo needs a regular webpage with an HTML5 video. Browser pages can't be scripted.");
+    if (!tab || typeof tab.url !== "string" || !info.scanSupported) {
+      setStatus("error", "Open a video first", info.detail || "This tab can't be deepfake-scanned.");
       return;
     }
 
     var seq = ++state.actionSeq;
     var tabId = tab.id;
+    var requestUrl = canonicalizeScanUrl(tab.url);
+    var startedAt = Date.now();
 
     clearStatusTimers();
-    setBusy(true, "demo");
-    setStatus("loading", "Loading demo timeline...", "Fetching three mock checkpoints from 127.0.0.1:8000/demo-timeline.");
+    state.lastDeepfakeAnalysis = null;
+    resetScanProgress();
+    renderPipelineSteps([{
+      step_id: "deepfake",
+      status: "running",
+      message: "Deepfake forensics: probing video and sampling windows for faces\u2026",
+      elapsed_sec: 0
+    }]);
+    setBusy(true, "deepfake");
+    setForensicsAnalyzing();
+    setStatus(
+      "loading",
+      "Detecting deepfake\u2026",
+      "Sampling video windows and scoring faces with the ViT deepfake model. (0:00)"
+    );
+
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+      setStatus(
+        "loading",
+        "Detecting deepfake\u2026",
+        "Running face + lip-sync forensics on the sampled video windows\u2026 (" + formatTime(elapsedSec) + ")"
+      );
+      renderPipelineSteps([{
+        step_id: "deepfake",
+        status: "running",
+        message: "Deepfake forensics: analyzing sampled face crops\u2026",
+        elapsed_sec: elapsedSec
+      }]);
+    }, 500);
 
     try {
-      var timeline = await requestJson("/demo-timeline", { method: "GET" }, DEMO_TIMEOUT_MS);
+      var data = await requestJson(
+        "/analyze-deepfake",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: requestUrl,
+            video_title: cleanVideoTitle(tab) || undefined
+          })
+        },
+        ANALYZE_TIMEOUT_MS
+      );
       if (seq !== state.actionSeq) {
         return;
       }
-      if (!timeline || !Array.isArray(timeline.triggers)) {
-        throw new RequestError("Demo timeline is malformed.", "bad_response");
+      if (!data || !data.deepfake_analysis || typeof data.deepfake_analysis !== "object") {
+        throw new RequestError("Deepfake analysis response was malformed.", "bad_response");
       }
+      clearStatusTimers();
 
-      setStatus("loading", "Arming checkpoints...", "Attaching DoomFilter to the current video and cueing the demo.");
-      var arm = await armTab(tabId, timeline, true);
-      if (seq !== state.actionSeq) {
-        return;
-      }
-
-      renderForensics(timeline.deepfake_analysis);
+      var analysis = data.deepfake_analysis;
+      var triggers = Array.isArray(data.triggers)
+        ? data.triggers
+        : (data.deepfake_trigger ? [data.deepfake_trigger] : []);
+      var timeline = {
+        url: requestUrl,
+        pipeline: "deepfake",
+        deepfake_status: String(analysis.status || data.deepfake_status || "COMPLETED"),
+        deepfake_analysis: analysis,
+        triggers: triggers
+      };
+      renderForensics(analysis);
       renderVerdictReport(timeline);
+      renderPipelineSteps([{
+        step_id: "deepfake",
+        status: "done",
+        message:
+          "Deepfake forensics: " + String(analysis.verdict || "UNKNOWN").replace(/_/g, " ") +
+          (triggers.length ? " \u2014 checkpoint armed" : ""),
+        elapsed_sec: Math.floor((Date.now() - startedAt) / 1000)
+      }]);
       maybeFireLightning();
-      var count = Number.isFinite(Number(arm.checkpoints)) ? Number(arm.checkpoints) : timeline.triggers.length;
-      if (arm.videoFound) {
+
+      var verdict = String(analysis.verdict || "UNKNOWN").toUpperCase();
+      var risk = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION";
+      var armNote = "";
+      if (triggers.length) {
+        try {
+          var arm = await armTab(tabId, timeline);
+          if (seq !== state.actionSeq) {
+            return;
+          }
+          var triggerSec = Number(triggers[0] && triggers[0].trigger_sec);
+          armNote = arm && arm.videoFound
+            ? " Overlay checkpoint armed at " + formatTime(Number.isFinite(triggerSec) ? triggerSec : 0) + "."
+            : " Start the video to arm the overlay checkpoint.";
+        } catch (armError) {
+          armNote = " Result ready, but the overlay could not attach: " + friendlyError(armError);
+        }
+      }
+      if (seq !== state.actionSeq) {
+        return;
+      }
+      if (risk) {
+        setStatus(
+          "error",
+          verdict === "DEEPFAKE_DETECTED" ? "Deepfake detected" : "Suspicious manipulation",
+          (analysis.reason || "Face and lip-sync forensics flagged manipulation.") + armNote
+        );
+      } else if (verdict === "NO_FACE_DETECTED") {
         setStatus(
           "success",
-          "Demo armed: " + count + " checkpoints ready",
-          "Close this popup — playback cues to 0:08 and pauses at 0:10, 0:25, and 0:42."
+          "No face detected",
+          "No clear face was found in the sampled windows, so deepfake detection is inconclusive." + armNote
         );
       } else {
         setStatus(
           "success",
-          "Demo armed: " + count + " checkpoints ready",
-          "No video detected yet. Start a video on this page; DoomFilter attaches automatically and cues the demo."
+          "No deepfake detected",
+          (analysis.reason || "The sampled faces look authentic.") + armNote
         );
       }
     } catch (error) {
       if (seq !== state.actionSeq || (error && error.code === "aborted")) {
         return;
       }
-      setStatus("error", "Demo failed", friendlyError(error));
-      setForensicsPanel("FAILED", "—", "unknown", "—", "unknown", false);
+      clearStatusTimers();
+      renderPipelineSteps([]);
+      setStatus("error", "Deepfake scan failed", friendlyError(error));
+      setForensicsPanel("FAILED", "\u2014", "unknown", "\u2014", "unknown", false);
     } finally {
+      clearStatusTimers();
       if (seq === state.actionSeq) {
         setBusy(false, null);
       }
@@ -2430,6 +2554,7 @@
       }
       setBusy(false, null);
       syncControls();
+      state.lastDeepfakeAnalysis = null;
       resetForensics();
       setDefaultStatus();
     } else {
@@ -2480,7 +2605,9 @@
     els.scanBtn.addEventListener("click", function () {
       handleScanClick();
     });
-    els.demoBtn.addEventListener("click", handleDemoClick);
+    els.deepfakeBtn.addEventListener("click", function () {
+      handleDeepfakeClick();
+    });
 
     if (els.floatBtn) {
       els.floatBtn.addEventListener("click", async function () {

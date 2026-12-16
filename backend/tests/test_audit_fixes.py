@@ -104,7 +104,7 @@ def _install_pipeline(monkeypatch, *, transcript_kind="captions",
     )
     result = _AUTHENTIC_DEEPFAKE if deepfake_result is None else deepfake_result
     monkeypatch.setattr(
-        main, "analyze_deepfake_video", lambda url, triggers: dict(result)
+        ds, "analyze_video", lambda url, triggers=None, window_sec=None: dict(result)
     )
     monkeypatch.setenv("LLM_API_KEY", "testkey")
     monkeypatch.setenv("LLM_MODEL", "fake-model")
@@ -153,6 +153,58 @@ def test_every_scan_is_fresh_no_cache(monkeypatch):
         )
         assert third.status_code == 200  # legacy field ignored; still a fresh scan
         assert state["phase1"] > calls_after_first
+
+
+def test_factcheck_analyze_never_runs_deepfake(monkeypatch):
+    _install_pipeline(monkeypatch, transcript_kind="captions")
+
+    def fail_forensics(*args, **kwargs):
+        raise AssertionError("fact-check pipeline must not invoke deepfake forensics")
+
+    monkeypatch.setattr(ds, "analyze_video", fail_forensics)
+    monkeypatch.setattr(main, "analyze_deepfake_video_full", fail_forensics)
+    with TestClient(main.app) as client:
+        resp = client.post("/analyze", json={"url": _watch(_uid())})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["deepfake_status"] == "SKIPPED"
+    assert body["deepfake_analysis"]["status"] == "SKIPPED"
+    assert body["deepfake_analysis"]["verdict"] == "DISABLED_FOR_FACTCHECK_MODE"
+    assert all(t.get("kind") != "deepfake" for t in body["triggers"])
+
+
+def test_analyze_deepfake_endpoint_is_independent_of_llm(monkeypatch):
+    def fail_llm():
+        raise AssertionError("standalone deepfake endpoint must not require LLM config")
+
+    monkeypatch.setattr(main, "ensure_llm_configured", fail_llm)
+    analysis = {
+        **_AUTHENTIC_DEEPFAKE,
+        "verdict": "DEEPFAKE_DETECTED",
+        "deepfake_score": 0.92,
+        "visual_vit_prob": 0.95,
+        "lip_sync_status": "LIP_SYNC_MISMATCH",
+        "lip_sync_correlation": 0.08,
+        "sampled_window_sec": [28.0, 32.0],
+        "trigger_sec": 32.0,
+        "windows_analyzed": [[0.0, 4.0], [28.0, 32.0], [56.0, 60.0]],
+    }
+    monkeypatch.setattr(
+        main, "analyze_deepfake_video_full", lambda url: dict(analysis)
+    )
+    check_url = _watch(_uid())
+    with TestClient(main.app) as client:
+        resp = client.post("/analyze-deepfake", json={"url": check_url})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["url"] == check_url
+        assert body["deepfake_status"] == "COMPLETED"
+        assert body["deepfake_analysis"]["verdict"] == "DEEPFAKE_DETECTED"
+        assert body["deepfake_trigger"]["kind"] == "deepfake"
+        assert body["deepfake_trigger"]["trigger_sec"] == 32.0
+        assert body["triggers"] == [body["deepfake_trigger"]]
+        bad = client.post("/analyze-deepfake", json={"url": "https://example.com/nope"})
+        assert bad.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -1192,7 +1244,7 @@ def test_async_forensics_anchored_on_part1(monkeypatch):
         time.sleep(0.05)
         return dict(real_result)
 
-    monkeypatch.setattr(main, "analyze_deepfake_video", fake_forensics)
+    monkeypatch.setattr(ds, "analyze_video", fake_forensics)
     vid = _uid()
     with TestClient(main.app) as client:
         with client.stream("POST", "/analyze/stream", json={"url": _watch(vid)}) as resp:
@@ -1201,8 +1253,8 @@ def test_async_forensics_anchored_on_part1(monkeypatch):
     part_events = [e for e in events if e["type"] == "part_ready"]
     first_part = part_events[0]
     assert first_part["triggers"], "expected Part 1 fact-check triggers"
-    # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: video forensics must not run
-    # or inject triggers while fact-check-only mode is on.
+    # Fact-check streaming must not run deepfake forensics or inject its
+    # triggers; it only emits the skipped placeholder event.
     assert "triggers" not in recorded, "analyze_deepfake_video must not be called for video checkpoints"
     forensics_events = [e for e in events if e["type"] == "forensics_ready"]
     assert len(forensics_events) == 1

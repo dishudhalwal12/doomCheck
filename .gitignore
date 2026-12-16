@@ -20,6 +20,7 @@ __pycache__/
 *.sqlite3
 doomfilter.db
 tmp/
+backend/tmp_downloads/
 *.mp4
 *.m4a
 *.mp3

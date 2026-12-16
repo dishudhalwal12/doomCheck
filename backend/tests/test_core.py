@@ -457,15 +457,26 @@ def test_lip_sync_metrics():
     assert status2 == "LIP_SYNC_MISMATCH" and lag2 is not None and abs(lag2) > 180.0
     _corr3, _lag3, status3 = ds._lip_sync_metrics(base, [0.001 * (i + 1) for i in range(8)], times, False)
     assert status3 == "NO_SPEECH"
+    # Sparse detections (<5 face samples) and a motionless mouth are inconclusive,
+    # never a fabricated mismatch with an extreme lag.
+    assert ds._lip_sync_metrics(base[:4], base[:4], times[:4], True) == (None, None, "UNKNOWN")
+    flat = [0.105 + 0.0005 * i for i in range(8)]
+    assert ds._lip_sync_metrics(flat, list(base), times, True) == (None, None, "UNKNOWN")
 
 
 def test_fusion_windows_and_trigger_builder():
     assert ds.fuse_deepfake_scores(0.9, 0.2, 0.8, "SYNCED", 8)[0] == "DEEPFAKE_DETECTED"
     assert ds.fuse_deepfake_scores(0.1, 0.1, 0.8, "SYNCED", 8)[0] == "AUTHENTIC"
     assert ds.fuse_deepfake_scores(None, None, None, "UNKNOWN", 0) == ("NO_FACE_DETECTED", 0.0)
+    assert ds.fuse_deepfake_scores(0.2, 0.1, None, "UNKNOWN", 8)[1] < 0.5
     assert ds.choose_sampling_window(None) == [5.0, 9.0]
     assert ds.choose_sampling_window([{"trigger_sec": 18.4}]) == [14.4, 18.4]
     assert ds.choose_sampling_window([{"trigger_sec": 2.0}]) == [0.0, 4.0]
+    assert ds.choose_full_scan_windows(None) == [[5.0, 9.0]]
+    assert ds.choose_full_scan_windows(3.0) == [[0.0, 3.0]]
+    assert ds.choose_full_scan_windows(60.0, max_windows=3) == [
+        [0.0, 4.0], [28.0, 32.0], [56.0, 60.0]
+    ]
 
     deep = ds._base_analysis(
         "COMPLETED", "DEEPFAKE_DETECTED", [14.0, 18.0],
@@ -591,10 +602,18 @@ def test_new_endpoints_enforce_api_key(monkeypatch):
     monkeypatch.setattr(main, "ensure_llm_configured", lambda: None)
     monkeypatch.setattr(main, "analyze_text_claims", lambda text: {"claims": [], "total_claims": 0})
     monkeypatch.setattr(main, "analyze_image_bytes", lambda raw: {"status": "SKIPPED", "verdict": "UNKNOWN"})
+    monkeypatch.setattr(
+        main,
+        "analyze_deepfake_video_full",
+        lambda url: {"status": "COMPLETED", "verdict": "AUTHENTIC", "deepfake_score": 0.1},
+    )
+    video_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     client = TestClient(main.app)
 
     assert client.post("/analyze-text", json={"text": "hi"}).status_code == 401
     assert client.post("/analyze-image", json={"image_base64": "aGk="}).status_code == 401
+    assert client.post("/analyze-deepfake", json={"url": video_url}).status_code == 401
     headers = {"X-API-Key": "test-secret-key"}
     assert client.post("/analyze-text", json={"text": "hi"}, headers=headers).status_code == 200
     assert client.post("/analyze-image", json={"image_base64": "aGk="}, headers=headers).status_code == 200
+    assert client.post("/analyze-deepfake", json={"url": video_url}, headers=headers).status_code == 200
