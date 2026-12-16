@@ -2029,7 +2029,9 @@
     }
     if (ext.storage && ext.storage.onChanged) {
       ext.storage.onChanged.addListener(function (changes, areaName) {
-        if (areaName !== "local" || !changes) {
+        // Only the settings key below matters here; background heartbeat
+        // writes (_doomfilterHeartbeat) must stay silent in the popup.
+        if (areaName !== "local" || !changes || !changes.autoPauseVoice) {
           return;
         }
         if (Object.prototype.hasOwnProperty.call(changes, "autoPauseVoice")) {

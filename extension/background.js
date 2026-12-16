@@ -63,6 +63,24 @@
     }
     var controller = new AbortController();
     activeScans.set(tabId, controller);
+    var heartbeatTimer = null;
+
+    // MV3 keepalive: Chrome terminates idle service workers after ~30s even
+    // mid-fetch. A storage write every 20s during streaming resets the idle
+    // timer; cleared in finally when the stream ends.
+    function beatHeartbeat() {
+      try {
+        var store = sessionStorage();
+        if (store && typeof store.set === "function") {
+          var pending = store.set({ _doomfilterHeartbeat: Date.now() });
+          if (pending && typeof pending.catch === "function") {
+            pending.catch(function () {});
+          }
+        } else if (ext.runtime && typeof ext.runtime.getPlatformInfo === "function") {
+          ext.runtime.getPlatformInfo(function () {});
+        }
+      } catch (error) {}
+    }
 
     var state = {
       tabId: tabId,
@@ -117,6 +135,8 @@
       }
 
       var reader = response.body.getReader();
+      beatHeartbeat();
+      heartbeatTimer = setInterval(beatHeartbeat, 20000);
       var decoder = new TextDecoder();
       var buffer = "";
       var sawDone = false;
@@ -186,6 +206,10 @@
         state.detail = error && error.message ? String(error.message) : "Backend offline. Start it with: cd backend && python main.py";
       }
     } finally {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
       state.totalTriggers = state.totalTriggers || state.armed;
       state.updatedAt = Date.now();
       await persistScan(state);

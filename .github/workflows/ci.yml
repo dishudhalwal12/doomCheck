@@ -52,11 +52,16 @@ jobs:
       - name: Validate manifest JSON
         run: python3 -c "import json; json.load(open('extension/manifest.json')); print('manifest.json OK')"
 
-      - name: web-ext lint
-        run: npx --yes web-ext lint --source-dir=extension --warnings-as-errors
-
+      # Lint the packaged Firefox build (scripts-only manifest): the source
+      # manifest intentionally carries both background keys for unpacked use.
       - name: Build preview package
         run: ./scripts/package_extension.sh dev
+
+      - name: web-ext lint (packaged Firefox build)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ff-lint"
+          unzip -o dist/doomfilter-firefox-dev.xpi -d "$RUNNER_TEMP/ff-lint" >/dev/null
+          npx --yes web-ext lint --source-dir="$RUNNER_TEMP/ff-lint" --warnings-as-errors
 
       - name: Upload preview artifacts
         uses: actions/upload-artifact@v7

@@ -117,12 +117,24 @@ async function fakeFetch(url, options) {
   };
 }
 
+const intervalLog = [];
+const clearedIntervals = new Set();
+function recordingSetInterval(fn, delay) {
+  const id = setInterval(fn, delay);
+  intervalLog.push({ id, delay });
+  return id;
+}
+function recordingClearInterval(id) {
+  clearedIntervals.add(id);
+  return clearInterval(id);
+}
+
 const sandbox = {
   console,
   setTimeout,
   clearTimeout,
-  setInterval,
-  clearInterval,
+  setInterval: recordingSetInterval,
+  clearInterval: recordingClearInterval,
   TextDecoder,
   TextEncoder,
   AbortController,
@@ -175,6 +187,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (!stateResponses.length || !stateResponses[0].state || stateResponses[0].state.status !== "complete") {
     fail("GET_SCAN_STATE did not return completed state");
   }
+
+  // MV3 keepalive: 20s heartbeat interval started for the stream, an
+  // immediate beat landed in session storage, and it was cleared on finish.
+  const heartbeat = intervalLog.find((entry) => entry.delay === 20000);
+  if (!heartbeat) fail("20s keepalive interval was never started: " + JSON.stringify(intervalLog));
+  if (typeof sessionStore.get("_doomfilterHeartbeat") !== "number") {
+    fail("immediate heartbeat beat missing from session storage");
+  }
+  if (!clearedIntervals.has(heartbeat.id)) fail("keepalive interval was not cleared after stream end");
 
   // Persisted triggers accumulate for the popup Final Conclusion report.
   const persistedIds = (finalState.triggers || []).map((t) => t.id);

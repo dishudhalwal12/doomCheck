@@ -36,7 +36,7 @@ files = sorted(
     if path.is_file() and path.name != ".DS_Store"
 )
 fixed_time = (1980, 1, 1, 0, 0, 0)
-for out in outputs:
+for index, out in enumerate(outputs):
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for path in files:
             info = zipfile.ZipInfo(path.relative_to(ext_dir).as_posix(), date_time=fixed_time)
@@ -44,11 +44,17 @@ for out in outputs:
             info.external_attr = 0o644 << 16
             info.create_system = 3
             data = path.read_bytes()
-            if out == outputs[0] and path.name == "manifest.json":
-                # Chrome MV3 needs service_worker; source manifest uses
-                # "scripts" (Firefox + web-ext lint clean). Rewrite only here.
+            if path.name == "manifest.json":
+                # Source manifest carries BOTH background keys so unpacked
+                # extension/ works in Chrome 121+ (service_worker) and
+                # Firefox 121+ (scripts). Each package strips the other key:
+                # Chrome zip keeps only service_worker; Firefox xpi keeps
+                # only scripts (which is also what web-ext lint gates on).
                 manifest = json.loads(data)
-                manifest["background"] = {"service_worker": "background.js"}
+                if index == 0:
+                    manifest["background"] = {"service_worker": "background.js"}
+                else:
+                    manifest["background"] = {"scripts": ["background.js"]}
                 data = json.dumps(manifest, indent=2, sort_keys=True).encode()
             zf.writestr(info, data)
 PY
