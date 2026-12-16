@@ -557,7 +557,11 @@ def _chat_json(
             "max_tokens": max_tokens,
         },
         {"temperature": temperature, "max_tokens": max_tokens},
-        {"max_completion_tokens": max_tokens},
+        # Last resort: reasoning models at default reasoning can spend most
+        # of the budget thinking and return empty content at the caller's
+        # cap (measured: 5,155 reasoning tokens on one Phase-1 window).
+        # Escalate the budget instead of failing the whole scan.
+        {"max_completion_tokens": max(max_tokens * 3, 16000)},
     ]
 
     last_error: Exception | None = None
