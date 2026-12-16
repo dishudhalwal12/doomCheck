@@ -756,7 +756,10 @@ def extract_claims(
                 ),
             },
         ]
-        data = _chat_json(client, config, messages, max_tokens=1800, temperature=0.1)
+        # Generous cap: reasoning models (e.g. OpenCode Go Ember at default
+        # reasoning) spend much of the completion budget thinking before
+        # emitting JSON; 1800 starved real Phase-1 prompts into empty replies.
+        data = _chat_json(client, config, messages, max_tokens=6000, temperature=0.1)
         raw_claims = data.get("claims")
         if not isinstance(raw_claims, list):
             raise FactCheckError("LLM claim extraction did not return a 'claims' list.")
@@ -1025,7 +1028,7 @@ def verify_claim(
         },
     ]
 
-    data = _chat_json(client, config, messages, max_tokens=1200, temperature=0.0)
+    data = _chat_json(client, config, messages, max_tokens=4000, temperature=0.0)
 
     sufficient = _as_bool(data.get("evidence_sufficient"))
     verdict = _normalize_verdict(data.get("verdict"))
