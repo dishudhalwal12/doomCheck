@@ -561,7 +561,7 @@ def _chat_json(
         # of the budget thinking and return empty content at the caller's
         # cap (measured: 5,155 reasoning tokens on one Phase-1 window).
         # Escalate the budget instead of failing the whole scan.
-        {"max_completion_tokens": max(max_tokens * 3, 16000)},
+        {"max_completion_tokens": min(max(max_tokens * 3, 16000), 64000)},
     ]
 
     last_error: Exception | None = None
@@ -763,7 +763,7 @@ def extract_claims(
         # Generous cap: reasoning models (e.g. OpenCode Go Ember at default
         # reasoning) spend much of the completion budget thinking before
         # emitting JSON; 1800 starved real Phase-1 prompts into empty replies.
-        data = _chat_json(client, config, messages, max_tokens=6000, temperature=0.1)
+        data = _chat_json(client, config, messages, max_tokens=16000, temperature=0.1)
         raw_claims = data.get("claims")
         if not isinstance(raw_claims, list):
             raise FactCheckError("LLM claim extraction did not return a 'claims' list.")
@@ -1032,7 +1032,7 @@ def verify_claim(
         },
     ]
 
-    data = _chat_json(client, config, messages, max_tokens=4000, temperature=0.0)
+    data = _chat_json(client, config, messages, max_tokens=12000, temperature=0.0)
 
     sufficient = _as_bool(data.get("evidence_sufficient"))
     verdict = _normalize_verdict(data.get("verdict"))
