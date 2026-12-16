@@ -11,11 +11,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0 curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
+COPY requirements.txt requirements-ml.txt .
 # CPU-only torch first so pip does not pull the multi-GB CUDA wheel set from
-# PyPI; the remaining requirements then install against the satisfied pin.
+# PyPI; the ML requirements (which include the core set) satisfy against it.
 RUN pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2,<3" \
-    && pip install -r requirements.txt
+    && pip install -r requirements-ml.txt
 
 COPY . .
 

@@ -1,32 +1,33 @@
-/* DoomFilter in-video overlay — frosted glass over a deep black scrim.
-   Palette: #0B0B0D, #F5F5F7, crimson #E11D48 (alerts), emerald #10B981 (verified).
-   No orange anywhere. All selectors are namespaced with .doomfilter-* so page
-   styles cannot collide. */
+/* DoomFilter corner HUD — frosted obsidian glass anchored top-right of the
+   player so the speaker's face and YouTube captions stay unobstructed.
+   Palette: #07090B, rgba(255,255,255,0.12) gunmetal lines, #F5F5F7,
+   Doom green #22c55e/#39ff14 (verified), crimson #E11D48 (alerts). No orange.
+   All selectors are namespaced with .doomfilter-* so page styles cannot
+   collide. Card sits at top:34px so the pop-out sticker (top:-22px) stays
+   inside #movie_player's overflow:hidden bounds in every mode. */
 
 .doomfilter-overlay-host {
   all: initial;
-  --df-bg: #030504;
-  --df-text: #e8efe6;
-  --df-muted: #8f9d8e;
-  --df-dim: #6f7d6e;
-  --df-line: rgba(57, 255, 20, 0.22);
+  --df-bg: #07090B;
+  --df-text: #F5F5F7;
+  --df-muted: rgba(245, 245, 247, 0.74);
+  --df-dim: rgba(245, 245, 247, 0.46);
+  --df-line: rgba(255, 255, 255, 0.12);
 
   position: fixed !important;
   z-index: 2147483647 !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
+  display: block !important;
   box-sizing: border-box !important;
   margin: 0 !important;
-  padding: 14px !important;
-  overflow: hidden !important;
-  background: rgba(5, 5, 7, 0.4) !important;
+  padding: 0 !important;
+  overflow: visible !important;
+  background: transparent !important;
   color: var(--df-text) !important;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
-  font-size: 15px !important;
+  font-size: 14px !important;
   font-weight: 400 !important;
   font-style: normal !important;
-  line-height: 1.45 !important;
+  line-height: 1.4 !important;
   letter-spacing: normal !important;
   text-align: left !important;
   text-transform: none !important;
@@ -49,83 +50,54 @@
 /* Theme tokens ------------------------------------------------------------- */
 
 .doomfilter-theme-danger {
-  --df-accent: #39ff14;
-  --df-accent-rgb: 57, 255, 20;
-  --df-accent-soft: rgba(57, 255, 20, 0.14);
-  --df-accent-border: rgba(57, 255, 20, 0.48);
-  --df-accent-ink: #ff6b6b;
-  --df-on-accent: #030504;
+  --df-accent: #E11D48;
+  --df-accent-rgb: 225, 29, 72;
+  --df-accent-soft: rgba(225, 29, 72, 0.14);
+  --df-accent-border: rgba(225, 29, 72, 0.55);
+  --df-accent-ink: #E11D48;
+  --df-on-accent: #FFFFFF;
 }
 
 .doomfilter-theme-verified {
-  --df-accent: #39ff14;
-  --df-accent-rgb: 57, 255, 20;
-  --df-accent-soft: rgba(57, 255, 20, 0.14);
-  --df-accent-border: rgba(57, 255, 20, 0.48);
+  --df-accent: #22c55e;
+  --df-accent-rgb: 34, 197, 94;
+  --df-accent-soft: rgba(34, 197, 94, 0.13);
+  --df-accent-border: rgba(34, 197, 94, 0.52);
   --df-accent-ink: #39ff14;
-  --df-on-accent: #030504;
+  --df-on-accent: #04130D;
 }
 
-/* Glass card --------------------------------------------------------------- */
+/* Corner HUD card ---------------------------------------------------------- */
 
 .doomfilter-card {
-  position: relative !important;
-  display: block !important;
-  width: 100% !important;
-  max-width: 650px !important;
-  max-height: 100% !important;
+  position: absolute !important;
+  z-index: 3 !important;
+  top: 34px !important;
+  right: 18px !important;
+  width: min(350px, calc(100% - 36px)) !important;
+  max-height: calc(100% - 52px) !important;
   margin: 0 !important;
-  padding: 22px 24px 19px !important;
-  overflow-x: hidden !important;
-  overflow-y: auto !important;
-  overscroll-behavior: contain !important;
+  padding: 15px 16px 13px 18px !important;
+  overflow: visible !important;
   pointer-events: auto !important;
   color: #F5F5F7 !important;
-  background:
-    linear-gradient(158deg, rgba(22, 22, 29, 0.93) 0%, rgba(11, 11, 13, 0.88) 56%, rgba(11, 11, 13, 0.93) 100%) !important;
+  background: rgba(7, 9, 11, 0.86) !important;
   border: 1px solid var(--df-accent-border) !important;
-  border-radius: 22px !important;
+  border-radius: 18px !important;
   box-shadow:
-    0 30px 76px rgba(0, 0, 0, 0.78),
-    0 2px 8px rgba(0, 0, 0, 0.5),
-    inset 0 1px 0 rgba(245, 245, 247, 0.09) !important;
-  -webkit-backdrop-filter: blur(14px) saturate(140%) !important;
-  backdrop-filter: blur(14px) saturate(140%) !important;
+    0 22px 54px rgba(0, 0, 0, 0.72),
+    0 0 22px rgba(var(--df-accent-rgb), 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(150%) !important;
+  backdrop-filter: blur(20px) saturate(150%) !important;
   outline: none !important;
-  scrollbar-width: thin !important;
-  scrollbar-color: var(--df-accent-border) transparent !important;
-  animation: doomfilter-card-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both !important;
-}
-
-.doomfilter-card::-webkit-scrollbar {
-  width: 6px !important;
-}
-
-.doomfilter-card::-webkit-scrollbar-track {
-  background: transparent !important;
-}
-
-.doomfilter-card::-webkit-scrollbar-thumb {
-  background: var(--df-accent-border) !important;
-  border-radius: 999px !important;
-}
-
-.doomfilter-card::before {
-  content: "" !important;
-  position: absolute !important;
-  top: 0 !important;
-  left: 24px !important;
-  right: 24px !important;
-  height: 2px !important;
-  background: linear-gradient(90deg, transparent 0%, var(--df-accent) 50%, transparent 100%) !important;
-  opacity: 0.92 !important;
-  pointer-events: none !important;
+  animation: doomfilter-card-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both !important;
 }
 
 @keyframes doomfilter-card-in {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.985);
+    transform: translateY(-8px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -133,60 +105,78 @@
   }
 }
 
-/* Header row: sticker + verdict pill --------------------------------------- */
-
-.doomfilter-top {
-  display: flex !important;
-  align-items: flex-start !important;
-  justify-content: space-between !important;
-  gap: 14px !important;
-  margin: 0 0 13px 0 !important;
-  padding: 0 !important;
-}
+/* Pop-out die-cut sticker overlapping the top-left corner ------------------- */
 
 .doomfilter-sticker-wrap {
-  flex: 0 1 232px !important;
-  min-width: 0 !important;
+  position: absolute !important;
+  top: -22px !important;
+  left: -24px !important;
+  width: 84px !important;
+  height: 84px !important;
   margin: 0 !important;
   padding: 0 !important;
   line-height: 0 !important;
+  z-index: 5 !important;
+  pointer-events: none !important;
+  transform: rotate(-6deg) !important;
+  animation: doomPop 460ms cubic-bezier(0.2, 1.35, 0.3, 1) both !important;
+}
+
+@keyframes doomPop {
+  0% {
+    opacity: 0;
+    transform: rotate(-14deg) scale(0.5);
+  }
+  60% {
+    opacity: 1;
+    transform: rotate(-4deg) scale(1.08);
+  }
+  100% {
+    opacity: 1;
+    transform: rotate(-6deg) scale(1);
+  }
 }
 
 .doomfilter-sticker {
   display: block !important;
-  width: 228px !important;
-  max-width: 100% !important;
-  height: auto !important;
+  width: 84px !important;
+  height: 84px !important;
   margin: 0 !important;
   padding: 0 !important;
   border: 0 !important;
   background: transparent !important;
-  filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.48)) !important;
+  filter: drop-shadow(0 8px 14px rgba(0, 0, 0, 0.55)) !important;
+}
+
+.doomfilter-sticker-png {
+  object-fit: contain !important;
 }
 
 .doomfilter-sticker-fallback {
   display: inline-flex !important;
   align-items: center !important;
-  min-height: 42px !important;
-  padding: 10px 14px !important;
+  min-height: 40px !important;
+  padding: 9px 12px !important;
   border-radius: 12px !important;
   border: 2px solid var(--df-accent) !important;
   background: #131318 !important;
   color: #F5F5F7 !important;
-  font-size: 16px !important;
+  font-size: 14px !important;
   line-height: 1.1 !important;
   font-weight: 900 !important;
   letter-spacing: 0.04em !important;
   text-transform: uppercase !important;
+  white-space: nowrap !important;
 }
 
-.doomfilter-verdict-col {
+/* Header strip: verdict pill + timestamp + dismiss -------------------------- */
+
+.doomfilter-top {
   display: flex !important;
-  flex-direction: column !important;
-  align-items: flex-end !important;
-  gap: 7px !important;
-  flex: 0 0 auto !important;
-  margin: 2px 0 0 0 !important;
+  align-items: center !important;
+  gap: 8px !important;
+  min-height: 44px !important;
+  margin: 0 0 6px 60px !important;
   padding: 0 !important;
 }
 
@@ -195,157 +185,167 @@
   align-items: center !important;
   justify-content: center !important;
   margin: 0 !important;
-  padding: 7px 11px !important;
+  padding: 6px 10px !important;
   border: 1px solid transparent !important;
   border-radius: 999px !important;
   background: var(--df-accent) !important;
   color: var(--df-on-accent) !important;
   font-family: inherit !important;
-  font-size: 11px !important;
+  font-size: 10.5px !important;
   line-height: 1 !important;
   font-weight: 900 !important;
   letter-spacing: 0.09em !important;
   text-transform: uppercase !important;
   white-space: nowrap !important;
-  box-shadow: 0 8px 20px rgba(var(--df-accent-rgb), 0.25) !important;
+  box-shadow: 0 6px 16px rgba(var(--df-accent-rgb), 0.3) !important;
 }
 
 .doomfilter-checkpoint {
-  display: block !important;
+  display: inline-flex !important;
+  align-items: center !important;
   margin: 0 !important;
-  padding: 0 !important;
-  color: rgba(245, 245, 247, 0.5) !important;
+  padding: 4px 8px !important;
+  border: 1px solid var(--df-line) !important;
+  border-radius: 999px !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: var(--df-text) !important;
   font-family: inherit !important;
-  font-size: 10px !important;
-  line-height: 1.2 !important;
+  font-size: 11px !important;
+  line-height: 1 !important;
   font-weight: 800 !important;
-  letter-spacing: 0.13em !important;
-  text-transform: uppercase !important;
+  letter-spacing: 0.04em !important;
   white-space: nowrap !important;
 }
 
-/* Verdict content ---------------------------------------------------------- */
+.doomfilter-dismiss {
+  -webkit-appearance: none !important;
+  appearance: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  flex: none !important;
+  width: 26px !important;
+  height: 26px !important;
+  margin: 0 0 0 auto !important;
+  padding: 0 !important;
+  border: 1px solid var(--df-line) !important;
+  border-radius: 50% !important;
+  background: rgba(255, 255, 255, 0.05) !important;
+  color: rgba(245, 245, 247, 0.72) !important;
+  font-family: inherit !important;
+  font-size: 15px !important;
+  line-height: 1 !important;
+  font-weight: 700 !important;
+  cursor: pointer !important;
+  box-shadow: none !important;
+}
+
+.doomfilter-dismiss:hover {
+  background: rgba(255, 255, 255, 0.12) !important;
+  color: #F5F5F7 !important;
+}
+
+.doomfilter-dismiss:focus-visible {
+  outline: 2px solid var(--df-accent) !important;
+  outline-offset: 2px !important;
+}
+
+/* Verdict content ------------------------------------------------------------ */
 
 .doomfilter-headline {
   display: block !important;
-  margin: 1px 0 12px 0 !important;
+  margin: 0 0 7px 0 !important;
   padding: 0 !important;
   color: #F5F5F7 !important;
   font-family: inherit !important;
-  font-size: 28px !important;
-  line-height: 1.08 !important;
-  font-weight: 900 !important;
-  letter-spacing: -0.025em !important;
-  text-wrap: balance;
-  overflow-wrap: anywhere !important;
+  font-size: 16px !important;
+  line-height: 1.25 !important;
+  font-weight: 850 !important;
+  letter-spacing: -0.01em !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
 }
 
 .doomfilter-claim-box {
-  position: relative !important;
   display: block !important;
-  margin: 0 0 12px 0 !important;
-  padding: 11px 13px 12px 15px !important;
-  border: 1px solid rgba(245, 245, 247, 0.09) !important;
+  margin: 0 0 8px 0 !important;
+  padding: 2px 0 2px 10px !important;
   border-left: 3px solid var(--df-accent) !important;
-  border-radius: 12px !important;
-  background: rgba(245, 245, 247, 0.055) !important;
-}
-
-.doomfilter-label {
-  display: block !important;
-  margin: 0 0 5px 0 !important;
-  padding: 0 !important;
-  color: var(--df-accent-ink) !important;
-  font-family: inherit !important;
-  font-size: 10px !important;
-  line-height: 1.2 !important;
-  font-weight: 900 !important;
-  letter-spacing: 0.15em !important;
-  text-transform: uppercase !important;
-}
-
-.doomfilter-claim-box .doomfilter-label {
-  color: var(--df-accent-ink) !important;
 }
 
 .doomfilter-claim {
-  display: block !important;
+  display: -webkit-box !important;
+  -webkit-line-clamp: 2 !important;
+  -webkit-box-orient: vertical !important;
   margin: 0 !important;
   padding: 0 !important;
   border: 0 !important;
   background: transparent !important;
-  color: #F5F5F7 !important;
+  color: rgba(245, 245, 247, 0.92) !important;
   font-family: inherit !important;
-  font-size: 16px !important;
-  line-height: 1.42 !important;
-  font-weight: 700 !important;
-  font-style: normal !important;
-  letter-spacing: -0.005em !important;
+  font-size: 13.5px !important;
+  line-height: 1.4 !important;
+  font-weight: 600 !important;
+  font-style: italic !important;
+  overflow: hidden !important;
   overflow-wrap: anywhere !important;
 }
 
 .doomfilter-explanation {
   display: block !important;
-  margin: 0 0 14px 0 !important;
+  margin: 0 0 10px 0 !important;
   padding: 0 !important;
-  color: rgba(245, 245, 247, 0.86) !important;
+  color: var(--df-muted) !important;
   font-family: inherit !important;
-  font-size: 14.5px !important;
-  line-height: 1.55 !important;
+  font-size: 13px !important;
+  line-height: 1.45 !important;
   font-weight: 450 !important;
   letter-spacing: 0 !important;
   overflow-wrap: anywhere !important;
 }
 
-/* Sources ------------------------------------------------------------------ */
+/* Sources: compact horizontal pill row --------------------------------------- */
 
 .doomfilter-sources {
   display: block !important;
-  margin: 0 0 16px 0 !important;
+  margin: 0 0 11px 0 !important;
   padding: 0 !important;
-}
-
-.doomfilter-sources .doomfilter-label {
-  margin-bottom: 7px !important;
-  color: rgba(245, 245, 247, 0.46) !important;
 }
 
 .doomfilter-source-list {
   display: flex !important;
-  flex-wrap: wrap !important;
-  gap: 7px !important;
+  flex-wrap: nowrap !important;
+  gap: 6px !important;
   margin: 0 !important;
-  padding: 0 !important;
-  list-style: none !important;
+  padding: 0 0 2px 0 !important;
+  overflow-x: auto !important;
+  scrollbar-width: none !important;
 }
 
-.doomfilter-source-item {
-  display: block !important;
-  max-width: 100% !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  list-style: none !important;
+.doomfilter-source-list::-webkit-scrollbar {
+  display: none !important;
 }
 
 .doomfilter-source {
   display: inline-flex !important;
   align-items: center !important;
-  gap: 5px !important;
-  max-width: 100% !important;
+  gap: 6px !important;
+  flex: none !important;
+  max-width: 230px !important;
   margin: 0 !important;
-  padding: 5px 9px 5px 10px !important;
-  border: 1px solid rgba(245, 245, 247, 0.13) !important;
-  border-radius: 8px !important;
-  background: rgba(245, 245, 247, 0.065) !important;
+  padding: 4px 9px 4px 5px !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  border-radius: 999px !important;
+  background: rgba(255, 255, 255, 0.055) !important;
   color: #F5F5F7 !important;
   font-family: inherit !important;
-  font-size: 12px !important;
+  font-size: 11.5px !important;
   line-height: 1.3 !important;
   font-weight: 650 !important;
   text-decoration: none !important;
   text-transform: none !important;
   letter-spacing: 0 !important;
-  overflow-wrap: anywhere !important;
   cursor: pointer !important;
   box-shadow: none !important;
   transition: background 0.15s ease, border-color 0.15s ease !important;
@@ -363,6 +363,19 @@
   outline-offset: 2px !important;
 }
 
+.doomfilter-source-domain {
+  flex: none !important;
+  padding: 2px 6px !important;
+  border-radius: 999px !important;
+  background: var(--df-accent-soft) !important;
+  color: var(--df-accent-ink) !important;
+  font-size: 9px !important;
+  line-height: 1.2 !important;
+  font-weight: 900 !important;
+  letter-spacing: 0.08em !important;
+  white-space: nowrap !important;
+}
+
 .doomfilter-source-title {
   min-width: 0 !important;
   overflow: hidden !important;
@@ -370,21 +383,12 @@
   white-space: nowrap !important;
 }
 
-.doomfilter-source-arrow {
-  flex: none !important;
-  color: var(--df-accent-ink) !important;
-  font-size: 12px !important;
-  line-height: 1 !important;
-  font-weight: 900 !important;
-}
-
-/* Actions ------------------------------------------------------------------ */
+/* Actions -------------------------------------------------------------------- */
 
 .doomfilter-actions {
   display: flex !important;
   align-items: center !important;
-  gap: 10px !important;
-  flex-wrap: wrap !important;
+  gap: 8px !important;
   margin: 0 !important;
   padding: 0 !important;
 }
@@ -396,9 +400,9 @@
   align-items: center !important;
   justify-content: center !important;
   gap: 8px !important;
-  min-height: 40px !important;
+  min-height: 38px !important;
   margin: 0 !important;
-  padding: 0 16px !important;
+  padding: 0 14px !important;
   border-radius: 11px !important;
   font-family: inherit !important;
   font-size: 13px !important;
@@ -424,43 +428,54 @@
 }
 
 .doomfilter-btn-resume {
-  flex: 1 1 170px !important;
-  min-width: 150px !important;
+  flex: 1 1 auto !important;
   border: 1px solid transparent !important;
   background: var(--df-accent) !important;
   color: var(--df-on-accent) !important;
-  box-shadow: 0 9px 24px rgba(var(--df-accent-rgb), 0.28) !important;
+  box-shadow: 0 8px 20px rgba(var(--df-accent-rgb), 0.3) !important;
 }
 
 .doomfilter-btn-resume:hover {
   filter: brightness(1.08) !important;
 }
 
+.doomfilter-kbd {
+  padding: 2px 6px !important;
+  border: 1px solid rgba(255, 255, 255, 0.4) !important;
+  border-radius: 5px !important;
+  background: rgba(7, 9, 11, 0.22) !important;
+  font-size: 9px !important;
+  line-height: 1.2 !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.06em !important;
+  text-transform: uppercase !important;
+}
+
 .doomfilter-btn-ghost {
   flex: 0 1 auto !important;
-  border: 1px solid rgba(245, 245, 247, 0.16) !important;
-  background: rgba(245, 245, 247, 0.065) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  background: rgba(255, 255, 255, 0.055) !important;
   color: #F5F5F7 !important;
 }
 
 .doomfilter-btn-ghost:hover {
-  background: rgba(245, 245, 247, 0.115) !important;
-  border-color: rgba(245, 245, 247, 0.24) !important;
+  background: rgba(255, 255, 255, 0.11) !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
 }
 
 .doomfilter-btn-ghost[aria-pressed="true"] {
-  border-color: rgba(245, 245, 247, 0.1) !important;
-  background: rgba(245, 245, 247, 0.035) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  background: rgba(255, 255, 255, 0.03) !important;
   color: rgba(245, 245, 247, 0.62) !important;
 }
 
-/* Deepfake / lip-sync forensics telemetry ---------------------------------- */
+/* Deepfake / lip-sync forensics telemetry ------------------------------------ */
 
 .doomfilter-telemetry {
   display: flex !important;
   flex-wrap: wrap !important;
-  gap: 7px !important;
-  margin: 0 0 14px 0 !important;
+  gap: 6px !important;
+  margin: 0 0 10px 0 !important;
   padding: 0 !important;
 }
 
@@ -468,11 +483,11 @@
   display: inline-flex !important;
   align-items: center !important;
   margin: 0 !important;
-  padding: 6px 10px !important;
+  padding: 5px 9px !important;
   border: 1px solid transparent !important;
   border-radius: 999px !important;
   font-family: inherit !important;
-  font-size: 10.5px !important;
+  font-size: 10px !important;
   line-height: 1 !important;
   font-weight: 900 !important;
   letter-spacing: 0.07em !important;
@@ -487,179 +502,100 @@
 }
 
 .doomfilter-telemetry-ok {
-  background: rgba(16, 185, 129, 0.14) !important;
-  border-color: rgba(16, 185, 129, 0.48) !important;
-  color: #10B981 !important;
+  background: rgba(34, 197, 94, 0.14) !important;
+  border-color: rgba(34, 197, 94, 0.48) !important;
+  color: #22c55e !important;
 }
 
 .doomfilter-telemetry-neutral {
-  background: rgba(245, 245, 247, 0.06) !important;
-  border-color: rgba(245, 245, 247, 0.15) !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
   color: rgba(245, 245, 247, 0.66) !important;
 }
 
-.doomfilter-compact .doomfilter-telemetry {
-  margin-bottom: 10px !important;
+/* Compact / narrow players ---------------------------------------------------- */
+
+.doomfilter-compact .doomfilter-card {
+  top: 30px !important;
+  right: 12px !important;
+  width: min(320px, calc(100% - 24px)) !important;
+  padding: 12px 13px 11px 15px !important;
+  border-radius: 15px !important;
 }
 
-.doomfilter-compact .doomfilter-telemetry-pill {
+.doomfilter-compact .doomfilter-sticker-wrap {
+  top: -18px !important;
+  left: -14px !important;
+  width: 64px !important;
+  height: 64px !important;
+}
+
+.doomfilter-compact .doomfilter-sticker {
+  width: 64px !important;
+  height: 64px !important;
+}
+
+.doomfilter-compact .doomfilter-top {
+  min-height: 34px !important;
+  margin-left: 46px !important;
+  margin-bottom: 4px !important;
+}
+
+.doomfilter-compact .doomfilter-headline {
+  font-size: 14.5px !important;
+}
+
+.doomfilter-compact .doomfilter-claim {
+  font-size: 12.5px !important;
+}
+
+.doomfilter-compact .doomfilter-explanation {
+  font-size: 12px !important;
+  margin-bottom: 8px !important;
+}
+
+.doomfilter-narrow .doomfilter-card {
+  top: 28px !important;
+  right: 10px !important;
+  width: min(300px, calc(100% - 20px)) !important;
+  padding: 11px 12px 10px 13px !important;
+  border-radius: 14px !important;
+}
+
+.doomfilter-narrow .doomfilter-sticker-wrap {
+  top: -14px !important;
+  left: -8px !important;
+  width: 56px !important;
+  height: 56px !important;
+}
+
+.doomfilter-narrow .doomfilter-sticker {
+  width: 56px !important;
+  height: 56px !important;
+}
+
+.doomfilter-narrow .doomfilter-top {
+  min-height: 30px !important;
+  margin-left: 42px !important;
+  gap: 6px !important;
+}
+
+.doomfilter-narrow .doomfilter-verdict-pill {
   padding: 5px 8px !important;
   font-size: 9.5px !important;
 }
 
-/* Compact layout for smaller players (e.g. 854x480 and embeds) ------------ */
-
-.doomfilter-overlay-host.doomfilter-compact {
-  padding: 9px !important;
-}
-
-.doomfilter-compact .doomfilter-card {
-  padding: 15px 16px 14px !important;
-  border-radius: 17px !important;
-}
-
-.doomfilter-compact .doomfilter-card::before {
-  left: 16px !important;
-  right: 16px !important;
-}
-
-.doomfilter-compact .doomfilter-top {
-  gap: 10px !important;
-  margin-bottom: 9px !important;
-}
-
-.doomfilter-compact .doomfilter-sticker-wrap {
-  flex-basis: 180px !important;
-}
-
-.doomfilter-compact .doomfilter-sticker {
-  width: 176px !important;
-}
-
-.doomfilter-compact .doomfilter-verdict-pill {
-  padding: 6px 9px !important;
-  font-size: 10px !important;
-}
-
-.doomfilter-compact .doomfilter-checkpoint {
-  font-size: 9px !important;
-}
-
-.doomfilter-compact .doomfilter-headline {
-  margin-bottom: 8px !important;
-  font-size: 21px !important;
-}
-
-.doomfilter-compact .doomfilter-claim-box {
-  margin-bottom: 9px !important;
-  padding: 8px 10px 9px 12px !important;
-  border-radius: 10px !important;
-}
-
-.doomfilter-compact .doomfilter-label {
-  margin-bottom: 3px !important;
-  font-size: 9px !important;
-}
-
-.doomfilter-compact .doomfilter-claim {
-  font-size: 13.5px !important;
-  line-height: 1.38 !important;
-}
-
-.doomfilter-compact .doomfilter-explanation {
-  margin-bottom: 10px !important;
-  font-size: 13px !important;
-  line-height: 1.45 !important;
-}
-
-.doomfilter-compact .doomfilter-sources {
-  margin-bottom: 11px !important;
-}
-
-.doomfilter-compact .doomfilter-source {
-  padding: 4px 7px 4px 8px !important;
-  font-size: 11px !important;
-}
-
-.doomfilter-compact .doomfilter-actions {
-  gap: 8px !important;
-}
-
-.doomfilter-compact .doomfilter-btn {
-  min-height: 36px !important;
-  padding: 0 12px !important;
-  border-radius: 9px !important;
-  font-size: 12px !important;
-}
-
-/* Narrow layout for small embeds / portrait-ish players -------------------- */
-
-.doomfilter-narrow.doomfilter-overlay-host {
-  padding: 6px !important;
-}
-
-.doomfilter-narrow .doomfilter-card {
-  padding: 12px 12px 12px !important;
-  border-radius: 14px !important;
-}
-
-.doomfilter-narrow .doomfilter-top {
-  flex-direction: column !important;
-  align-items: flex-start !important;
-  gap: 8px !important;
-  margin-bottom: 8px !important;
-}
-
-.doomfilter-narrow .doomfilter-sticker-wrap {
-  flex-basis: auto !important;
-  width: 100% !important;
-}
-
-.doomfilter-narrow .doomfilter-sticker {
-  width: 168px !important;
-}
-
-.doomfilter-narrow .doomfilter-verdict-col {
-  flex-direction: row !important;
-  align-items: center !important;
-  flex-wrap: wrap !important;
-  gap: 8px !important;
-  margin-top: 0 !important;
-}
-
 .doomfilter-narrow .doomfilter-headline {
-  font-size: 19px !important;
-  margin-bottom: 7px !important;
-}
-
-.doomfilter-narrow .doomfilter-explanation {
-  font-size: 12.5px !important;
-  line-height: 1.42 !important;
-  margin-bottom: 9px !important;
-}
-
-.doomfilter-narrow .doomfilter-sources {
-  margin-bottom: 10px !important;
-}
-
-.doomfilter-narrow .doomfilter-actions {
-  flex-wrap: nowrap !important;
-  gap: 7px !important;
-}
-
-.doomfilter-narrow .doomfilter-btn {
-  min-height: 34px !important;
-  padding: 0 10px !important;
-  font-size: 11.5px !important;
+  font-size: 13.5px !important;
 }
 
 .doomfilter-narrow .doomfilter-btn-resume {
-  flex: 1 1 auto !important;
   min-width: 0 !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .doomfilter-card {
+  .doomfilter-card,
+  .doomfilter-sticker-wrap {
     animation: none !important;
   }
   .doomfilter-btn,
@@ -668,14 +604,111 @@
   }
 }
 
+/* Checkpoint markers + absolute-mounted overlay host -------------------------- */
 
-/* 2-second Dr. Doom green lightning flash on video checkpoint */
+.doomfilter-host-absolute {
+  position: absolute !important;
+}
+
+.doomfilter-marker-track {
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  top: 0 !important;
+  bottom: 0 !important;
+  height: 100% !important;
+  pointer-events: none !important;
+  z-index: 60 !important;
+}
+
+.doomfilter-marker-strip {
+  position: fixed !important;
+  left: auto !important;
+  right: auto !important;
+  top: auto !important;
+  bottom: auto !important;
+  height: 16px !important;
+  z-index: 2147483646 !important;
+}
+
+.doomfilter-marker {
+  position: absolute !important;
+  top: 50% !important;
+  width: 6px !important;
+  height: 14px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: 3px !important;
+  border: 1px solid rgba(7, 9, 11, 0.45) !important;
+  transform: translate(-50%, -50%) !important;
+  pointer-events: auto !important;
+  cursor: pointer !important;
+  appearance: none !important;
+  -webkit-appearance: none !important;
+}
+
+.doomfilter-marker-risk {
+  background: #E11D48 !important;
+  box-shadow: 0 0 9px rgba(225, 29, 72, 0.85), 0 0 2px rgba(225, 29, 72, 0.9) !important;
+}
+
+.doomfilter-marker-verified {
+  background: #22c55e !important;
+  box-shadow: 0 0 9px rgba(34, 197, 94, 0.85), 0 0 2px rgba(34, 197, 94, 0.9) !important;
+}
+
+.doomfilter-marker:hover,
+.doomfilter-marker:focus-visible {
+  filter: brightness(1.3) !important;
+}
+
+.doomfilter-marker:focus-visible {
+  outline: 2px solid #F5F5F7 !important;
+  outline-offset: 2px !important;
+}
+
+/* Shared floating marker tooltip (positioned from JS rects) ------------------- */
+
+.doomfilter-marker-tooltip {
+  position: absolute !important;
+  z-index: 2147483646 !important;
+  max-width: 260px !important;
+  padding: 7px 11px !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  border-radius: 10px !important;
+  background: rgba(7, 9, 11, 0.92) !important;
+  -webkit-backdrop-filter: blur(14px) !important;
+  backdrop-filter: blur(14px) !important;
+  color: #F5F5F7 !important;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif !important;
+  font-size: 11.5px !important;
+  line-height: 1.35 !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.01em !important;
+  text-align: center !important;
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  pointer-events: none !important;
+  opacity: 0 !important;
+  visibility: hidden !important;
+  transform: translate(-50%, -100%) !important;
+  transition: opacity 0.12s ease, visibility 0.12s ease !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.6) !important;
+}
+
+.doomfilter-marker-tooltip-visible {
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+/* Verdict-tinted lightning flash on checkpoint pop (2s, behind the HUD) ------ */
+
 .doomcheck-lightning-fx {
   position: absolute !important;
   inset: 0 !important;
   z-index: 2 !important;
   pointer-events: none !important;
-  background: radial-gradient(circle at 50% 40%, rgba(57, 255, 20, 0.32), rgba(3, 5, 4, 0.75) 75%) !important;
+  background: radial-gradient(circle at 50% 35%, rgba(var(--df-accent-rgb, 16, 185, 129), 0.32), rgba(7, 9, 11, 0.75) 75%) !important;
   animation: doomcheck-lightning-overlay 2s ease-out forwards !important;
 }
 
@@ -685,4 +718,48 @@
   20% { opacity: 0.35; }
   32% { opacity: 0.95; }
   100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doomcheck-lightning-fx {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+}
+
+/* Fullscreen immunity: host lives inside document.fullscreenElement (and,
+   where supported, is promoted to the top layer via the Popover API), so
+   YouTube's .ytp-autohide / overflow clipping can never hide the HUD. */
+
+.doomfilter-overlay-host--fullscreen,
+.doomfilter-overlay-host[popover="manual"] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  overflow: visible !important;
+  z-index: 2147483647 !important;
+  pointer-events: none !important;
+  display: block !important;
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+.doomfilter-overlay-host[popover]:popover-open {
+  opacity: 1 !important;
+  visibility: visible !important;
+}
+
+.doomfilter-overlay-host--fullscreen .doomfilter-card {
+  position: fixed !important;
+  top: 36px !important;
+  right: 24px !important;
+  pointer-events: auto !important;
+  z-index: 2147483647 !important;
 }

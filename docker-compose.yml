@@ -4,18 +4,20 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     env_file:
-      - ./backend/.env
+      - path: ./backend/.env
+        required: false
     environment:
-      - HF_HOME=/app/models/huggingface
-      - DEEPFAKE_MODEL_CACHE_DIR=/app/models/deepfake
-      - DOOMFILTER_DB_PATH=/app/data/doomfilter.db
-    volumes:
-      - doomfilter_models:/app/models
-      - doomfilter_data:/app/data
+      # Persistent SQLite cache + ML model downloads across recreates.
+      DB_PATH: /data/doomfilter.db
+      HF_HOME: /root/.cache/huggingface
+      XDG_CACHE_HOME: /root/.cache
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - doomcheck_data:/data
+      - doomcheck_cache:/root/.cache
     restart: unless-stopped
 
 volumes:
-  doomfilter_models:
-  doomfilter_data:
+  doomcheck_data:
+  doomcheck_cache:

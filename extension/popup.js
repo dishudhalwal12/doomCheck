@@ -1,4 +1,4 @@
-/* DoomCheck popup controller (Manifest V3, Chrome + Firefox). */
+/* DoomFilter popup controller (Manifest V3, Chrome + Firefox). */
 (function () {
   "use strict";
 
@@ -7,7 +7,6 @@
   var BACKEND_URL = "http://127.0.0.1:8000";
   var ANALYZE_TIMEOUT_MS = 15 * 60 * 1000;
   var DEMO_TIMEOUT_MS = 30 * 1000;
-  var VERIFY_HINT_DELAY_MS = 4500;
   var YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
   var els = {};
@@ -19,6 +18,13 @@
     actionSeq: 0,
     abortController: null,
     statusTimers: [],
+    elapsedTimer: 0,
+    scanPollTimer: 0,
+    streamStatusText: "",
+    lastTimeline: null,
+    lastDeepfakeAnalysis: null,
+    lightningFiredForScan: false,
+    apiKeyValue: "",
     initialized: false
   };
 
@@ -153,6 +159,40 @@
     };
   }
 
+  // Mirror of the backend cache-key canonicalization so a scan always sends
+  // the same URL string for the same video (watch?v= / x.com / instagram reel).
+  function canonicalizeScanUrl(rawUrl) {
+    try {
+      var url = new URL(rawUrl);
+      var host = url.hostname.toLowerCase();
+      var videoId = extractYouTubeId(url);
+      if (videoId) {
+        return "https://www.youtube.com/watch?v=" + videoId;
+      }
+      if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) {
+        url.protocol = "https:";
+        url.host = "x.com";
+        url.search = "";
+        url.hash = "";
+        url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+        return url.href;
+      }
+      if (
+        host === "instagram.com" || host.endsWith(".instagram.com") ||
+        host === "instagr.am" || host.endsWith(".instagr.am")
+      ) {
+        var path = url.pathname.replace(/\/+$/, "");
+        path = path.replace(/^\/reels\//, "/reel/");
+        if (/^\/(?:reel|p|tv)\/[^/]+$/.test(path)) {
+          return "https://www.instagram.com" + path;
+        }
+      }
+    } catch (error) {
+      /* Fall through to the raw URL. */
+    }
+    return rawUrl;
+  }
+
   function formatTime(seconds) {
     var total = Math.max(0, Math.floor(Number(seconds) || 0));
     var hours = Math.floor(total / 3600);
@@ -187,8 +227,18 @@
     els.platformPill = document.getElementById("platformPill");
     els.scanBtn = document.getElementById("scanBtn");
     els.demoBtn = document.getElementById("demoBtn");
+    els.forceBtn = document.getElementById("forceBtn");
     els.scanBtnLabel = els.scanBtn.querySelector(".btn-label");
     els.demoBtnLabel = els.demoBtn.querySelector(".btn-label");
+    els.forceBtnLabel = els.forceBtn ? els.forceBtn.querySelector(".btn-label") : null;
+    els.apiKeyInput = document.getElementById("apiKeyInput");
+    els.healthPill = document.getElementById("healthPill");
+    els.healthLabel = document.getElementById("healthLabel");
+    els.scanProgress = document.getElementById("scanProgress");
+    els.advancedToggle = document.getElementById("advancedToggle");
+    els.advancedPanel = document.getElementById("advancedPanel");
+    els.faceDot = document.getElementById("faceDot");
+    els.lipDot = document.getElementById("lipDot");
     els.autoPauseToggle = document.getElementById("autoPauseToggle");
     els.toggleState = document.getElementById("toggleState");
     els.toggleRow = document.getElementById("toggleRow");
@@ -199,6 +249,10 @@
     els.forensicsState = document.getElementById("forensicsState");
     els.faceIntegrityValue = document.getElementById("faceIntegrityValue");
     els.lipSyncValue = document.getElementById("lipSyncValue");
+    els.verdictReportPanel = document.getElementById("verdictReportPanel");
+    els.verdictSummaryPill = document.getElementById("verdictSummaryPill");
+    els.verdictReportList = document.getElementById("verdictReportList");
+    els.floatBtn = document.getElementById("floatBtn");
   }
 
   function clearStatusTimers() {
@@ -206,6 +260,70 @@
       clearTimeout(timer);
     });
     state.statusTimers = [];
+    if (state.elapsedTimer) {
+      clearInterval(state.elapsedTimer);
+      state.elapsedTimer = 0;
+    }
+    if (state.scanPollTimer) {
+      clearInterval(state.scanPollTimer);
+      state.scanPollTimer = 0;
+    }
+    state.streamStatusText = "";
+  }
+
+  function stopScanPoll() {
+    if (state.scanPollTimer) {
+      clearInterval(state.scanPollTimer);
+      state.scanPollTimer = 0;
+    }
+  }
+
+  // Honest backend/forensics status in the header pill (never hardcoded).
+  function setHealthPill(stateName, label) {
+    if (els.healthPill) {
+      els.healthPill.dataset.state = stateName;
+    }
+    if (els.healthLabel) {
+      els.healthLabel.textContent = label;
+    }
+  }
+
+  async function refreshHealthStatus() {
+    if (!els.healthPill || !els.healthLabel) {
+      return;
+    }
+    var controller = new AbortController();
+    var timer = setTimeout(function () {
+      try {
+        controller.abort();
+      } catch (error) {
+        /* ignore */
+      }
+    }, 3000);
+    try {
+      var response = await fetch(BACKEND_URL + "/health", {
+        signal: controller.signal,
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        throw new Error("health HTTP " + response.status);
+      }
+      var data = await response.json();
+      var status = String((data && data.deepfake_status) || "").toUpperCase();
+      if (status === "ACTIVE_LOCAL") {
+        setHealthPill("local", "LOCAL");
+      } else if (status === "ACTIVE_HF_API") {
+        setHealthPill("hf", "HF API");
+      } else if (status === "DEGRADED_MISSING_DEPS") {
+        setHealthPill("degraded", "DEGRADED");
+      } else {
+        setHealthPill("offline", "OFFLINE");
+      }
+    } catch (error) {
+      setHealthPill("offline", "OFFLINE");
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function setStatus(kind, title, detail) {
@@ -241,6 +359,12 @@
     els.faceIntegrityValue.dataset.kind = faceKind;
     els.lipSyncValue.textContent = lipText;
     els.lipSyncValue.dataset.kind = lipKind;
+    if (els.faceDot) {
+      els.faceDot.dataset.kind = faceKind;
+    }
+    if (els.lipDot) {
+      els.lipDot.dataset.kind = lipKind;
+    }
   }
 
   function resetForensics() {
@@ -282,11 +406,21 @@
     }, 2000);
   }
 
+  // Fire the verdict-locked lightning at most once per scan: on the first
+  // terminal forensics status or on scan completion, never on polls.
+  function maybeFireLightning() {
+    if (state.lightningFiredForScan) {
+      return;
+    }
+    state.lightningFiredForScan = true;
+    triggerDoomLightning();
+  }
+
   function renderVerdictReport(timeline) {
     state.lastTimeline = timeline || null;
-    var panel = document.getElementById("verdictReportPanel");
-    var pill = document.getElementById("verdictSummaryPill");
-    var list = document.getElementById("verdictReportList");
+    var panel = els.verdictReportPanel;
+    var pill = els.verdictSummaryPill;
+    var list = els.verdictReportList;
     if (!panel || !pill || !list) {
       return;
     }
@@ -299,7 +433,13 @@
       return t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT";
     });
     var hasVerified = triggers.some(function (t) { return t.verdict === "VERIFIED"; });
-    var isDeepfake = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION";
+    var dfStatus = String(df.status || "").toUpperCase();
+    // Fact-check-only mode: DISABLED/SKIPPED forensics never counts here, so
+    // the report (and FLOAT widget) stay pure fact-check.
+    var isDeepfake =
+      dfStatus !== "SKIPPED" &&
+      dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
+      (dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION");
 
     if (hasFalse || isDeepfake) {
       pill.textContent = isDeepfake ? "DEEPFAKE / FALSE" : "FALSE CLAIMS";
@@ -388,7 +528,7 @@
         var moreBtn = document.createElement("button");
         moreBtn.type = "button";
         moreBtn.className = "verdict-load-more";
-        moreBtn.textContent = "Load More (" + (triggers.length - initialCount) + ") · Swipe to View All";
+        moreBtn.textContent = "Load More (" + (triggers.length - initialCount) + ") \u00b7 Swipe to View All";
         moreBtn.addEventListener("click", function () {
           moreBtn.remove();
           triggers.slice(initialCount).forEach(function (t) {
@@ -401,6 +541,188 @@
     panel.hidden = false;
   }
 
+  // FLOAT widget: injected into the page via scripting.executeScript({func}).
+  // Must stay fully self-contained (page globals only) and build every node
+  // with createElement/textContent -- zero innerHTML, Trusted Types safe on
+  // YouTube, X, and Instagram.
+  function mountDraggableDoomWidget(timeline) {
+    var old = document.getElementById("doomfilter-floating-widget");
+    if (old) old.remove();
+
+    var box = document.createElement("div");
+    box.id = "doomfilter-floating-widget";
+    Object.assign(box.style, {
+      position: "fixed",
+      top: "24px",
+      right: "24px",
+      width: "360px",
+      zIndex: "2147483647",
+      background: "rgba(7, 9, 11, 0.94)",
+      color: "#F5F5F7",
+      border: "1px solid rgba(34, 197, 94, 0.5)",
+      borderRadius: "14px",
+      boxShadow: "0 0 32px rgba(34, 197, 94, 0.22), 0 18px 42px rgba(0, 0, 0, 0.75)",
+      fontFamily: "system-ui, -apple-system, sans-serif",
+      fontSize: "12.5px",
+      lineHeight: "1.45",
+      overflow: "visible"
+    });
+
+    var fx = document.createElement("div");
+    Object.assign(fx.style, {
+      position: "absolute",
+      inset: "0",
+      borderRadius: "14px",
+      pointerEvents: "none",
+      background: "radial-gradient(circle at 50% 35%, rgba(34, 197, 94, 0.30), rgba(7, 9, 11, 0.85) 75%)",
+      transition: "opacity 0.6s ease-out",
+      opacity: "1",
+      zIndex: "2"
+    });
+    box.appendChild(fx);
+    setTimeout(function () {
+      fx.style.opacity = "0";
+      setTimeout(function () { if (fx.parentNode) fx.remove(); }, 650);
+    }, 1400);
+
+    var head = document.createElement("div");
+    Object.assign(head.style, {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      padding: "10px 14px",
+      background: "rgba(255, 255, 255, 0.04)",
+      borderBottom: "1px solid rgba(255, 255, 255, 0.12)",
+      borderRadius: "14px 14px 0 0",
+      cursor: "move",
+      userSelect: "none"
+    });
+
+    var title = document.createElement("strong");
+    title.textContent = "DOOMFILTER \u00b7 PORTABLE SHIELD (DRAG ME)";
+    title.style.color = "#39ff14";
+    title.style.fontSize = "11px";
+    title.style.letterSpacing = "0.08em";
+
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "\u00d7";
+    closeBtn.setAttribute("aria-label", "Close widget");
+    Object.assign(closeBtn.style, {
+      background: "transparent",
+      border: "none",
+      color: "rgba(245, 245, 247, 0.6)",
+      fontSize: "18px",
+      cursor: "pointer",
+      lineHeight: "1"
+    });
+    closeBtn.addEventListener("click", function () { box.remove(); });
+
+    head.appendChild(title);
+    head.appendChild(closeBtn);
+    box.appendChild(head);
+
+    var body = document.createElement("div");
+    Object.assign(body.style, {
+      padding: "12px 14px",
+      display: "flex",
+      flexDirection: "column",
+      gap: "8px"
+    });
+
+    var triggers = (timeline && Array.isArray(timeline.triggers)) ? timeline.triggers : [];
+    var df = (timeline && timeline.deepfake_analysis) || {};
+    var dfStatus = String(df.status || "NOT RUN").toUpperCase();
+    var dfVerdict = String(df.verdict || "UNKNOWN").toUpperCase();
+    var scoreStr = (typeof df.deepfake_score === "number" && dfStatus === "COMPLETED")
+      ? (Math.round(df.deepfake_score * 100) + "%")
+      : "\u2014";
+
+    var dfRow = document.createElement("div");
+    dfRow.textContent = "Deepfake Forensics: " + dfVerdict + " (" + scoreStr + ")";
+    dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
+    dfRow.style.fontWeight = "600";
+    body.appendChild(dfRow);
+
+    if (!triggers.length) {
+      var none = document.createElement("div");
+      none.textContent = "No false or misleading claims flagged.";
+      none.style.color = "rgba(245, 245, 247, 0.6)";
+      body.appendChild(none);
+    } else {
+      triggers.forEach(function (t) {
+        var card = document.createElement("div");
+        Object.assign(card.style, {
+          padding: "8px 10px",
+          borderRadius: "8px",
+          background: "rgba(255, 255, 255, 0.04)",
+          border: "1px solid rgba(255, 255, 255, 0.12)"
+        });
+        var tag = document.createElement("div");
+        tag.textContent = "[" + String(t.verdict || "INFO") + "] " + (t.headline || "");
+        tag.style.fontWeight = "700";
+        tag.style.color = (t.verdict === "VERIFIED") ? "#39ff14" : "#FB7185";
+        card.appendChild(tag);
+
+        if (t.explanation) {
+          var exp = document.createElement("div");
+          exp.textContent = t.explanation;
+          exp.style.color = "#F5F5F7";
+          exp.style.marginTop = "3px";
+          card.appendChild(exp);
+        }
+        if (Array.isArray(t.sources) && t.sources.length && t.sources[0] && t.sources[0].url) {
+          var srcLink = document.createElement("a");
+          srcLink.href = t.sources[0].url;
+          srcLink.target = "_blank";
+          srcLink.rel = "noopener noreferrer";
+          srcLink.textContent = "SOURCE OF TRUTH: " + (t.sources[0].title || t.sources[0].url);
+          Object.assign(srcLink.style, {
+            display: "inline-block",
+            marginTop: "6px",
+            padding: "5px 8px",
+            borderRadius: "6px",
+            background: "rgba(34, 197, 94, 0.12)",
+            border: "1px solid rgba(34, 197, 94, 0.45)",
+            color: "#39ff14",
+            fontSize: "12.5px",
+            fontWeight: "700",
+            textDecoration: "none"
+          });
+          card.appendChild(srcLink);
+        }
+        body.appendChild(card);
+      });
+    }
+    box.appendChild(body);
+    document.body.appendChild(box);
+
+    var dragging = false;
+    var offsetX = 0;
+    var offsetY = 0;
+    head.addEventListener("mousedown", function (e) {
+      if (e.target === closeBtn) return;
+      dragging = true;
+      var rect = box.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      box.style.right = "auto";
+      box.style.bottom = "auto";
+      box.style.left = rect.left + "px";
+      box.style.top = rect.top + "px";
+    });
+    document.addEventListener("mousemove", function (e) {
+      if (!dragging) return;
+      var x = Math.max(8, Math.min(window.innerWidth - box.offsetWidth - 8, e.clientX - offsetX));
+      var y = Math.max(8, Math.min(window.innerHeight - 48, e.clientY - offsetY));
+      box.style.left = x + "px";
+      box.style.top = y + "px";
+    });
+    document.addEventListener("mouseup", function () {
+      dragging = false;
+    });
+  }
+
   function renderForensics(analysis) {
     if (!els.forensicsPanel) {
       return;
@@ -409,26 +731,23 @@
       resetForensics();
       return;
     }
-    triggerDoomLightning();
+    state.lastDeepfakeAnalysis = analysis;
     var status = String(analysis.status || "").toUpperCase();
     var verdict = String(analysis.verdict || "").toUpperCase();
     var lipStatus = String(analysis.lip_sync_status || "").toUpperCase();
     var score = Number(analysis.deepfake_score);
     var risk =
       verdict === "DEEPFAKE_DETECTED" ||
-      verdict === "SUSPICIOUS_MANIPULATION";
+      verdict === "SUSPICIOUS_MANIPULATION" ||
+      lipStatus === "LIP_SYNC_MISMATCH";
     els.forensicsPanel.dataset.state = status ? status.toLowerCase() : "unknown";
     els.forensicsPanel.dataset.risk = risk ? "true" : "false";
 
     var stateText = verdict && verdict !== "UNKNOWN" ? verdict.replace(/_/g, " ") : status || "NOT RUN";
     els.forensicsState.textContent = stateText;
-    var reasonEl = document.getElementById("forensicsReason");
-    if (reasonEl) {
-      reasonEl.textContent = analysis.reason ? String(analysis.reason) : "";
-    }
 
     if (status === "FAILED" || status === "SKIPPED" || verdict === "UNKNOWN") {
-      els.faceIntegrityValue.textContent = "—";
+      els.faceIntegrityValue.textContent = "\u2014";
       els.faceIntegrityValue.dataset.kind = "unknown";
     } else if (verdict === "NO_FACE_DETECTED") {
       els.faceIntegrityValue.textContent = "NO FACE";
@@ -461,17 +780,31 @@
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
     }
+    // SKIPPED (fact-check-only mode placeholder) must not fire lightning
+    // mid-scan; completion paths call maybeFireLightning() explicitly.
+    if (status === "COMPLETED") {
+      maybeFireLightning();
+    }
+    if (els.faceDot) {
+      els.faceDot.dataset.kind = els.faceIntegrityValue.dataset.kind || "unknown";
+    }
+    if (els.lipDot) {
+      els.lipDot.dataset.kind = els.lipSyncValue.dataset.kind || "unknown";
+    }
   }
 
   function syncControls() {
     var info = state.tabInfo;
     els.scanBtn.disabled = state.busy || !info.scanSupported;
     els.demoBtn.disabled = state.busy || !info.demoSupported;
+    if (els.forceBtn) {
+      els.forceBtn.disabled = state.busy || !info.scanSupported;
+    }
 
     els.scanBtn.title = info.scanSupported
       ? state.busy
         ? "Working…"
-        : "Scan this artifact for misinformation and deepfakes"
+        : "Scan this video and arm fact-check checkpoints"
       : info.detail;
     els.demoBtn.title = info.demoSupported
       ? state.busy
@@ -480,17 +813,63 @@
       : "Open a normal webpage with an HTML5 video to test the overlay.";
   }
 
+  function setScanProgress(part, total, armed) {
+    if (!els.scanProgress) {
+      return;
+    }
+    var partNum = Number(part);
+    var totalNum = Number(total);
+    els.scanProgress.classList.remove("is-indeterminate");
+    if (Number.isFinite(partNum) && Number.isFinite(totalNum) && totalNum > 0) {
+      var pct = Math.min(100, Math.max(4, (partNum / totalNum) * 100));
+      els.scanProgress.style.width = pct + "%";
+      if (els.scanBtn) {
+        els.scanBtn.classList.add("is-armed");
+      }
+      if (els.scanBtnLabel) {
+        els.scanBtnLabel.textContent =
+          "PART " + partNum + "/" + totalNum + " \u00b7 " + (Number(armed) || 0) + " ARMED";
+      }
+    }
+  }
+
+  function resetScanProgress() {
+    if (els.scanProgress) {
+      els.scanProgress.classList.remove("is-indeterminate");
+      els.scanProgress.style.width = "0";
+    }
+    if (els.scanBtn) {
+      els.scanBtn.classList.remove("is-armed");
+    }
+  }
+
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
     state.activeAction = state.busy ? action || null : null;
-    var scanning = state.busy && action === "scan";
+    var scanning = state.busy && (action === "scan" || action === "force");
+    var forcing = state.busy && action === "force";
     var demoing = state.busy && action === "demo";
     els.scanBtn.classList.toggle("is-busy", scanning);
     els.demoBtn.classList.toggle("is-busy", demoing);
+    if (els.forceBtn) {
+      els.forceBtn.classList.toggle("is-busy", forcing);
+      els.forceBtn.setAttribute("aria-busy", forcing ? "true" : "false");
+    }
     els.scanBtn.setAttribute("aria-busy", scanning ? "true" : "false");
+    if (state.busy) {
+      state.lightningFiredForScan = false;
+    }
+    if (scanning && els.scanProgress) {
+      els.scanProgress.classList.add("is-indeterminate");
+    } else if (!state.busy) {
+      resetScanProgress();
+    }
     els.demoBtn.setAttribute("aria-busy", demoing ? "true" : "false");
-    els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan the Artifact";
+    els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan This Video";
     els.demoBtnLabel.textContent = demoing ? "Arming demo…" : "Test Demo Overlay";
+    if (els.forceBtnLabel) {
+      els.forceBtnLabel.textContent = forcing ? "Rescanning…" : "Force Rescan";
+    }
     syncControls();
   }
 
@@ -503,10 +882,30 @@
     els.toggleRow.dataset.enabled = isOn ? "true" : "false";
   }
 
+  function cleanTabTitle(tab, rawUrl) {
+    var title = tab && typeof tab.title === "string" ? tab.title.trim() : "";
+    title = title
+      .replace(/\s*-\s*YouTube\s*$/i, "")
+      .replace(/\s*\/\s*X\s*$/i, "")
+      .trim();
+    if (title) {
+      return title;
+    }
+    try {
+      var videoId = extractYouTubeId(new URL(rawUrl));
+      if (videoId) {
+        return "Video " + videoId;
+      }
+    } catch (error) {
+      /* fall through to the raw URL below */
+    }
+    return rawUrl || "No URL available for this tab.";
+  }
+
   function renderTab() {
     var tab = state.activeTab;
     var rawUrl = tab && typeof tab.url === "string" ? tab.url : "";
-    els.tabUrl.textContent = rawUrl || "No URL available for this tab.";
+    els.tabUrl.textContent = cleanTabTitle(tab, rawUrl);
     els.tabUrl.title = rawUrl || "";
     els.platformPill.textContent = state.tabInfo.platformLabel;
     els.platformPill.dataset.kind = state.tabInfo.platform;
@@ -523,7 +922,7 @@
       return message;
     }
     if (/Failed to fetch|NetworkError|Load failed/i.test(message)) {
-      return "Can't reach the DoomCheck backend. Start it with: cd backend && python main.py";
+      return "Can't reach the DoomFilter backend. Start it with: cd backend && python main.py";
     }
     return message;
   }
@@ -552,6 +951,11 @@
           signal: controller.signal,
           cache: "no-store"
         });
+        if (state.apiKeyValue) {
+          fetchOptions.headers = Object.assign({}, fetchOptions.headers || {}, {
+            "X-API-Key": state.apiKeyValue
+          });
+        }
         response = await fetch(BACKEND_URL + path, fetchOptions);
       } catch (error) {
         if (error && error.name === "AbortError") {
@@ -560,7 +964,7 @@
           }
           throw new RequestError("Cancelled.", "aborted");
         }
-        throw new RequestError("Can't reach the DoomCheck backend. Start it with: cd backend && python main.py", "offline");
+        throw new RequestError("Can't reach the DoomFilter backend. Start it with: cd backend && python main.py", "offline");
       }
 
       var text = "";
@@ -617,7 +1021,7 @@
         throw new RequestError("Cancelled.", "aborted");
       }
       throw new RequestError(
-        "The request to the DoomCheck backend failed: " + (error && error.message ? error.message : "unknown error"),
+        "The request to the DoomFilter backend failed: " + (error && error.message ? error.message : "unknown error"),
         "network"
       );
     } finally {
@@ -651,7 +1055,7 @@
       await ext.scripting.insertCSS({ target: { tabId: tabId }, files: ["overlay.css"] });
       await ext.scripting.executeScript({
         target: { tabId: tabId },
-        files: ["assets/stickers.js", "content.js"]
+        files: ["stickers.js", "content.js"]
       });
     } catch (error) {
       var message = error && error.message ? error.message : String(error);
@@ -679,7 +1083,7 @@
       throw new RequestError("The overlay script did not respond. Reload the page and try again. (" + message + ")", "arm");
     }
     if (!response || !response.ok) {
-      throw new RequestError(response && response.error ? response.error : "DoomCheck could not arm this page.", "arm");
+      throw new RequestError(response && response.error ? response.error : "DoomFilter could not arm this page.", "arm");
     }
     return response;
   }
@@ -1000,7 +1404,139 @@
   // Actions: Scan + Demo
   // -------------------------------------------------------------------------
 
-  async function handleScanClick() {
+  async function fetchBackgroundScanState(tabId) {
+    try {
+      var resp = await ext.runtime.sendMessage({ type: "DOOMFILTER_GET_SCAN_STATE", tabId: tabId });
+      return resp && resp.ok && resp.state ? resp.state : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function isLiveBackgroundScan(scanState) {
+    if (!scanState || scanState.status !== "running") {
+      return false;
+    }
+    // Orphan guard: a scan whose worker died mid-stream stops persisting
+    // updates; don't attach to a fossil state forever.
+    var updatedAt = Number(scanState.updatedAt || 0);
+    return !updatedAt || Date.now() - updatedAt < 120000;
+  }
+
+  // Reattach this popup to an already-running background scan (e.g. popup was
+  // closed and reopened mid-scan) instead of starting a duplicate that aborts
+  // the original and surfaces a stale "Scan cancelled." error.
+  function attachToBackgroundScan(tab, existingState) {
+    var seq = ++state.actionSeq;
+    clearStatusTimers();
+    setBusy(true, "scan");
+    if (existingState && existingState.deepfakeAnalysis) {
+      renderForensics(existingState.deepfakeAnalysis);
+    } else {
+      setForensicsAnalyzing();
+    }
+    if (existingState) {
+      applyScanState(existingState, seq);
+    }
+    // Elapsed timer must survive popup close/reopen: anchor it to the scan's
+    // persisted start time, not to this (re)attach moment.
+    var persistedStart = Number(existingState && existingState.startedAt || 0);
+    var scanStartedAt = persistedStart && persistedStart <= Date.now() ? persistedStart : Date.now();
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
+      var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (state.streamStatusText) {
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 closing this popup won\u2019t stop it.");
+      } else {
+        setStatus("loading", "Scanning in background...", "Verifying claims against live sources." + suffix);
+      }
+    }, 500);
+    pollScanState(seq, tab.id);
+    return seq;
+  }
+
+  function applyScanState(scanState, seq) {
+    if (!scanState || seq !== state.actionSeq) {
+      return;
+    }
+    if (scanState.status === "running") {
+      if (scanState.part) {
+        state.streamStatusText = "Part " + scanState.part + "/" + (scanState.totalParts || "?") +
+          " armed (" + (scanState.armed || 0) + " checkpoints) \u2014 scanning rest in background\u2026";
+      } else {
+        state.streamStatusText = "Scanning in background\u2026";
+      }
+      if (scanState.deepfakeAnalysis) {
+        renderForensics(scanState.deepfakeAnalysis);
+      }
+      if (scanState.part) {
+        setScanProgress(scanState.part, scanState.totalParts, scanState.armed);
+      }
+      return;
+    }
+    // Stale cancellation from a scan superseded by a newer one: keep polling
+    // and let the live scan's state land instead of surfacing a dead error.
+    if (
+      scanState.status === "superseded" ||
+      (scanState.status === "error" && scanState.detail === "Scan cancelled.")
+    ) {
+      return;
+    }
+    stopScanPoll();
+    clearStatusTimers();
+    setBusy(false, null);
+    if (scanState.status === "complete") {
+      if (scanState.deepfakeAnalysis) {
+        renderForensics(scanState.deepfakeAnalysis);
+      }
+      renderVerdictReport({
+        triggers: Array.isArray(scanState.triggers) ? scanState.triggers : [],
+        deepfake_analysis: scanState.deepfakeAnalysis || state.lastDeepfakeAnalysis
+      });
+      maybeFireLightning();
+      var count = Number(scanState.totalTriggers || scanState.armed || 0);
+      setStatus(
+        "success",
+        "Armed: " + count + " checkpoints ready",
+        "Close this popup and keep watching." +
+          (scanState.firstTriggerSec !== null && typeof scanState.firstTriggerSec !== "undefined"
+            ? " First checkpoint at " + formatTime(scanState.firstTriggerSec) + "."
+            : "")
+      );
+    } else {
+      setStatus("error", "Scan failed", scanState.detail || "Background scan failed.");
+      setForensicsPanel("FAILED", "\u2014", "unknown", "\u2014", "unknown", false);
+    }
+  }
+
+  function pollScanState(seq, tabId) {
+    stopScanPoll();
+    var tick = function () {
+      if (seq !== state.actionSeq) {
+        stopScanPoll();
+        return;
+      }
+      try {
+        var pending = ext.runtime.sendMessage({ type: "DOOMFILTER_GET_SCAN_STATE", tabId: tabId });
+        if (pending && typeof pending.then === "function") {
+          pending.then(function (response) {
+            if (response && response.state) {
+              applyScanState(response.state, seq);
+            }
+          }).catch(function () {});
+        }
+      } catch (error) {
+        /* background unavailable mid-poll; direct fallback already decided */
+      }
+    };
+    tick();
+    state.scanPollTimer = setInterval(tick, 700);
+  }
+
+  async function handleScanClick(forceRefresh) {
     if (state.busy) {
       return;
     }
@@ -1010,76 +1546,330 @@
       setStatus("error", "Open a video first", info.detail || "This tab can't be scanned.");
       return;
     }
+    var extensionTranscript;
+    try {
+      await ensureContentScript(tab.id);
+      // Collect the rescue transcript once, before choosing a transport, so
+      // the background worker and the popup-stream fallback send the same hint.
+      try {
+        extensionTranscript = await collectExtensionTranscript(tab.id, info.platform);
+      } catch (hintError) {
+        extensionTranscript = null;
+      }
+      // Reuse a live background scan for this tab/URL instead of aborting it
+      // with a duplicate START_SCAN (the classic "Scan cancelled." loop when
+      // the popup is reopened mid-scan).
+      var existingScan = await fetchBackgroundScanState(tab.id);
+      if (
+        !forceRefresh &&
+        isLiveBackgroundScan(existingScan) &&
+        existingScan.url === canonicalizeScanUrl(tab.url)
+      ) {
+        console.log("[DoomFilter] scan transport: background (resuming)", existingScan.url);
+        attachToBackgroundScan(tab, existingScan);
+        return;
+      }
+      var scanMessage = {
+        type: "DOOMFILTER_START_SCAN",
+        tabId: tab.id,
+        url: canonicalizeScanUrl(tab.url),
+        forceRefresh: Boolean(forceRefresh),
+        apiKey: state.apiKeyValue
+      };
+      if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
+        scanMessage.transcript_segments = extensionTranscript.segments;
+        scanMessage.transcript_source = extensionTranscript.source;
+      }
+      var resp = await ext.runtime.sendMessage(scanMessage);
+      if (!resp || !resp.ok) {
+        throw new Error("background unavailable");
+      }
+      console.log("[DoomFilter] scan transport: background", scanMessage.url);
+    } catch (bgErr) {
+      return handleScanClickDirect(forceRefresh, false, extensionTranscript);
+    }
+    var seq = ++state.actionSeq;
+    clearStatusTimers();
+    setBusy(true, forceRefresh ? "force" : "scan");
+    setStatus("loading", "Fetching transcript...", "Starting background scan. (0:00)");
+    setForensicsAnalyzing();
+    var scanStartedAt = Date.now();
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
+      var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (state.streamStatusText) {
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 closing this popup won\u2019t stop it.");
+      } else if (elapsedSec < 5) {
+        setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio." + suffix);
+      } else {
+        setStatus("loading", "Cross-checking sources & forensics...", "Verifying claims against live sources." + suffix);
+      }
+    }, 500);
+    pollScanState(seq, tab.id);
+  }
 
+  async function handleScanClickDirect(forceRefresh, alreadyRunning, precollectedTranscript) {
+    if (state.busy && !alreadyRunning) {
+      return;
+    }
+    var tab = state.activeTab;
+    var info = state.tabInfo;
+    if (!tab || typeof tab.url !== "string" || !info.scanSupported) {
+      setStatus("error", "Open a video first", info.detail || "This tab can't be scanned.");
+      return;
+    }
+
+    var isForce = Boolean(forceRefresh);
     var seq = ++state.actionSeq;
     var tabId = tab.id;
-    var requestUrl = tab.url;
+    var requestUrl = canonicalizeScanUrl(tab.url);
 
     clearStatusTimers();
-    setBusy(true, "scan");
-    setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio locally.");
-    setForensicsAnalyzing();
-    state.statusTimers.push(
-      setTimeout(function () {
-        if (seq !== state.actionSeq || !state.busy) {
-          return;
-        }
-        setStatus(
-          "loading",
-          "Verifying claims...",
-          "Transcribing if needed, extracting claims, searching the live web, and checking context."
-        );
-      }, VERIFY_HINT_DELAY_MS)
+    setBusy(true, isForce ? "force" : "scan");
+    setStatus(
+      "loading",
+      isForce ? "Force rescanning..." : "Fetching transcript...",
+      "Pulling timestamped captions or transcribing the audio locally. (0:00)"
     );
+    setForensicsAnalyzing();
+    // Live elapsed counter + rotating phase hints so long scans never look hung.
+    var scanStartedAt = Date.now();
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
+      var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (state.streamStatusText) {
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 keep this popup open until the scan finishes (the packaged Chrome build can scan in the background).");
+        return;
+      }
+      if (elapsedSec < 5) {
+        setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio locally." + suffix);
+      } else if (elapsedSec < 20) {
+        setStatus("loading", "Extracting claims...", "Reading the transcript for checkable claims." + suffix);
+      } else {
+        setStatus("loading", "Cross-checking sources & forensics...", "Verifying claims against live sources; long videos can take a minute." + suffix);
+      }
+    }, 500);
 
     try {
       // Best-effort rescue transcript from the page itself. Backend captions
       // remain primary; trusted timedtext is only a fallback before Whisper.
-      var extensionTranscript = null;
-      try {
-        extensionTranscript = await collectExtensionTranscript(tabId, info.platform);
-      } catch (hintError) {
-        extensionTranscript = null;
+      // Reuse the hint collected before transport selection when provided.
+      var extensionTranscript =
+        typeof precollectedTranscript !== "undefined" ? precollectedTranscript : null;
+      if (typeof precollectedTranscript === "undefined") {
+        try {
+          extensionTranscript = await collectExtensionTranscript(tabId, info.platform);
+        } catch (hintError) {
+          extensionTranscript = null;
+        }
       }
       if (seq !== state.actionSeq) {
         return;
       }
-      var analyzeBody = { url: requestUrl };
+      var analyzeBody = { url: requestUrl, force_refresh: isForce };
       if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
         analyzeBody.transcript_segments = extensionTranscript.segments;
         analyzeBody.transcript_source = extensionTranscript.source;
       }
-      var timeline = await requestJson(
-        "/analyze",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(analyzeBody)
-        },
-        ANALYZE_TIMEOUT_MS
+
+      // Popup-stream transport: this popup owns POST /analyze/stream directly
+      // (used when no background worker is registered, e.g. unpacked Chrome
+      // from source). It NEVER falls back to the blocking sync POST /analyze.
+      // Closing the popup ends this fetch; the packaged Chrome build (with a
+      // service worker) streams via background.js instead.
+      console.log("[DoomFilter] scan transport: popup-stream", requestUrl);
+      state.streamStatusText = "Streaming scan from popup \u2014 keep this popup open\u2026";
+      setStatus(
+        "loading",
+        "Streaming scan...",
+        "Streaming checkpoints in live from the backend \u2014 keep this popup open until it finishes. (0:00)"
       );
+      var streamController = new AbortController();
+      var streamTimedOut = false;
+      var streamTimer = setTimeout(function () {
+        streamTimedOut = true;
+        try {
+          streamController.abort();
+        } catch (error) {
+          /* ignore */
+        }
+      }, ANALYZE_TIMEOUT_MS);
+      var streamedCount = 0;
+      var streamedTriggers = [];
+      var streamedFirstSec = null;
+      var streamedDoneTotal = null;
+      var sawStreamDone = false;
+      function noteStreamedTrigger(trigger) {
+        streamedCount += 1;
+        streamedTriggers.push(trigger);
+        var sec = Number(trigger && trigger.trigger_sec);
+        if (Number.isFinite(sec) && (streamedFirstSec === null || sec < streamedFirstSec)) {
+          streamedFirstSec = sec;
+        }
+      }
+      function appendStreamedTriggers(triggers) {
+        triggers.forEach(noteStreamedTrigger);
+        try {
+          var pending = ext.tabs.sendMessage(tabId, {
+            type: "DOOMFILTER_APPEND_TRIGGERS",
+            triggers: triggers
+          });
+          if (pending && typeof pending.catch === "function") {
+            pending.catch(function () {});
+          }
+        } catch (error) {
+          /* content script may attach later; appends also counted locally */
+        }
+      }
+      function streamAbortError() {
+        if (streamTimedOut) {
+          return new RequestError("The backend took too long to respond. Try a shorter video or check the server.", "timeout");
+        }
+        return new RequestError("Cancelled.", "aborted");
+      }
+      try {
+        var streamHeaders = { "Content-Type": "application/json" };
+        if (state.apiKeyValue) {
+          streamHeaders["X-API-Key"] = state.apiKeyValue;
+        }
+        var streamResponse;
+        try {
+          streamResponse = await fetch(BACKEND_URL + "/analyze/stream", {
+            method: "POST",
+            headers: streamHeaders,
+            body: JSON.stringify(analyzeBody),
+            signal: streamController.signal,
+            cache: "no-store"
+          });
+        } catch (fetchError) {
+          if (fetchError && fetchError.name === "AbortError") {
+            throw streamAbortError();
+          }
+          throw new RequestError("Can't reach the DoomFilter backend. Start it with: cd backend && python main.py", "offline");
+        }
+        if (!streamResponse.ok || !streamResponse.body || typeof streamResponse.body.getReader !== "function") {
+          var streamDetail = "Backend returned HTTP " + streamResponse.status + ".";
+          try {
+            var errBody = await streamResponse.json();
+            if (errBody && errBody.detail) {
+              streamDetail = String(errBody.detail);
+            }
+          } catch (error) {
+            /* non-JSON error body; keep the HTTP status detail */
+          }
+          throw new RequestError(streamDetail, "bad_response");
+        }
+        var streamReader = streamResponse.body.getReader();
+        var streamDecoder = new TextDecoder();
+        var streamBuffer = "";
+        for (;;) {
+          var streamChunk;
+          try {
+            streamChunk = await streamReader.read();
+          } catch (readError) {
+            if (readError && readError.name === "AbortError") {
+              throw streamAbortError();
+            }
+            throw new RequestError("The backend response was interrupted.", "bad_response");
+          }
+          if (streamChunk.done) {
+            break;
+          }
+          if (seq !== state.actionSeq) {
+            try {
+              streamController.abort();
+            } catch (error) {
+              /* ignore */
+            }
+            throw new RequestError("Cancelled.", "aborted");
+          }
+          streamBuffer += streamDecoder.decode(streamChunk.value, { stream: true });
+          var newlineAt;
+          while ((newlineAt = streamBuffer.indexOf("\n")) >= 0) {
+            var streamLine = streamBuffer.slice(0, newlineAt).trim();
+            streamBuffer = streamBuffer.slice(newlineAt + 1);
+            if (!streamLine) {
+              continue;
+            }
+            var streamEvent;
+            try {
+              streamEvent = JSON.parse(streamLine);
+            } catch (error) {
+              continue;
+            }
+            if (streamEvent.type === "cached" && streamEvent.payload) {
+              var cachedTriggers = Array.isArray(streamEvent.payload.triggers)
+                ? streamEvent.payload.triggers
+                : [];
+              appendStreamedTriggers(cachedTriggers);
+              if (streamEvent.payload.deepfake_analysis) {
+                renderForensics(streamEvent.payload.deepfake_analysis);
+              }
+              streamedDoneTotal = cachedTriggers.length;
+              sawStreamDone = true;
+            } else if (streamEvent.type === "meta") {
+              state.streamStatusText =
+                "Streaming scan: " + (streamEvent.total_parts || "?") +
+                " parts \u2014 checkpoints appear live (keep popup open)\u2026";
+            } else if (streamEvent.type === "part_ready") {
+              var partTriggers = Array.isArray(streamEvent.triggers) ? streamEvent.triggers : [];
+              appendStreamedTriggers(partTriggers);
+              setScanProgress(streamEvent.part, streamEvent.total_parts, streamedCount);
+              state.streamStatusText =
+                "Part " + streamEvent.part + "/" + (streamEvent.total_parts || "?") +
+                " armed (" + streamedCount + " checkpoints) \u2014 keep this popup open\u2026";
+            } else if (streamEvent.type === "forensics_ready") {
+              if (streamEvent.deepfake_analysis) {
+                renderForensics(streamEvent.deepfake_analysis);
+              }
+              if (streamEvent.deepfake_trigger) {
+                appendStreamedTriggers([streamEvent.deepfake_trigger]);
+              }
+            } else if (streamEvent.type === "done") {
+              streamedDoneTotal = Number(streamEvent.total_triggers);
+              sawStreamDone = true;
+            } else if (streamEvent.type === "error") {
+              throw new RequestError(String(streamEvent.detail || "Scan failed."), "stream_error");
+            }
+          }
+        }
+      } finally {
+        clearTimeout(streamTimer);
+      }
       if (seq !== state.actionSeq) {
         return;
       }
-      if (!timeline || !Array.isArray(timeline.triggers)) {
-        throw new RequestError("Backend returned an unexpected timeline.", "bad_response");
+      if (!sawStreamDone) {
+        throw new RequestError("Stream ended unexpectedly. Try Force Rescan.", "bad_response");
       }
-      renderForensics(timeline.deepfake_analysis);
-      renderVerdictReport(timeline);
-
+      var streamedFinalCount =
+        streamedDoneTotal !== null && Number.isFinite(Number(streamedDoneTotal))
+          ? Number(streamedDoneTotal)
+          : streamedCount;
       clearStatusTimers();
-      var count = timeline.triggers.length;
-      if (count <= 0) {
+      renderVerdictReport({
+        triggers: streamedTriggers,
+        deepfake_analysis: state.lastDeepfakeAnalysis
+      });
+      maybeFireLightning();
+      if (streamedFinalCount <= 0) {
         setStatus(
           "success",
-          "Scan complete · No flagged claims",
-          "No false or misleading claims were found in this video."
+          "Armed: 0 checkpoints ready",
+          "No checkable factual claims were found in this video, so playback will not be interrupted."
         );
       } else {
         setStatus(
           "success",
-          "Scan complete · " + count + " claim(s) checked",
-          "See the Final Conclusion & Sources below."
+          "Armed: " + streamedFinalCount + " checkpoints ready",
+          "Streamed live from this popup \u2014 close it and keep watching." +
+            (streamedFirstSec !== null ? " First checkpoint at " + formatTime(streamedFirstSec) + "." : "")
         );
       }
     } catch (error) {
@@ -1090,6 +1880,7 @@
       setStatus("error", "Scan failed", friendlyError(error));
       setForensicsPanel("FAILED", "—", "unknown", "—", "unknown", false);
     } finally {
+      clearStatusTimers();
       if (seq === state.actionSeq) {
         setBusy(false, null);
       }
@@ -1123,7 +1914,7 @@
         throw new RequestError("Demo timeline is malformed.", "bad_response");
       }
 
-      setStatus("loading", "Arming checkpoints...", "Attaching DoomCheck to the current video and cueing the demo.");
+      setStatus("loading", "Arming checkpoints...", "Attaching DoomFilter to the current video and cueing the demo.");
       var arm = await armTab(tabId, timeline, true);
       if (seq !== state.actionSeq) {
         return;
@@ -1131,6 +1922,7 @@
 
       renderForensics(timeline.deepfake_analysis);
       renderVerdictReport(timeline);
+      maybeFireLightning();
       var count = Number.isFinite(Number(arm.checkpoints)) ? Number(arm.checkpoints) : timeline.triggers.length;
       if (arm.videoFound) {
         setStatus(
@@ -1142,7 +1934,7 @@
         setStatus(
           "success",
           "Demo armed: " + count + " checkpoints ready",
-          "No video detected yet. Start a video on this page; DoomCheck attaches automatically and cues the demo."
+          "No video detected yet. Start a video on this page; DoomFilter attaches automatically and cues the demo."
         );
       }
     } catch (error) {
@@ -1225,41 +2017,83 @@
 
   async function loadSettings() {
     try {
-      var stored = await ext.storage.local.get({ autoPauseVoice: true });
+      var stored = await ext.storage.local.get({ autoPauseVoice: true, doomfilterApiKey: "" });
       applyToggleUI(stored.autoPauseVoice !== false);
+      state.apiKeyValue = typeof stored.doomfilterApiKey === "string" ? stored.doomfilterApiKey.trim() : "";
+      if (els.apiKeyInput) {
+        els.apiKeyInput.value = state.apiKeyValue;
+      }
     } catch (error) {
       applyToggleUI(true);
     }
   }
 
+  function persistApiKey(value) {
+    try {
+      var result = ext.storage.local.set({ doomfilterApiKey: value });
+      if (result && typeof result.catch === "function") {
+        result.catch(function () {});
+      }
+    } catch (error) {
+      /* The in-memory value still applies to this popup session. */
+    }
+  }
+
   function bindEvents() {
-    els.scanBtn.addEventListener("click", handleScanClick);
+    els.scanBtn.addEventListener("click", function () {
+      handleScanClick(false);
+    });
+    if (els.forceBtn) {
+      els.forceBtn.addEventListener("click", function () {
+        handleScanClick(true);
+      });
+    }
     els.demoBtn.addEventListener("click", handleDemoClick);
 
-    els.autoPauseToggle.addEventListener("change", function () {
-      var enabled = Boolean(els.autoPauseToggle.checked);
-      applyToggleUI(enabled);
-      updateSettingInStorage(enabled);
-    });
-
-    var floatBtn = document.getElementById("floatBtn");
-    if (floatBtn) {
-      floatBtn.addEventListener("click", async function () {
+    if (els.floatBtn) {
+      els.floatBtn.addEventListener("click", async function () {
+        if (!state.lastTimeline) {
+          setStatus("idle", "No scan yet", "Run a scan first, then pop the report out as a floating widget.");
+          return;
+        }
         if (!state.activeTab || !state.activeTab.id || !ext.scripting) {
+          setStatus("error", "Cannot float here", "Open a normal webpage tab to float DoomFilter.");
           return;
         }
         try {
           await ext.scripting.executeScript({
             target: { tabId: state.activeTab.id },
             func: mountDraggableDoomWidget,
-            args: [state.lastTimeline || { triggers: [], deepfake_analysis: {} }],
+            args: [state.lastTimeline]
           });
           window.close();
         } catch (err) {
-          setStatus("error", "Cannot float here", "Open a normal webpage tab to float DoomCheck.");
+          setStatus("error", "Cannot float here", "Open a normal webpage tab to float DoomFilter.");
         }
       });
     }
+
+    if (els.advancedToggle && els.advancedPanel) {
+      els.advancedToggle.addEventListener("click", function () {
+        var opening = !els.advancedPanel.classList.contains("is-open");
+        els.advancedPanel.classList.toggle("is-open", opening);
+        els.advancedPanel.hidden = !opening;
+        els.advancedToggle.setAttribute("aria-expanded", opening ? "true" : "false");
+      });
+    }
+
+    if (els.apiKeyInput) {
+      els.apiKeyInput.addEventListener("change", function () {
+        state.apiKeyValue = String(els.apiKeyInput.value || "").trim();
+        persistApiKey(state.apiKeyValue);
+      });
+    }
+
+    els.autoPauseToggle.addEventListener("change", function () {
+      var enabled = Boolean(els.autoPauseToggle.checked);
+      applyToggleUI(enabled);
+      updateSettingInStorage(enabled);
+    });
 
     if (ext.tabs && ext.tabs.onActivated) {
       ext.tabs.onActivated.addListener(function () {
@@ -1278,7 +2112,9 @@
     }
     if (ext.storage && ext.storage.onChanged) {
       ext.storage.onChanged.addListener(function (changes, areaName) {
-        if (areaName !== "local" || !changes) {
+        // Only the settings key below matters here; background heartbeat
+        // writes (_doomfilterHeartbeat) must stay silent in the popup.
+        if (areaName !== "local" || !changes || !changes.autoPauseVoice) {
           return;
         }
         if (Object.prototype.hasOwnProperty.call(changes, "autoPauseVoice")) {
@@ -1286,185 +2122,6 @@
         }
       });
     }
-  }
-
-  function mountDraggableDoomWidget(timeline) {
-    var old = document.getElementById("doomcheck-floating-widget");
-    if (old) old.remove();
-
-    var box = document.createElement("div");
-    box.id = "doomcheck-floating-widget";
-    Object.assign(box.style, {
-      position: "fixed",
-      top: "24px",
-      right: "24px",
-      width: "360px",
-      zIndex: "2147483647",
-      background: "#030504",
-      color: "#e8efe6",
-      border: "1px solid rgba(57, 255, 20, 0.48)",
-      borderRadius: "14px",
-      boxShadow: "0 0 32px rgba(57, 255, 20, 0.25), 0 18px 42px rgba(0, 0, 0, 0.75)",
-      fontFamily: "system-ui, -apple-system, sans-serif",
-      fontSize: "12.5px",
-      lineHeight: "1.45",
-      overflow: "visible",
-    });
-
-    // 2s Dr. Doom green lightning flash
-    var fx = document.createElement("div");
-    Object.assign(fx.style, {
-      position: "absolute",
-      inset: "0",
-      borderRadius: "14px",
-      pointerEvents: "none",
-      background: "radial-gradient(circle at 50% 35%, rgba(57, 255, 20, 0.34), rgba(3, 5, 4, 0.85) 75%)",
-      transition: "opacity 0.6s ease-out",
-      opacity: "1",
-      zIndex: "2",
-    });
-    box.appendChild(fx);
-    setTimeout(function () {
-      fx.style.opacity = "0";
-      setTimeout(function () { if (fx.parentNode) fx.remove(); }, 650);
-    }, 1400);
-
-    // Draggable header bar (Google-Meet-style portable handle)
-    var head = document.createElement("div");
-    Object.assign(head.style, {
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "space-between",
-      padding: "10px 14px",
-      background: "#070b07",
-      borderBottom: "1px solid rgba(57, 255, 20, 0.22)",
-      borderRadius: "14px 14px 0 0",
-      cursor: "move",
-      userSelect: "none",
-    });
-
-    var title = document.createElement("strong");
-    title.textContent = "DOOMCHECK · PORTABLE SHIELD (DRAG ME)";
-    title.style.color = "#39ff14";
-    title.style.fontSize = "11px";
-    title.style.letterSpacing = "0.08em";
-
-    var closeBtn = document.createElement("button");
-    closeBtn.textContent = "×";
-    Object.assign(closeBtn.style, {
-      background: "transparent",
-      border: "none",
-      color: "#8f9d8e",
-      fontSize: "18px",
-      cursor: "pointer",
-      lineHeight: "1",
-    });
-    closeBtn.onclick = function () { box.remove(); };
-
-    head.appendChild(title);
-    head.appendChild(closeBtn);
-    box.appendChild(head);
-
-    var body = document.createElement("div");
-    Object.assign(body.style, {
-      padding: "12px 14px",
-      display: "flex",
-      flexDirection: "column",
-      gap: "8px",
-    });
-
-    var triggers = (timeline && Array.isArray(timeline.triggers)) ? timeline.triggers : [];
-    var df = (timeline && timeline.deepfake_analysis) || {};
-    var dfStatus = String(df.status || "NOT RUN").toUpperCase();
-    var dfVerdict = String(df.verdict || "UNKNOWN").toUpperCase();
-    var scoreStr = (typeof df.deepfake_score === "number" && dfStatus === "COMPLETED")
-      ? Math.round(df.deepfake_score * 100) + "%"
-      : "—";
-
-    var dfRow = document.createElement("div");
-    dfRow.textContent = "Deepfake Forensics: " + dfVerdict + " (" + scoreStr + ")";
-    dfRow.style.color = "#b7ffb0";
-    dfRow.style.fontWeight = "600";
-    body.appendChild(dfRow);
-
-    if (!triggers.length) {
-      var none = document.createElement("div");
-      none.textContent = "No false or misleading claims flagged.";
-      none.style.color = "#8f9d8e";
-      body.appendChild(none);
-    } else {
-      triggers.forEach(function (t) {
-        var card = document.createElement("div");
-        Object.assign(card.style, {
-          padding: "8px 10px",
-          borderRadius: "8px",
-          background: "#070b07",
-          border: "1px solid rgba(57, 255, 20, 0.18)",
-        });
-        var tag = document.createElement("div");
-        tag.textContent = "[" + String(t.verdict || "INFO") + "] " + (t.headline || "");
-        tag.style.fontWeight = "700";
-        tag.style.color = (t.verdict === "VERIFIED") ? "#39ff14" : "#ff6b6b";
-        card.appendChild(tag);
-
-        if (t.explanation) {
-          var exp = document.createElement("div");
-          exp.textContent = t.explanation;
-          exp.style.color = "#e8efe6";
-          exp.style.marginTop = "3px";
-          card.appendChild(exp);
-        }
-        if (Array.isArray(t.sources) && t.sources.length && t.sources[0] && t.sources[0].url) {
-          var srcLink = document.createElement("a");
-          srcLink.href = t.sources[0].url;
-          srcLink.target = "_blank";
-          srcLink.rel = "noopener noreferrer";
-          srcLink.textContent = "SOURCE OF TRUTH: " + (t.sources[0].title || t.sources[0].url);
-          Object.assign(srcLink.style, {
-            display: "inline-block",
-            marginTop: "6px",
-            padding: "5px 8px",
-            borderRadius: "6px",
-            background: "rgba(57, 255, 20, 0.14)",
-            border: "1px solid rgba(57, 255, 20, 0.45)",
-            color: "#39ff14",
-            fontSize: "12.5px",
-            fontWeight: "700",
-            textDecoration: "none",
-          });
-          card.appendChild(srcLink);
-        }
-        body.appendChild(card);
-      });
-    }
-    box.appendChild(body);
-    document.body.appendChild(box);
-
-    // Drag anywhere on screen (left, right, top, bottom)
-    var dragging = false;
-    var offsetX = 0;
-    var offsetY = 0;
-    head.addEventListener("mousedown", function (e) {
-      if (e.target === closeBtn) return;
-      dragging = true;
-      var rect = box.getBoundingClientRect();
-      offsetX = e.clientX - rect.left;
-      offsetY = e.clientY - rect.top;
-      box.style.right = "auto";
-      box.style.bottom = "auto";
-      box.style.left = rect.left + "px";
-      box.style.top = rect.top + "px";
-    });
-    document.addEventListener("mousemove", function (e) {
-      if (!dragging) return;
-      var x = Math.max(8, Math.min(window.innerWidth - box.offsetWidth - 8, e.clientX - offsetX));
-      var y = Math.max(8, Math.min(window.innerHeight - 48, e.clientY - offsetY));
-      box.style.left = x + "px";
-      box.style.top = y + "px";
-    });
-    document.addEventListener("mouseup", function () {
-      dragging = false;
-    });
   }
 
   async function init() {
@@ -1477,7 +2134,26 @@
     applyToggleUI(true);
     bindEvents();
     loadSettings();
+    refreshHealthStatus();
     await refreshActiveTab();
+    // Reattach to a still-running (or just-completed) background scan for
+    // this tab so reopening the popup resumes live progress + report.
+    try {
+      var tab = state.activeTab;
+      var info = state.tabInfo;
+      if (tab && tab.id && info && info.scanSupported) {
+        var existingScan = await fetchBackgroundScanState(tab.id);
+        var scanUrl = canonicalizeScanUrl(tab.url);
+        if (existingScan && existingScan.url === scanUrl && isLiveBackgroundScan(existingScan)) {
+          attachToBackgroundScan(tab, existingScan);
+        } else if (existingScan && existingScan.url === scanUrl && existingScan.status === "complete") {
+          state.lightningFiredForScan = true; // don't flash for a scan finished before reopening
+          applyScanState(existingScan, ++state.actionSeq);
+        }
+      }
+    } catch (error) {
+      /* background resume is best-effort; manual scan still works */
+    }
   }
 
   if (document.readyState === "loading") {

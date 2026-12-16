@@ -69,7 +69,7 @@
 
   var VERDICT_LABELS = {
     OUT_OF_CONTEXT: "OUT OF CONTEXT",
-    FALSE: "FALSE / CAP",
+    FALSE: "CAP DETECTED",
     MISLEADING: "MISLEADING",
     VERIFIED: "VERIFIED"
   };
@@ -118,6 +118,10 @@
     timeline: null,
     triggers: [],
     triggeredIds: new Set(),
+    pendingTriggers: [],
+    pendingFireTimer: 0,
+    markerTrack: null,
+    markerTrackKind: null,
     armedLocationKey: null,
     pendingDemoCue: false,
     video: null,
@@ -130,6 +134,11 @@
     overlayMuteButton: null,
     overlayResumeButton: null,
     overlayRafId: 0,
+    overlayKeydownAttached: false,
+    overlayKeyupAttached: false,
+    overlayKeyupTimer: 0,
+    ignoreNextKeyup: false,
+    markerTooltip: null,
     speechUtterance: null,
     discoveryTimer: 0,
     discoveryIntervalId: 0,
@@ -330,10 +339,40 @@
   }
 
   // -------------------------------------------------------------------------
-  // Sticker rendering (inline SVG imported via DOMParser, no innerHTML)
+  // Sticker rendering: bundled die-cut PNG first (assets/stickers/*.png via
+  // chrome.runtime.getURL), inline SVG fallback via DOMParser, text last.
+  // No innerHTML anywhere. Replacing a PNG file with the same filename is a
+  // zero-code-change art swap.
   // -------------------------------------------------------------------------
 
   function buildStickerNode(stickerKey) {
+    var catalog = root.DoomFilterStickers;
+    var pngFile = null;
+    try {
+      if (catalog && typeof catalog.fileFor === "function") {
+        pngFile = catalog.fileFor(stickerKey);
+      }
+    } catch (error) {
+      pngFile = null;
+    }
+    var runtime = ext && ext.runtime;
+    if (pngFile && runtime && typeof runtime.getURL === "function") {
+      var img = document.createElement("img");
+      img.className = "doomfilter-sticker doomfilter-sticker-png";
+      img.alt = STICKER_FALLBACK_LABELS[stickerKey] || "DOOMFILTER";
+      img.src = runtime.getURL("assets/stickers/" + pngFile);
+      img.addEventListener("error", function () {
+        var fallbackNode = buildStickerSvgNode(stickerKey);
+        if (img.parentNode) {
+          img.parentNode.replaceChild(fallbackNode, img);
+        }
+      });
+      return img;
+    }
+    return buildStickerSvgNode(stickerKey);
+  }
+
+  function buildStickerSvgNode(stickerKey) {
     var catalog = root.DoomFilterStickers;
     if (catalog && typeof catalog.get === "function") {
       var svgText = "";
@@ -406,15 +445,107 @@
   }
 
   function handleFullscreenChange() {
-    if (!state.overlayHost) {
-      return;
-    }
     var fs = getFullscreenElement();
     if (fs && fs === state.video) {
       exitFullscreenSafely();
       return;
     }
+    rebuildMarkers();
+    if (!state.overlayHost) {
+      return;
+    }
     updateOverlayPosition();
+  }
+
+  function getPlayerContainer(video) {
+    if (!video) {
+      return null;
+    }
+    var fs = getFullscreenElement();
+    if (fs && fs !== video) {
+      return fs;
+    }
+    try {
+      if (typeof video.closest === "function") {
+        var known = video.closest("#movie_player") || video.closest(".html5-video-player");
+        if (known) {
+          return known;
+        }
+      }
+    } catch (error) {
+      /* fall through to the rect-matching ancestor search */
+    }
+    var rect = null;
+    try { rect = video.getBoundingClientRect(); } catch (error) { return null; }
+    var el = video.parentElement || null;
+    var depth = 0;
+    while (el && depth < 5) {
+      try {
+        var r = el.getBoundingClientRect();
+        if (r.width >= rect.width * 0.98 && r.height >= rect.height * 0.98 &&
+            Math.abs(r.left - rect.left) < 4 && Math.abs(r.top - rect.top) < 4) {
+          return el;
+        }
+      } catch (error) {
+        return null;
+      }
+      el = el.parentElement || null;
+      depth += 1;
+    }
+    return null;
+  }
+
+  // Popover top-layer promotion for fullscreen: moving a node auto-closes
+  // any open popover, so ensureHostPopover must run AFTER the host has been
+  // appended into the fullscreen element (called from updateOverlayPosition
+  // right after reparenting, and on every tick while in fullscreen).
+  function popoverSupported(host) {
+    return Boolean(
+      host &&
+      typeof host.showPopover === "function" &&
+      typeof host.hidePopover === "function"
+    );
+  }
+
+  function hostPopoverIsOpen(host) {
+    try {
+      return Boolean(host && typeof host.matches === "function" && host.matches(":popover-open"));
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function ensureHostPopover(host) {
+    if (!popoverSupported(host)) {
+      return false;
+    }
+    try {
+      host.setAttribute("popover", "manual");
+      if (!hostPopoverIsOpen(host)) {
+        host.showPopover();
+      }
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function releaseHostPopover(host) {
+    if (!host || typeof host.getAttribute !== "function" || !host.getAttribute("popover")) {
+      return;
+    }
+    try {
+      if (popoverSupported(host) && hostPopoverIsOpen(host)) {
+        host.hidePopover();
+      }
+    } catch (error) {
+      /* ignore */
+    }
+    try {
+      host.removeAttribute("popover");
+    } catch (error) {
+      /* ignore */
+    }
   }
 
   function updateOverlayPosition() {
@@ -430,7 +561,12 @@
 
     var fs = getFullscreenElement();
     var fsIsMount = Boolean(fs && fs !== video && fs.nodeType === 1 && typeof fs.appendChild === "function");
-    var mount = fsIsMount ? fs : getNormalMount();
+    var containerMountEl = null;
+    if (!fsIsMount) {
+      try { containerMountEl = getPlayerContainer(video); } catch (error) { containerMountEl = null; }
+    }
+    var containerIsMount = Boolean(containerMountEl && containerMountEl !== video && containerMountEl.nodeType === 1 && typeof containerMountEl.appendChild === "function");
+    var mount = fsIsMount ? fs : containerIsMount ? containerMountEl : getNormalMount();
     if (!mount) {
       return;
     }
@@ -442,15 +578,27 @@
       }
     }
 
+    // Fullscreen promotion runs AFTER any reparenting above (moving the node
+    // auto-closes popovers): re-open into the top layer inside fsEl so the
+    // HUD renders above the fullscreen video and YouTube's controls.
+    var popoverActive = false;
+    if (fsIsMount) {
+      host.classList.add("doomfilter-overlay-host--fullscreen");
+      popoverActive = ensureHostPopover(host);
+    } else {
+      host.classList.remove("doomfilter-overlay-host--fullscreen");
+      releaseHostPopover(host);
+    }
+
     var rect = video.getBoundingClientRect();
     var width = 0;
     var height = 0;
 
-    if (fsIsMount) {
-      // Inside a fullscreen container, absolute coordinates follow the container's
+    if (fsIsMount || containerIsMount) {
+      // Inside a fullscreen/player container, absolute coordinates follow the container's
       // own coordinate system even if it is transformed. Fixed children of a
       // transformed fullscreen element would otherwise be offset.
-      var mountRect = fs.getBoundingClientRect();
+      var mountRect = (fsIsMount ? fs : containerMountEl).getBoundingClientRect();
       var fx1 = Math.max(rect.left, mountRect.left);
       var fy1 = Math.max(rect.top, mountRect.top);
       var fx2 = Math.min(rect.right, mountRect.right);
@@ -461,12 +609,28 @@
         host.style.visibility = "hidden";
         return;
       }
-      host.style.setProperty("position", "absolute", "important");
-      host.style.setProperty("left", (fx1 - mountRect.left) + "px", "important");
-      host.style.setProperty("top", (fy1 - mountRect.top) + "px", "important");
-      host.style.setProperty("width", width + "px", "important");
-      host.style.setProperty("height", height + "px", "important");
-      host.style.visibility = "visible";
+      if (popoverActive) {
+        // Fullscreen CSS owns geometry (fixed inset-0 host); drop the
+        // player-relative inline geometry so it cannot fight the stylesheet.
+        try {
+          if (typeof host.style.removeProperty === "function") {
+            host.style.removeProperty("left");
+            host.style.removeProperty("top");
+            host.style.removeProperty("width");
+            host.style.removeProperty("height");
+          }
+        } catch (error) {
+          /* ignore */
+        }
+        host.style.visibility = "visible";
+      } else {
+        host.style.setProperty("position", "absolute", "important");
+        host.style.setProperty("left", (fx1 - mountRect.left) + "px", "important");
+        host.style.setProperty("top", (fy1 - mountRect.top) + "px", "important");
+        host.style.setProperty("width", width + "px", "important");
+        host.style.setProperty("height", height + "px", "important");
+        host.style.visibility = "visible";
+      }
     } else {
       var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
       var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
@@ -488,6 +652,7 @@
       host.style.visibility = "visible";
     }
 
+    host.classList.toggle("doomfilter-host-absolute", Boolean(fsIsMount || containerIsMount));
     host.classList.toggle("doomfilter-compact", width < 640 || height < 500);
     host.classList.toggle("doomfilter-narrow", width < 520);
   }
@@ -519,6 +684,7 @@
     var opts = options || {};
     var wasActive = Boolean(state.overlayTrigger);
     state.overlayTrigger = null;
+    detachOverlayKeyboard();
 
     if (state.overlayRafId) {
       try {
@@ -529,6 +695,7 @@
       state.overlayRafId = 0;
     }
     if (state.overlayHost) {
+      releaseHostPopover(state.overlayHost);
       try {
         state.overlayHost.remove();
       } catch (error) {
@@ -557,13 +724,166 @@
         }
       }
     }
+
+    // A same-window trigger queued behind the card we just dismissed fires
+    // cleanly ~2s after Resume (see fireTrigger/fireNextPendingTrigger).
+    if (opts.resume && state.pendingTriggers.length) {
+      schedulePendingFire();
+    }
+  }
+
+  function clearPendingTriggers() {
+    state.pendingTriggers = [];
+    if (state.pendingFireTimer) {
+      window.clearTimeout(state.pendingFireTimer);
+      state.pendingFireTimer = 0;
+    }
+  }
+
+  function schedulePendingFire() {
+    if (state.pendingFireTimer || !state.pendingTriggers.length) {
+      return;
+    }
+    state.pendingFireTimer = window.setTimeout(function () {
+      state.pendingFireTimer = 0;
+      fireNextPendingTrigger();
+    }, 2000);
+  }
+
+  function fireNextPendingTrigger() {
+    if (!state.pendingTriggers.length || state.overlayTrigger || !state.enabled) {
+      return;
+    }
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      clearPendingTriggers();
+      return;
+    }
+    var next = state.pendingTriggers[0];
+    var now = Number(video.currentTime);
+    // Playback was scrubbed far past the queued checkpoint while waiting:
+    // drop it (scrubbing back before it re-arms it via the normal path).
+    if (Number.isFinite(now) && now > next.trigger_sec + 30) {
+      state.pendingTriggers.shift();
+      if (state.pendingTriggers.length) {
+        schedulePendingFire();
+      }
+      return;
+    }
+    state.pendingTriggers.shift();
+    fireTrigger(next, video);
   }
 
   function resumeFromOverlay() {
     closeOverlay({ resume: true, stopSpeech: true });
   }
 
+  // Space/Escape resume while the HUD is open. Capture phase + stopImmediate-
+  // Propagation wins over YouTube's own space play/pause handler; the matching
+  // keyup is swallowed right after resuming so the player cannot double-toggle.
+  function isSpaceKey(event) {
+    return Boolean(event) && (event.key === " " || event.key === "Spacebar");
+  }
+
+  function stopOverlayKey(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (typeof event.stopImmediatePropagation === "function") {
+      event.stopImmediatePropagation();
+    }
+  }
+
+  function isEditableKeyTarget(target) {
+    if (!target) {
+      return false;
+    }
+    var tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target.isContentEditable);
+  }
+
+  function onOverlayKeydown(event) {
+    if (!state.overlayTrigger || isEditableKeyTarget(event.target)) {
+      return;
+    }
+    if (isSpaceKey(event)) {
+      if (event.repeat) {
+        stopOverlayKey(event);
+        return;
+      }
+      stopOverlayKey(event);
+      state.ignoreNextKeyup = true;
+      resumeFromOverlay();
+    } else if (event.key === "Escape") {
+      stopOverlayKey(event);
+      resumeFromOverlay();
+    }
+  }
+
+  function onOverlayKeyup(event) {
+    if (state.ignoreNextKeyup && isSpaceKey(event)) {
+      state.ignoreNextKeyup = false;
+      stopOverlayKey(event);
+      detachOverlayKeyup();
+    }
+  }
+
+  function attachOverlayKeyboard() {
+    try {
+      if (!state.overlayKeydownAttached && typeof document.addEventListener === "function") {
+        document.addEventListener("keydown", onOverlayKeydown, true);
+        state.overlayKeydownAttached = true;
+      }
+      if (!state.overlayKeyupAttached && typeof document.addEventListener === "function") {
+        document.addEventListener("keyup", onOverlayKeyup, true);
+        state.overlayKeyupAttached = true;
+      }
+    } catch (error) {
+      /* Keyboard resume is a convenience; buttons still work without it. */
+    }
+  }
+
+  function detachOverlayKeyup() {
+    if (state.overlayKeyupAttached && typeof document.removeEventListener === "function") {
+      try {
+        document.removeEventListener("keyup", onOverlayKeyup, true);
+      } catch (error) {
+        /* ignore */
+      }
+    }
+    state.overlayKeyupAttached = false;
+    if (state.overlayKeyupTimer) {
+      window.clearTimeout(state.overlayKeyupTimer);
+      state.overlayKeyupTimer = 0;
+    }
+  }
+
+  function detachOverlayKeyboard() {
+    if (state.overlayKeydownAttached && typeof document.removeEventListener === "function") {
+      try {
+        document.removeEventListener("keydown", onOverlayKeydown, true);
+      } catch (error) {
+        /* ignore */
+      }
+    }
+    state.overlayKeydownAttached = false;
+    if (state.ignoreNextKeyup) {
+      // Keep swallowing the pending Space keyup briefly so YouTube's handler
+      // does not see it and re-pause right after we resumed playback.
+      if (state.overlayKeyupTimer) {
+        window.clearTimeout(state.overlayKeyupTimer);
+      }
+      state.overlayKeyupTimer = window.setTimeout(function () {
+        state.ignoreNextKeyup = false;
+        state.overlayKeyupTimer = 0;
+        detachOverlayKeyup();
+      }, 1000);
+    } else {
+      detachOverlayKeyup();
+    }
+  }
+
   function showOverlay(trigger) {
+    detachOverlayKeyboard();
     if (state.overlayHost) {
       if (state.overlayRafId) {
         cancelAnimationFrame(state.overlayRafId);
@@ -581,87 +901,67 @@
     host.setAttribute("data-doomfilter", "overlay");
     host.setAttribute("role", "presentation");
 
+    var theme = trigger.verdict === "VERIFIED" ? "verified" : "danger";
+    // Tint inherited CSS accent vars (lightning FX below) from the host.
+    // Clear any stale theme class first so VERIFIED <-> danger switches
+    // always tint accurately.
+    host.classList.remove("doomfilter-theme-danger", "doomfilter-theme-verified");
+    host.classList.add("doomfilter-theme-" + theme);
+
+    // Brief verdict-tinted lightning flash behind the Corner HUD card.
     var fx = document.createElement("div");
     fx.className = "doomcheck-lightning-fx";
+    fx.setAttribute("aria-hidden", "true");
     host.appendChild(fx);
     window.setTimeout(function () {
-      if (fx.parentNode) fx.parentNode.removeChild(fx);
+      try { fx.remove(); } catch (error) { /* already detached */ }
     }, 2000);
-
-    var theme = trigger.verdict === "VERIFIED" ? "verified" : "danger";
     var card = document.createElement("div");
     card.className = "doomfilter-card doomfilter-theme-" + theme;
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "false");
-    card.setAttribute(
-      "aria-label",
-      "DoomCheck fact check: " + (VERDICT_LABELS[trigger.verdict] || trigger.verdict)
-    );
+    var pillLabel = trigger.kind === "deepfake"
+      ? "DEEPFAKE RISK"
+      : (VERDICT_LABELS[trigger.verdict] || trigger.verdict);
+    card.setAttribute("aria-label", "DoomFilter fact check: " + pillLabel);
     card.tabIndex = -1;
 
-    // Header: sticker badge + verdict pill + checkpoint timestamp.
-    var top = createEl("div", "doomfilter-top");
+    // Pop-out die-cut PNG sticker overlapping the card's top-left corner.
     var stickerWrap = createEl("div", "doomfilter-sticker-wrap");
     stickerWrap.appendChild(buildStickerNode(trigger.sticker));
-    top.appendChild(stickerWrap);
+    card.appendChild(stickerWrap);
 
-    var verdictCol = createEl("div", "doomfilter-verdict-col");
-    verdictCol.appendChild(
-      createEl("span", "doomfilter-verdict-pill", VERDICT_LABELS[trigger.verdict] || trigger.verdict)
-    );
-    verdictCol.appendChild(createEl("span", "doomfilter-checkpoint", "CHECKPOINT " + formatTime(trigger.trigger_sec)));
-    top.appendChild(verdictCol);
+    // Header strip: verdict pill + timestamp badge + dismiss.
+    var top = createEl("div", "doomfilter-top");
+    top.appendChild(createEl("span", "doomfilter-verdict-pill", pillLabel));
+    top.appendChild(createEl("span", "doomfilter-checkpoint", formatTime(trigger.trigger_sec)));
+    var dismissButton = document.createElement("button");
+    dismissButton.type = "button";
+    dismissButton.className = "doomfilter-dismiss";
+    dismissButton.textContent = "\u00d7";
+    dismissButton.setAttribute("aria-label", "Dismiss and resume video");
+    dismissButton.title = "Dismiss";
+    dismissButton.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      resumeFromOverlay();
+    });
+    top.appendChild(dismissButton);
     card.appendChild(top);
 
-    // Headline.
+    // Headline (one punchy line).
     card.appendChild(createEl("h2", "doomfilter-headline", trigger.headline || "Fact Check"));
 
-    // Claim quote.
+    // Claim quote: compact italic with a thin left accent bar.
     if (trigger.claim) {
       var claimBox = createEl("div", "doomfilter-claim-box");
-      claimBox.appendChild(createEl("span", "doomfilter-label", "THE CLAIM"));
       claimBox.appendChild(createEl("p", "doomfilter-claim", "\u201C" + trigger.claim + "\u201D"));
       card.appendChild(claimBox);
     }
 
-    // Explanation.
+    // Explanation (1-2 razor-sharp sentences from the backend).
     if (trigger.explanation) {
       card.appendChild(createEl("p", "doomfilter-explanation", trigger.explanation));
-    }
-
-    // Clickable live sources.
-    if (trigger.sources && trigger.sources.length) {
-      var sourcesSection = createEl("div", "doomfilter-sources");
-      sourcesSection.appendChild(createEl("span", "doomfilter-label", "SOURCES"));
-      var list = document.createElement("ul");
-      list.className = "doomfilter-source-list";
-      trigger.sources.forEach(function (source) {
-        var url = safeHttpUrl(source && source.url);
-        if (!url) {
-          return;
-        }
-        var item = document.createElement("li");
-        item.className = "doomfilter-source-item";
-
-        var link = document.createElement("a");
-        link.className = "doomfilter-source";
-        link.href = url;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.title = url;
-        link.appendChild(createEl("span", "doomfilter-source-title", cleanText(source.title, 140) || hostnameFor(url)));
-
-        var arrow = createEl("span", "doomfilter-source-arrow", "\u2197");
-        arrow.setAttribute("aria-hidden", "true");
-        link.appendChild(arrow);
-
-        item.appendChild(link);
-        list.appendChild(item);
-      });
-      if (list.childNodes.length > 0) {
-        sourcesSection.appendChild(list);
-        card.appendChild(sourcesSection);
-      }
     }
 
     // Deepfake / lip-sync forensics badge (only on forensics triggers).
@@ -709,13 +1009,45 @@
       card.appendChild(telemetry);
     }
 
-    // Actions: Resume Video + Mute Voice.
+    // Clickable live sources: compact pills (domain badge + short title), max 2.
+    if (trigger.sources && trigger.sources.length) {
+      var sourcesSection = createEl("div", "doomfilter-sources");
+      var list = createEl("div", "doomfilter-source-list");
+      trigger.sources.forEach(function (source) {
+        if (list.childNodes.length >= 2) {
+          return;
+        }
+        var url = safeHttpUrl(source && source.url);
+        if (!url) {
+          return;
+        }
+        var link = document.createElement("a");
+        link.className = "doomfilter-source";
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.title = url;
+        var domain = hostnameFor(url).replace(/^www\./, "").toUpperCase();
+        link.appendChild(createEl("span", "doomfilter-source-domain", domain));
+        link.appendChild(createEl("span", "doomfilter-source-title", cleanText(source.title, 140) || domain));
+        list.appendChild(link);
+      });
+      if (list.childNodes.length > 0) {
+        sourcesSection.appendChild(list);
+        card.appendChild(sourcesSection);
+      }
+    }
+
+    // Actions: Resume (+ Space hint) + Mute Voice toggle.
     var actions = createEl("div", "doomfilter-actions");
 
     var resumeButton = document.createElement("button");
     resumeButton.type = "button";
     resumeButton.className = "doomfilter-btn doomfilter-btn-resume";
-    resumeButton.textContent = "Resume Video";
+    resumeButton.textContent = "Resume";
+    var kbdHint = createEl("span", "doomfilter-kbd", "Space");
+    kbdHint.setAttribute("aria-hidden", "true");
+    resumeButton.appendChild(kbdHint);
     resumeButton.addEventListener("click", function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -755,6 +1087,7 @@
     state.overlayResumeButton = resumeButton;
     state.overlayMuteButton = muteButton;
     updateMuteButtonLabel();
+    attachOverlayKeyboard();
 
     updateOverlayPosition();
     if (!state.overlayHost) {
@@ -1214,6 +1547,18 @@
       }
     }
 
+    // Queued same-window triggers ahead of the new position leave the queue
+    // and re-arm naturally through maybeTrigger when playback reaches them.
+    if (state.pendingTriggers.length) {
+      state.pendingTriggers = state.pendingTriggers.filter(function (pending) {
+        return pending.trigger_sec <= now;
+      });
+      if (!state.pendingTriggers.length && state.pendingFireTimer) {
+        window.clearTimeout(state.pendingFireTimer);
+        state.pendingFireTimer = 0;
+      }
+    }
+
     // If the open card belongs to a checkpoint that is now ahead of playback,
     // dismiss it without resuming; the user rewound on purpose.
     var active = state.overlayTrigger;
@@ -1315,6 +1660,14 @@
       if (state.triggeredIds.has(trigger.id)) {
         continue;
       }
+      // Same-window triggers queued behind an open card are deferred until
+      // ~2s after Resume (fireNextPendingTrigger), not fired inline here.
+      var isPending = state.pendingTriggers.some(function (pending) {
+        return pending.id === trigger.id;
+      });
+      if (isPending) {
+        continue;
+      }
       if (now + TRIGGER_TOLERANCE < trigger.trigger_sec) {
         break;
       }
@@ -1332,12 +1685,22 @@
       return;
     }
     state.triggeredIds.add(trigger.id);
-    // Same-instant checkpoints (e.g. a fact-check trigger plus the injected
-    // deepfake trigger for the same sampled window) pause once per cluster;
-    // scrubbing backward before them resets the whole cluster as usual.
+    // Same-window checkpoints (e.g. a fact-check trigger plus the injected
+    // deepfake trigger for the same sampled window): the highest-priority
+    // one (triggers are sorted deepfake-first) fires now; the rest are
+    // QUEUED, not marked fired, and fire ~2s after the user resumes.
     state.triggers.forEach(function (other) {
-      if (other !== trigger && Math.abs(other.trigger_sec - trigger.trigger_sec) <= TRIGGER_WINDOW_SEC) {
-        state.triggeredIds.add(other.id);
+      if (
+        other !== trigger &&
+        !state.triggeredIds.has(other.id) &&
+        Math.abs(other.trigger_sec - trigger.trigger_sec) <= TRIGGER_WINDOW_SEC
+      ) {
+        var alreadyPending = state.pendingTriggers.some(function (pending) {
+          return pending.id === other.id;
+        });
+        if (!alreadyPending) {
+          state.pendingTriggers.push(other);
+        }
       }
     });
 
@@ -1375,6 +1738,216 @@
   // Video attachment + demo cueing
   // -------------------------------------------------------------------------
 
+  function clearMarkers() {
+    if (state.markerTooltip) {
+      try { state.markerTooltip.remove(); } catch (error) { /* ignore */ }
+      state.markerTooltip = null;
+    }
+    if (state.markerTrack) {
+      try { state.markerTrack.remove(); } catch (error) { /* ignore */ }
+      state.markerTrack = null;
+      state.markerTrackKind = null;
+    }
+  }
+
+  // One shared floating tooltip for all markers, appended to the marker
+  // track's parent (never inside a .ytp-progress-bar button, where YouTube
+  // clips overflow) and positioned from live rects on hover/focus.
+  function ensureMarkerTooltip() {
+    var track = state.markerTrack;
+    if (!track || !track.parentNode) {
+      return null;
+    }
+    if (state.markerTooltip && state.markerTooltip.isConnected && state.markerTooltip.parentNode === track.parentNode) {
+      return state.markerTooltip;
+    }
+    var tip = document.createElement("div");
+    tip.className = "doomfilter-marker-tooltip";
+    tip.setAttribute("aria-hidden", "true");
+    track.parentNode.appendChild(tip);
+    state.markerTooltip = tip;
+    return tip;
+  }
+
+  function showMarkerTooltip(marker, label) {
+    try {
+      var tip = ensureMarkerTooltip();
+      if (!tip) {
+        return;
+      }
+      tip.textContent = label;
+      var rect = marker.getBoundingClientRect();
+      var parent = tip.offsetParent || tip.parentNode;
+      if (!rect || !parent || typeof parent.getBoundingClientRect !== "function") {
+        return;
+      }
+      var parentRect = parent.getBoundingClientRect();
+      var x = rect.left - parentRect.left + rect.width / 2;
+      var y = rect.top - parentRect.top - 10;
+      var maxX = Math.max(80, parentRect.width - 80);
+      x = Math.min(Math.max(x, 60), maxX);
+      tip.style.left = x + "px";
+      tip.style.top = y + "px";
+      tip.classList.add("doomfilter-marker-tooltip-visible");
+    } catch (error) {
+      /* Native title fallback remains available. */
+    }
+  }
+
+  function hideMarkerTooltip() {
+    if (state.markerTooltip) {
+      state.markerTooltip.classList.remove("doomfilter-marker-tooltip-visible");
+    }
+  }
+
+  function handleMarkersDirty() {
+    rebuildMarkers();
+  }
+
+  function updateMarkersPosition() {
+    var track = state.markerTrack;
+    if (!track || state.markerTrackKind !== "strip") {
+      return;
+    }
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      return;
+    }
+    var rect = video.getBoundingClientRect();
+    track.style.left = Math.max(0, rect.left) + "px";
+    track.style.top = Math.max(0, rect.bottom - 16) + "px";
+    track.style.width = Math.max(0, rect.width) + "px";
+  }
+
+  function rebuildMarkers() {
+    clearMarkers();
+    var video = state.video;
+    if (!video || !video.isConnected || !state.triggers.length) {
+      return;
+    }
+    var duration = Number(video.duration);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      return;
+    }
+    var track = document.createElement("div");
+    track.className = "doomfilter-marker-track";
+    track.setAttribute("data-doomfilter", "marker-track");
+    var ytBar = null;
+    try {
+      ytBar = document.querySelector(".ytp-progress-bar") || document.querySelector(".ytp-progress-container");
+    } catch (error) {
+      ytBar = null;
+    }
+    if (ytBar && ytBar.parentElement) {
+      ytBar.parentElement.appendChild(track);
+      state.markerTrackKind = "youtube";
+    } else {
+      var mount = null;
+      try { mount = getPlayerContainer(video) || getNormalMount(); } catch (error) { mount = getNormalMount(); }
+      if (!mount) {
+        return;
+      }
+      try {
+        mount.appendChild(track);
+      } catch (error) {
+        return;
+      }
+      track.classList.add("doomfilter-marker-strip");
+      state.markerTrackKind = "strip";
+    }
+    state.markerTrack = track;
+    state.triggers.forEach(function (trigger) {
+      var marker = document.createElement("button");
+      marker.type = "button";
+      marker.className = "doomfilter-marker " +
+        (trigger.verdict === "VERIFIED" ? "doomfilter-marker-verified" : "doomfilter-marker-risk");
+      marker.style.left = ((Number(trigger.trigger_sec) / duration) * 100) + "%";
+      var verdictLabel = trigger.kind === "deepfake"
+        ? "DEEPFAKE RISK"
+        : (VERDICT_LABELS[trigger.verdict] || trigger.verdict);
+      var label = formatTime(trigger.trigger_sec) + " \u00b7 " +
+        verdictLabel +
+        (trigger.headline ? " \u2014 " + trigger.headline : "");
+      marker.title = label;
+      marker.setAttribute("aria-label", label);
+      marker.setAttribute("data-trigger-id", trigger.id);
+      marker.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        openCheckpointFromMarker(trigger);
+      });
+      marker.addEventListener("mouseenter", function () {
+        showMarkerTooltip(marker, label);
+      });
+      marker.addEventListener("mouseleave", hideMarkerTooltip);
+      marker.addEventListener("focus", function () {
+        showMarkerTooltip(marker, label);
+      });
+      marker.addEventListener("blur", hideMarkerTooltip);
+      track.appendChild(marker);
+    });
+    updateMarkersPosition();
+  }
+
+  function openCheckpointFromMarker(trigger) {
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      return;
+    }
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    }
+    try {
+      video.pause();
+    } catch (error) { /* ignore */ }
+    var seekTo = Math.max(0, Number(trigger.trigger_sec) - 0.3);
+    try {
+      video.currentTime = seekTo;
+    } catch (error) { /* ignore */ }
+    state.lastTime = seekTo;
+    state.seekOrigin = null;
+    fireTrigger(trigger, video);
+  }
+
+  function appendTriggers(rawTriggers) {
+    var clean;
+    try {
+      clean = sanitizeTimeline({ triggers: Array.isArray(rawTriggers) ? rawTriggers : [] });
+    } catch (error) {
+      return { appended: 0, checkpoints: state.triggers.length };
+    }
+    if (!state.timeline) {
+      state.timeline = { url: "", deepfake_status: "SKIPPED", deepfake_analysis: null, triggers: [] };
+    }
+    if (!state.armedLocationKey) {
+      state.armedLocationKey = currentLocationKey();
+    }
+    var byId = {};
+    state.triggers.forEach(function (existing) { byId[existing.id] = existing; });
+    var appended = 0;
+    clean.triggers.forEach(function (trigger) {
+      if (!Object.prototype.hasOwnProperty.call(byId, trigger.id)) {
+        appended += 1;
+      }
+      byId[trigger.id] = trigger;
+      state.triggeredIds.delete(trigger.id);
+    });
+    var merged = Object.keys(byId).map(function (id) { return byId[id]; });
+    merged.sort(function (left, right) {
+      var diff = left.trigger_sec - right.trigger_sec;
+      if (Math.abs(diff) > 0.000001) {
+        return diff;
+      }
+      var leftRank = left.kind === "deepfake" ? 0 : 1;
+      var rightRank = right.kind === "deepfake" ? 0 : 1;
+      return leftRank - rightRank;
+    });
+    state.triggers = merged;
+    state.timeline.triggers = merged;
+    rebuildMarkers();
+    return { appended: appended, checkpoints: merged.length };
+  }
+
   function getVideoHandlers() {
     if (!state.boundVideoHandlers) {
       state.boundVideoHandlers = {
@@ -1382,7 +1955,9 @@
         seeking: handleVideoSeeking,
         seeked: handleVideoSeeked,
         emptied: handleEmptied,
-        play: handlePlayWhileOverlay
+        play: handlePlayWhileOverlay,
+        loadedmetadata: handleMarkersDirty,
+        durationchange: handleMarkersDirty
       };
     }
     return state.boundVideoHandlers;
@@ -1395,6 +1970,8 @@
     video.addEventListener("seeked", handlers.seeked);
     video.addEventListener("emptied", handlers.emptied);
     video.addEventListener("play", handlers.play);
+    video.addEventListener("loadedmetadata", handlers.loadedmetadata);
+    video.addEventListener("durationchange", handlers.durationchange);
   }
 
   function detachVideo(video) {
@@ -1407,6 +1984,8 @@
     video.removeEventListener("seeked", handlers.seeked);
     video.removeEventListener("emptied", handlers.emptied);
     video.removeEventListener("play", handlers.play);
+    video.removeEventListener("loadedmetadata", handlers.loadedmetadata);
+    video.removeEventListener("durationchange", handlers.durationchange);
   }
 
   function cueDemoPlayback(video) {
@@ -1499,6 +2078,7 @@
     }
 
     detachVideo(state.video);
+    clearPendingTriggers();
     if (state.overlayTrigger) {
       closeOverlay({ resume: false, stopSpeech: true });
     }
@@ -1508,6 +2088,7 @@
 
     if (next) {
       attachVideo(next);
+      rebuildMarkers();
       var current = Number(next.currentTime);
       state.lastTime = Number.isFinite(current) ? current : 0;
       if (state.pendingDemoCue) {
@@ -1522,6 +2103,8 @@
     state.timeline = null;
     state.triggers = [];
     state.triggeredIds.clear();
+    clearPendingTriggers();
+    clearMarkers();
     state.pendingDemoCue = false;
     state.armedLocationKey = null;
     state.seekOrigin = null;
@@ -1655,6 +2238,10 @@
       }
 
       var kind = item.kind === "deepfake" ? "deepfake" : "factcheck";
+      // TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
+      if (kind === "deepfake") {
+        return;
+      }
       var rawDeepfakeScore = item.deepfake_score;
       var deepfakeScore =
         rawDeepfakeScore !== null && typeof rawDeepfakeScore !== "undefined" && Number.isFinite(Number(rawDeepfakeScore))
@@ -1716,6 +2303,7 @@
     state.timeline = clean;
     state.triggers = clean.triggers;
     state.triggeredIds.clear();
+    clearPendingTriggers();
     state.seekOrigin = null;
     state.armedLocationKey = currentLocationKey();
     state.pendingDemoCue = demo && clean.triggers.length > 0;
@@ -1733,6 +2321,8 @@
     } else if (state.video) {
       setActiveVideo(null);
     }
+
+    rebuildMarkers();
 
     return {
       armed: true,
@@ -1759,6 +2349,9 @@
     var video = state.video;
     if (video && !video.paused && !video.seeking) {
       maybeTrigger(Number(video.currentTime), video);
+    }
+    if (!state.overlayTrigger && state.pendingTriggers.length) {
+      schedulePendingFire();
     }
   }
 
@@ -1832,6 +2425,19 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_APPEND_TRIGGERS") {
+        try {
+          if (message.deepfake_analysis && state.timeline) {
+            state.timeline.deepfake_analysis = message.deepfake_analysis;
+          }
+          var appendResult = appendTriggers(message.triggers);
+          sendResponse(Object.assign({ ok: true }, appendResult));
+        } catch (error) {
+          sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+        }
+        return false;
+      }
+
       if (message.type === "DOOMFILTER_GET_LIVE_CAPTIONS") {
         try {
           sendResponse({ ok: true, segments: getLiveCaptionSegments() });
@@ -1887,6 +2493,8 @@
       }
     });
     window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("resize", updateMarkersPosition);
+    window.addEventListener("scroll", updateMarkersPosition, { passive: true });
     window.addEventListener("beforeunload", handlePageHide);
   }
 

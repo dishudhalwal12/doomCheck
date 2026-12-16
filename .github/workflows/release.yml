@@ -24,11 +24,11 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
 
-      - name: Install dependencies (CI subset)
+      # Core-only install (heavy ML deps are in requirements-ml.txt).
+      - name: Install dependencies (core)
         run: |
           python -m pip install --upgrade pip
-          grep -vE '^(torch|transformers|mediapipe|datasets)([<>=! ]|$)' backend/requirements.txt > /tmp/requirements-ci.txt
-          pip install -r /tmp/requirements-ci.txt
+          pip install -r backend/requirements.txt
           pip install ruff pytest httpx
 
       - name: Ruff lint
@@ -42,8 +42,16 @@ jobs:
         with:
           node-version: "24"
 
-      - name: web-ext lint
-        run: npx --yes web-ext lint --source-dir=extension --warnings-as-errors
+      # Lint the packaged Firefox build (scripts-only manifest); the source
+      # manifest intentionally carries both background keys for unpacked use.
+      - name: Package extension (for lint gate)
+        run: ./scripts/package_extension.sh dev
+
+      - name: web-ext lint (packaged Firefox build)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ff-lint"
+          unzip -o dist/doomfilter-firefox-dev.xpi -d "$RUNNER_TEMP/ff-lint" >/dev/null
+          npx --yes web-ext lint --source-dir="$RUNNER_TEMP/ff-lint" --warnings-as-errors
 
   publish-release:
     name: Publish GitHub Release

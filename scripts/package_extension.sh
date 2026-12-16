@@ -24,6 +24,7 @@ rm -f "$CHROME_ZIP" "$FIREFOX_XPI"
 # Deterministic zip: sorted entries, fixed 1980 timestamps/permissions, so
 # rebuilding the same tree yields identical hashes on the same toolchain.
 python3 - "$EXT_DIR" "$CHROME_ZIP" "$FIREFOX_XPI" <<'PY'
+import json
 import sys
 import zipfile
 from pathlib import Path
@@ -35,14 +36,27 @@ files = sorted(
     if path.is_file() and path.name != ".DS_Store"
 )
 fixed_time = (1980, 1, 1, 0, 0, 0)
-for out in outputs:
+for index, out in enumerate(outputs):
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for path in files:
             info = zipfile.ZipInfo(path.relative_to(ext_dir).as_posix(), date_time=fixed_time)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             info.create_system = 3
-            zf.writestr(info, path.read_bytes())
+            data = path.read_bytes()
+            if path.name == "manifest.json":
+                # Source manifest carries BOTH background keys so unpacked
+                # extension/ works in Chrome 121+ (service_worker) and
+                # Firefox 121+ (scripts). Each package strips the other key:
+                # Chrome zip keeps only service_worker; Firefox xpi keeps
+                # only scripts (which is also what web-ext lint gates on).
+                manifest = json.loads(data)
+                if index == 0:
+                    manifest["background"] = {"service_worker": "background.js"}
+                else:
+                    manifest["background"] = {"scripts": ["background.js"]}
+                data = json.dumps(manifest, indent=2, sort_keys=True).encode()
+            zf.writestr(info, data)
 PY
 
 if command -v sha256sum >/dev/null 2>&1; then

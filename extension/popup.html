@@ -3,108 +3,91 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DoomCheck</title>
-  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <title>DoomFilter</title>
+  <link rel="icon" href="icons/icon48.png" type="image/png">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <div class="doom-lightning-overlay" id="doomLightningOverlay" aria-hidden="true">
     <svg class="doom-lightning-svg" viewBox="0 0 384 480" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
-      <path class="doom-bolt doom-bolt-main" d="M210 0 L155 125 L220 140 L130 290 L195 305 L95 480" fill="none" stroke="#39ff14" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-      <path class="doom-bolt doom-bolt-branch" d="M175 130 L95 205 L125 220" fill="none" stroke="#b7ffb0" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-      <path class="doom-bolt doom-bolt-branch" d="M165 295 L275 355 L245 385" fill="none" stroke="#39ff14" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path class="doom-bolt doom-bolt-main" d="M210 0 L155 125 L220 140 L130 290 L195 305 L95 480" fill="none" stroke="#22c55e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path class="doom-bolt doom-bolt-branch" d="M175 130 L95 205 L125 220" fill="none" stroke="#39ff14" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path class="doom-bolt doom-bolt-branch" d="M165 295 L275 355 L245 385" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
     </svg>
-    <div class="doom-lightning-badge">DOOMCHECK · VERDICT LOCKED</div>
+    <div class="doom-lightning-badge">DOOMFILTER · VERDICT LOCKED</div>
   </div>
   <main class="popup" id="app">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-            <path d="M32 6L54 16V33C54 46.5 44.5 55.5 32 59C19.5 55.5 10 46.5 10 33V16L32 6Z" fill="#0a2a07" stroke="#39ff14" stroke-width="2.8"/>
-            <path d="M32 14C23 14 18 20.5 18 29.5L19.5 39C20.5 45.5 25.5 50 32 52C38.5 50 43.5 45.5 44.5 39L46 29.5C46 20.5 41 14 32 14Z" fill="#141c14" stroke="#39ff14" stroke-width="1.8"/>
-            <path d="M21.5 29L29.5 31.2L28.5 34.4L22.2 32.8Z" fill="#39ff14"/>
-            <path d="M42.5 29L34.5 31.2L35.5 34.4L41.8 32.8Z" fill="#39ff14"/>
-            <path d="M25.5 40.5H38.5M27 44H37" stroke="#39ff14" stroke-width="2" stroke-linecap="round"/>
-          </svg>
-        </span>
+        <img class="brand-mark" src="assets/icon.svg" alt="" aria-hidden="true">
         <div class="brand-copy">
-          <h1 class="brand-name">DOOM<span>CHECK</span></h1>
-          <p class="brand-tag">MULTIMODAL FACT &amp; DEEPFAKE SHIELD</p>
+          <h1 class="brand-name">DOOM<span>FILTER</span></h1>
+          <p class="brand-tag">INSTANT VIDEO FACT-CHECK</p>
         </div>
       </div>
-      <button type="button" class="version-chip" id="floatBtn" title="Open as draggable floating widget on page">FLOAT ↗</button>
+      <div class="header-cluster">
+        <span class="health-pill" id="healthPill" data-state="unknown" title="Live backend / forensics status">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="healthLabel">…</span>
+        </span>
+        <button type="button" class="version-chip" id="floatBtn" title="Pop out as a draggable widget on the page">FLOAT ↗</button>
+      </div>
     </header>
 
-    <section class="tab-panel" aria-labelledby="activeTabLabel">
-      <div class="panel-head">
-        <span class="eyebrow" id="activeTabLabel">ACTIVE TAB</span>
-        <span class="platform-pill" id="platformPill" data-kind="other" data-ready="false">DETECTING…</span>
-      </div>
-      <p class="tab-url" id="tabUrl" dir="ltr">Reading active tab…</p>
+    <section class="target-pill" aria-labelledby="activeTabLabel">
+      <span class="eyebrow-hidden" id="activeTabLabel">Active target</span>
+      <span class="platform-pill" id="platformPill" data-kind="other" data-ready="false">DETECTING…</span>
+      <span class="tab-title" id="tabUrl" dir="ltr">Reading active tab…</span>
     </section>
 
     <section class="actions" aria-label="Fact-check actions">
       <button type="button" class="btn btn-primary" id="scanBtn" disabled>
-        <span class="btn-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
-            <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8"/>
-            <path d="M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8"/>
-            <path d="M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16"/>
-            <path d="M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/>
-            <circle cx="12" cy="12" r="3.2"/>
-          </svg>
-        </span>
-        <span class="btn-label">Scan the Artifact</span>
+        <span class="btn-progress" id="scanProgress" aria-hidden="true"></span>
+        <span class="btn-label">Scan This Video</span>
       </button>
-
-      <button type="button" class="btn btn-secondary" id="demoBtn" disabled>
-        <span class="btn-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
-            <rect x="3" y="5" width="18" height="14" rx="3"/>
-            <path d="M10 9.2l5 2.8-5 2.8z" fill="currentColor" stroke="none"/>
-          </svg>
-        </span>
-        <span class="btn-label">Test Demo Overlay</span>
-      </button>
-    </section>
-
-    <section class="toggle-row" id="toggleRow" aria-label="Playback and voice settings">
-      <div class="toggle-copy">
-        <span class="toggle-title" id="toggleTitle">Auto-Pause &amp; Voice Readout</span>
-        <span class="toggle-sub">Pause at checkpoints and read the verdict aloud</span>
+      <div class="actions-secondary">
+        <button type="button" class="btn btn-secondary" id="demoBtn" disabled>
+          <span class="btn-label">Demo Overlay</span>
+        </button>
+        <button type="button" class="btn btn-force" id="forceBtn" disabled title="Bypass the cache and run a fresh scan of this video">
+          <span class="btn-label">Force Rescan</span>
+        </button>
       </div>
-      <label class="switch" for="autoPauseToggle">
-        <input type="checkbox" id="autoPauseToggle" role="switch" aria-checked="true" aria-labelledby="toggleTitle" checked>
-        <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-        <span class="switch-state" id="toggleState" data-on="true">ON</span>
-      </label>
     </section>
 
     <section class="status-panel" id="statusPanel" data-state="idle" role="status" aria-live="polite" aria-atomic="true">
       <span class="status-dot" aria-hidden="true"></span>
       <div class="status-copy">
         <span class="status-title" id="statusTitle">Checking this tab…</span>
-        <span class="status-detail" id="statusDetail">DoomCheck is looking for the active video URL.</span>
+        <span class="status-detail" id="statusDetail">DoomFilter is looking for the active video URL.</span>
       </div>
     </section>
 
-    <section class="forensics-panel" id="forensicsPanel" data-state="idle" aria-label="Deepfake forensics telemetry">
-      <div class="forensics-head">
-        <span class="eyebrow">FORENSICS TELEMETRY</span>
-        <span class="forensics-state" id="forensicsState">NOT RUN</span>
-      </div>
+    <!-- TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: telemetry hidden while in fact-check-only mode; remove hidden to re-enable display. -->
+    <section class="forensics-panel" id="forensicsPanel" data-state="idle" aria-label="Deepfake forensics telemetry" hidden>
       <div class="forensics-grid">
         <div class="forensics-metric">
-          <span class="forensics-label">Face Integrity</span>
+          <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="faceDot" aria-hidden="true"></span>Face Integrity</span>
           <span class="forensics-value" id="faceIntegrityValue" data-kind="unknown">—</span>
         </div>
         <div class="forensics-metric">
-          <span class="forensics-label">Lip-Sync</span>
+          <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="lipDot" aria-hidden="true"></span>Lip-Sync</span>
           <span class="forensics-value" id="lipSyncValue" data-kind="unknown">—</span>
         </div>
       </div>
-      <p class="forensics-reason" id="forensicsReason" style="margin:8px 0 0;font-size:11.5px;color:#aab6a8;line-height:1.4;"></p>
+      <span class="forensics-state" id="forensicsState">NOT RUN</span>
+    </section>
+
+    <section class="toggle-row" id="toggleRow" aria-label="Playback and voice settings">
+      <div class="toggle-copy">
+        <span class="toggle-title" id="toggleTitle">Auto-Pause &amp; Voice</span>
+        <span class="toggle-sub">Pause at checkpoints, read verdicts aloud</span>
+      </div>
+      <label class="switch" for="autoPauseToggle">
+        <input type="checkbox" id="autoPauseToggle" role="switch" aria-checked="true" aria-labelledby="toggleTitle" checked>
+        <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+        <span class="switch-state" id="toggleState" data-on="true">ON</span>
+      </label>
     </section>
 
     <section class="verdict-report-panel" id="verdictReportPanel" hidden aria-label="Final fact-check conclusion">
@@ -116,10 +99,16 @@
     </section>
 
     <footer class="footer">
-      <span>Deepfake forensics: <strong>Active</strong></span>
-      <span class="footer-dot" aria-hidden="true"></span>
-      <span>Backend: 127.0.0.1:8000</span>
+      <span class="footer-backend">Backend: 127.0.0.1:8000</span>
+      <button type="button" class="advanced-toggle" id="advancedToggle" aria-expanded="false" aria-controls="advancedPanel" title="Optional backend API key settings">⚙️ Advanced</button>
     </footer>
+
+    <div class="advanced-panel" id="advancedPanel" hidden>
+      <label class="api-key-row" for="apiKeyInput">
+        <span class="api-key-label">Backend API key <span class="api-key-optional">(optional)</span></span>
+        <input type="password" id="apiKeyInput" class="api-key-input" placeholder="Only if DOOMFILTER_API_KEY is set on the backend" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
   </main>
 
   <script src="popup.js"></script>

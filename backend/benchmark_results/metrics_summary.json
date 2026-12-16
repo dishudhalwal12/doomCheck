@@ -1,0 +1,47 @@
+{
+  "generated_at": "2026-12-16T09:46:24+00:00",
+  "source": "local:/private/var/folders/4t/kzhbx7lx6q7gjkc5v9299l140000gn/T/opencode/eval_data",
+  "dataset": null,
+  "num_real": 20,
+  "num_fake": 20,
+  "total": 40,
+  "threshold": 0.5,
+  "positive_class": "fake",
+  "accuracy": 0.8,
+  "precision": 0.7143,
+  "recall": 1.0,
+  "f1_score": 0.8333,
+  "roc_auc": 0.985,
+  "confusion_matrix": [
+    [
+      12,
+      8
+    ],
+    [
+      0,
+      20
+    ]
+  ],
+  "confusion_matrix_labels": {
+    "negative": "real",
+    "positive": "fake"
+  },
+  "latency_ms": {
+    "mean": 43.38,
+    "median": 43.11,
+    "p95": 46.17,
+    "min": 41.99,
+    "max": 47.74
+  },
+  "scorer": {
+    "visual_models": [
+      "Wvolf/ViT_Deepfake_Detection",
+      "prithivMLmods/Deep-Fake-Detector-v2-Model"
+    ],
+    "signals": [
+      "spatial_vit",
+      "fft_artifact"
+    ],
+    "note": "score_face_image fusion: 0.65*ViT + 0.35*FFT (FFT-only when ViT unavailable)"
+  }
+}

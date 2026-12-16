@@ -208,6 +208,219 @@ def test_extract_claims_fields_and_dedupe():
 
 
 # ---------------------------------------------------------------------------
+# Claim script-drift guard (Arabic claim on a non-Arabic source chunk)
+# ---------------------------------------------------------------------------
+
+_ARABIC_DRIFT_CLAIM = "لقد قلتم ان ما تسمرتي هي الكتاب المقدس لام"
+_HINDI_SOURCE_CHUNK = "आपने कहा कि समर्थी ही पवित्र पुस्तक है"
+_ENGLISH_ASSERTION = "Speaker said Samriti is the holy book."
+
+
+def test_claim_script_guard_cases():
+    # (a) Arabic-drifted claim on a Hindi chunk -> clean English assertion.
+    assert (
+        fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, _HINDI_SOURCE_CHUNK, _ENGLISH_ASSERTION)
+        == _ENGLISH_ASSERTION
+    )
+    # (b) Assertion itself Arabic-drifted -> verbatim source chunk text.
+    assert (
+        fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, _HINDI_SOURCE_CHUNK, _ARABIC_DRIFT_CLAIM)
+        == _HINDI_SOURCE_CHUNK
+    )
+    # (c) Legitimate Arabic claim (Arabic source chunk) -> untouched.
+    arabic_source = "هذا نص عربي يتحدث عن الكتاب المقدس"
+    assert fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, arabic_source, _ENGLISH_ASSERTION) == _ARABIC_DRIFT_CLAIM
+    # (d) Verbatim Devanagari / plain-English claims -> untouched.
+    assert fs._guard_claim_script(_HINDI_SOURCE_CHUNK, _HINDI_SOURCE_CHUNK, _ENGLISH_ASSERTION) == _HINDI_SOURCE_CHUNK
+    assert fs._guard_claim_script("Plain English claim.", _HINDI_SOURCE_CHUNK, _ENGLISH_ASSERTION) == "Plain English claim."
+    # (f) Urdu-script chunk (Whisper script flip) but transcript explicitly
+    # not Arabic-dominant -> still replaced by the clean assertion.
+    urdu_chunk = "دنی دیونے سپٹویر ٹیکنالوجی پارک کا یہاں اُدھ گھاٹن کیا ہے"
+    assert (
+        fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, urdu_chunk, _ENGLISH_ASSERTION, allow_arabic=False)
+        == _ENGLISH_ASSERTION
+    )
+    # Dominance helper: Hindi/English/mostly-Hindi -> False; Urdu -> True.
+    assert fs._is_arabic_dominant_script(_HINDI_SOURCE_CHUNK) is False
+    assert fs._is_arabic_dominant_script(urdu_chunk) is True
+    assert fs._is_arabic_dominant_script(_HINDI_SOURCE_CHUNK + " " + urdu_chunk[:6]) is False
+    assert fs._is_arabic_dominant_script("Plain English transcript about parks and cities.") is False
+
+
+def test_claim_script_guard_integration_paths():
+    # Phase 1 parser: drifted LLM claim becomes the English assertion.
+    chunks = fs.group_transcript([{"start": 0.0, "end": 2.0, "text": _HINDI_SOURCE_CHUNK}])
+    payload = json.dumps(
+        {
+            "claims": [
+                {
+                    "chunk_id": 1,
+                    "claim": _ARABIC_DRIFT_CLAIM,
+                    "assertion": _ENGLISH_ASSERTION,
+                    "specific_detail": "Samriti holy book",
+                    "search_query": "Samriti holy book",
+                    "counterevidence_query": "Samriti holy book debunked",
+                    "importance": 9,
+                }
+            ]
+        }
+    )
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=30.0)
+    claims = fs.extract_claims(chunks, _FakeClient(payload), config)
+    assert len(claims) == 1
+    assert claims[0].claim == _ENGLISH_ASSERTION
+
+    # (e) Trigger finalization: a manually drifted ExtractedClaim still
+    # renders the clean assertion in the trigger dict.
+    drifted = fs.ExtractedClaim(
+        claim=_ARABIC_DRIFT_CLAIM,
+        search_query="Samriti holy book",
+        importance=5.0,
+        trigger_sec=17.0,
+        chunk_id=1,
+        context=_HINDI_SOURCE_CHUNK,
+        assertion=_ENGLISH_ASSERTION,
+    )
+    results = [{"title": "Example", "url": "https://example.com/x", "snippet": "s"}]
+    data = {
+        "evidence_sufficient": True,
+        "verdict": "MISLEADING",
+        "confidence": 0.8,
+        "headline": "Holy Book Claim Unsupported",
+        "explanation": "Claim says the text is holy. Source shows no such attribution.",
+        "counterevidence_assessment": "none found",
+        "voice_script": "Fact check. Holy book claim unsupported.",
+        "source_indexes": [1],
+    }
+    trigger = fs._trigger_from_verdict_data(drifted, results, data)
+    assert trigger is not None
+    assert trigger["claim"] == _ENGLISH_ASSERTION
+
+
+def test_claim_script_guard_urdu_chunk_in_hindi_transcript():
+    # Regression (hC0CeP1tI4g): Whisper flipped one Hindi chunk into Urdu
+    # script; the claim quoted it verbatim and the old chunk-level exemption
+    # let Arabic reach the HUD. Transcript-level dominance must replace it.
+    urdu_chunk = "دنی دیونے سپٹویر ٹیکنالوجی پارک کا یہاں اُدھ گھاٹن کیا ہے"
+    hindi_long = (_HINDI_SOURCE_CHUNK + " ") * 4
+    chunks = [
+        fs.TranscriptChunk(1, 0.0, 10.0, hindi_long),
+        fs.TranscriptChunk(2, 10.0, 12.0, urdu_chunk),
+    ]
+    payload = json.dumps(
+        {
+            "claims": [
+                {
+                    "chunk_id": 2,
+                    "claim": urdu_chunk,
+                    "assertion": _ENGLISH_ASSERTION,
+                    "specific_detail": "STPI Bareilly park",
+                    "search_query": "STPI Bareilly park",
+                    "counterevidence_query": "STPI Bareilly park name",
+                    "importance": 9,
+                }
+            ]
+        }
+    )
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=30.0)
+    claims = fs.extract_claims(chunks, _FakeClient(payload), config)
+    assert len(claims) == 1
+    assert claims[0].claim == _ENGLISH_ASSERTION
+    assert claims[0].source_arabic_dominant is False
+
+    results = [{"title": "Example", "url": "https://example.com/x", "snippet": "s"}]
+    data = {
+        "evidence_sufficient": True,
+        "verdict": "MISLEADING",
+        "confidence": 0.8,
+        "headline": "Wrong Park Name Shown",
+        "explanation": "Claim says a park was inaugurated. Source shows a different name.",
+        "counterevidence_assessment": "none found",
+        "voice_script": "Fact check. Wrong park name shown.",
+        "source_indexes": [1],
+    }
+    # Trigger layer: Urdu context + non-Arabic-dominant flag -> assertion.
+    flipped = fs.ExtractedClaim(
+        claim=urdu_chunk,
+        search_query="q",
+        importance=5.0,
+        trigger_sec=176.0,
+        chunk_id=2,
+        context=urdu_chunk,
+        assertion=_ENGLISH_ASSERTION,
+        source_arabic_dominant=False,
+    )
+    trigger = fs._trigger_from_verdict_data(flipped, results, data)
+    assert trigger is not None and trigger["claim"] == _ENGLISH_ASSERTION
+    # Legit Arabic transcript: dominant flag -> Arabic claim untouched.
+    legit = fs.ExtractedClaim(
+        claim=urdu_chunk,
+        search_query="q",
+        importance=5.0,
+        trigger_sec=176.0,
+        chunk_id=2,
+        context=urdu_chunk,
+        assertion=_ENGLISH_ASSERTION,
+        source_arabic_dominant=True,
+    )
+    trigger2 = fs._trigger_from_verdict_data(legit, results, data)
+    assert trigger2 is not None and trigger2["claim"] == urdu_chunk
+
+    # End-to-end legit Arabic: Arabic-dominant transcript keeps Arabic claim.
+    arabic_chunks = [fs.TranscriptChunk(1, 0.0, 2.0, urdu_chunk + " " + urdu_chunk)]
+    payload2 = json.dumps(
+        {
+            "claims": [
+                {
+                    "chunk_id": 1,
+                    "claim": urdu_chunk,
+                    "assertion": _ENGLISH_ASSERTION,
+                    "specific_detail": "park",
+                    "search_query": "park",
+                    "counterevidence_query": "park debunked",
+                    "importance": 9,
+                }
+            ]
+        }
+    )
+    claims2 = fs.extract_claims(arabic_chunks, _FakeClient(payload2), config)
+    assert len(claims2) == 1
+    assert claims2[0].claim == urdu_chunk
+    assert claims2[0].source_arabic_dominant is True
+
+
+def test_sparse_caption_branch_ignores_any_language(monkeypatch):
+    def track(words_per_line):
+        return [
+            {"start": float(s), "end": float(s + 5), "text": " ".join(["word"] * words_per_line)}
+            for s in range(0, 300, 5)
+        ]
+
+    primary_sparse = track(2)   # 24 wpm over 300s -> sparse
+    hi_dense = track(20)        # 240 wpm -> densest en/hi candidate
+    en_sparse = track(3)
+    any_lang_densest = track(40)  # would win on density if consulted
+
+    any_language_called = []
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", lambda _vid: primary_sparse)
+
+    def fake_for_language(_vid, language):
+        return hi_dense if language == "hi" else en_sparse
+
+    def fake_any_language(_vid):
+        any_language_called.append(True)
+        return any_lang_densest
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_for_language", fake_for_language)
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", fake_any_language)
+
+    segments, kind = ts.fetch_transcript_with_source("https://www.youtube.com/watch?v=2gtgeTAdT5c")
+    assert any_language_called == []
+    assert kind == "captions_hi"
+    assert segments == hi_dense
+
+
+# ---------------------------------------------------------------------------
 # Deepfake pure functions
 # ---------------------------------------------------------------------------
 
@@ -291,39 +504,44 @@ def test_api_health_demo_and_cache_migration():
     import main
     from fastapi.testclient import TestClient
 
-    client = TestClient(main.app)
-    health = client.get("/health")
-    assert health.status_code == 200
-    assert health.json()["deepfake_status"] == "ACTIVE_V2"
+    with TestClient(main.app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["deepfake_status"] in {
+            "ACTIVE_LOCAL", "ACTIVE_HF_API", "DISABLED", "DEGRADED_MISSING_DEPS",
+        }
+        assert "llm_configured" in health.json()
+        assert "cache_ttl_hours" in health.json()
 
-    demo = client.get("/demo-timeline")
-    assert demo.status_code == 200
-    body = demo.json()
-    assert body["deepfake_analysis"]["status"] == "COMPLETED"
-    assert body["deepfake_status"] == "COMPLETED"
-    assert [t["trigger_sec"] for t in body["triggers"]] == [10.0, 25.0, 42.0]
+        demo = client.get("/demo-timeline")
+        assert demo.status_code == 200
+        body = demo.json()
+        assert body["deepfake_analysis"]["status"] == "COMPLETED"
+        assert body["deepfake_status"] == "COMPLETED"
+        assert [t["trigger_sec"] for t in body["triggers"]] == [10.0, 25.0, 42.0]
 
-    # V1-era cached timeline (no deepfake_analysis) migrates instead of erroring.
-    old_url = "https://youtu.be/pytestold01"
-    cache_db.save_timeline(old_url, {
-        "url": old_url,
-        "deepfake_status": "PENDING_V2",
-        "triggers": [{
-            "id": "claim_1", "trigger_sec": 5.0, "verdict": "FALSE",
-            "sticker": "HULK_NO_CAP", "headline": "Old", "claim": "Old claim.",
-            "explanation": "Old.", "voice_script": "Old.", "sources": [],
-        }],
-    })
-    migrated = client.post("/analyze", json={"url": old_url})
-    assert migrated.status_code == 200
-    assert migrated.json()["deepfake_analysis"]["status"] == "SKIPPED"
-    assert migrated.json()["deepfake_status"] == "SKIPPED"
+        # V1-era cached timeline (no deepfake_analysis) migrates instead of erroring.
+        old_url = "https://youtu.be/pytestold01"
+        cache_db.save_timeline(old_url, {
+            "url": old_url,
+            "deepfake_status": "PENDING_V2",
+            "triggers": [{
+                "id": "claim_1", "trigger_sec": 5.0, "verdict": "FALSE",
+                "sticker": "HULK_NO_CAP", "headline": "Old", "claim": "Old claim.",
+                "explanation": "Old.", "voice_script": "Old.", "sources": [],
+            }],
+        })
+        migrated = client.post("/analyze", json={"url": old_url})
+        assert migrated.status_code == 200
+        assert migrated.json()["deepfake_analysis"]["status"] == "SKIPPED"
+        assert migrated.json()["deepfake_status"] == "SKIPPED"
 
 
 def test_analyze_text_endpoint(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "0")
     monkeypatch.setattr(main, "ensure_llm_configured", lambda: None)
     monkeypatch.setattr(
         main,
@@ -355,6 +573,7 @@ def test_analyze_image_endpoint(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "0")
     monkeypatch.setattr(
         main,
         "analyze_image_bytes",
@@ -371,3 +590,21 @@ def test_analyze_image_endpoint(monkeypatch):
     resp = client.post("/analyze-image", json={"image_base64": b64})
     assert resp.status_code == 200
     assert resp.json()["deepfake_analysis"]["verdict"] == "AUTHENTIC"
+
+
+def test_new_endpoints_enforce_api_key(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("DOOMFILTER_API_KEY", "test-secret-key")
+    monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "0")
+    monkeypatch.setattr(main, "ensure_llm_configured", lambda: None)
+    monkeypatch.setattr(main, "analyze_text_claims", lambda text: {"claims": [], "total_claims": 0})
+    monkeypatch.setattr(main, "analyze_image_bytes", lambda raw: {"status": "SKIPPED", "verdict": "UNKNOWN"})
+    client = TestClient(main.app)
+
+    assert client.post("/analyze-text", json={"text": "hi"}).status_code == 401
+    assert client.post("/analyze-image", json={"image_base64": "aGk="}).status_code == 401
+    headers = {"X-API-Key": "test-secret-key"}
+    assert client.post("/analyze-text", json={"text": "hi"}, headers=headers).status_code == 200
+    assert client.post("/analyze-image", json={"image_base64": "aGk="}, headers=headers).status_code == 200

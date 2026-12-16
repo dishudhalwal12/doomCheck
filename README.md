@@ -22,12 +22,12 @@ Instant timestamped fact-checking for YouTube, X/Twitter, and Instagram videos. 
 ```bash
 cp backend/.env.example backend/.env   # then add your LLM key/endpoint
 
-docker run -p 8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12/doomcheck-backend:latest
+docker run -p 127.0.0.1:8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12/doomcheck-backend:latest
 ```
 
 ## What it does
 
-- FastAPI backend on `http://127.0.0.1:8000` with SQLite caching (`backend/doomfilter.db`).
+- FastAPI backend on `http://127.0.0.1:8000` with SQLite caching (`backend/doomfilter.db`, canonical-URL keys, 24h TTL).
 - Layered timestamped transcripts for YouTube: `youtube-transcript-api` en/hi captions → any-language caption tracks → signed `timedtext` (Innertube/player tracks, JSON3 or SRV3) → extension-supplied timedtext/live-caption fallback → `yt-dlp` + `faster-whisper` (`base`, `int8`, VAD). X/Twitter and Instagram use audio transcription.
 - Two-phase analysis (patterns adapted from the `live-fact-checker` reference study, see `REFERENCE_AUDIT.md`): overlapping 90s transcript windows identify specifically anchored claims with separate assertion/counterevidence queries → 12–20s pacing filter (default 14s) → sequential verification queue with primary + counterevidence `ddgs` searches, claimed-vs-found verdict prompts, and adaptive rate-limit backoff.
 - Manifest V3 extension for Chrome and Firefox: popup URL detection, live status, auto-pausing overlay, clickable sources, speech synthesis, **Resume Video**, **Mute Voice**, and toggle persistence.
@@ -50,25 +50,26 @@ flowchart LR
 
 ## ML Evaluation & Benchmarks
 
-The benchmark (100 real + 100 fake, streamed from `Hemg/deepfake-and-real-images`) has not been run for final pitch numbers yet — generate them with:
+Measured run (2026-12-16): local balanced subset of `Hemg/deepfake-and-real-images` (20 real + 20 fake, threshold 0.5, production `score_face_image` scorer = Wvolf ViT + FFT late fusion on CPU). Confusion matrix `[[TN=12, FP=8], [FN=0, TP=20]]` — every fake caught, 8 of 20 reals flagged (the fusion threshold trades specificity for perfect fake recall). Full artifacts in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). Note: the previous default ViT (`prithivMLmods`) scored inverted on this dataset (ROC-AUC 0.0175) and was demoted to fallback.
+
+| Metric | Value |
+| --- | --- |
+| Accuracy | 0.800 |
+| Precision | 0.714 |
+| Recall | 1.000 |
+| F1-Score | 0.833 |
+| ROC-AUC | 0.985 |
+| Latency (mean/sample) | 43.4 ms |
+
+Reproduce (100/class streamed run):
 
 ```bash
 cd backend
+pip install -r requirements-ml.txt   # benchmark needs torch/datasets/scikit-learn (not in the core install)
 python evaluate_benchmark.py --num-per-class 100
 # Local balanced folder alternative:
 python evaluate_benchmark.py --source local --local-data-dir ./eval_data --num-per-class 100
 ```
-
-Outputs land in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). The pipeline was smoke-tested locally on a 12-sample subset; replace the placeholders below with the generated run:
-
-| Metric | Value |
-| --- | --- |
-| Accuracy | — |
-| Precision | — |
-| Recall | — |
-| F1-Score | — |
-| ROC-AUC | — |
-| Latency (mean/sample) | — |
 
 ## Project structure
 
@@ -92,7 +93,8 @@ doomCheck/
 │   ├── manifest.json
 │   ├── popup.html / popup.css / popup.js
 │   ├── content.js / overlay.css
-│   └── assets/             # stickers.js (inline SVGs) + icon.svg
+│   ├── stickers.js         # sticker catalog (PNG map + inline SVG fallback)
+│   └── assets/             # stickers/*.png (die-cut art) + icon.svg
 ├── docs/
 │   └── REFERENCE_AUDIT.md
 ├── scripts/
@@ -104,13 +106,14 @@ doomCheck/
 
 ## Local Development Setup
 
-Use Python 3.10–3.13 (3.11 or 3.12 recommended). `ffmpeg` is optional but helps yt-dlp with some streams. First transcription run downloads the faster-whisper `base` model (~150 MB) from Hugging Face.
+Use Python 3.10–3.12 (3.11 or 3.12 recommended). `ffmpeg` is optional but helps yt-dlp with some streams. First transcription run downloads the faster-whisper `base` model (~150 MB) from Hugging Face.
 
 ```bash
 cd backend
 python3.12 -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.txt          # core API/transcript/search deps
+pip install -r requirements-ml.txt       # + heavy local ML (torch/transformers/mediapipe) for local ViT & benchmark; skip for HF-token mode
 cp .env.example .env                 # Windows: copy .env.example .env
 # edit .env with your LLM settings
 python main.py
@@ -130,8 +133,8 @@ The API listens on `http://127.0.0.1:8000` (interactive docs at `/docs`). `uvico
 Important backend notes:
 
 - `yt-dlp` cannot download many X/Instagram posts without a logged-in session. Export a Netscape-format cookies file and point `YTDLP_COOKIES_FILE` at it in `.env`.
-- The cache is keyed by the exact URL submitted. Delete `backend/doomfilter.db` (and its `-wal`/`-shm` files) to clear it.
-- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, `DOOMFILTER_DB_PATH`, plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL`, `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT`, `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
+- The cache is keyed by canonical URL (all YouTube variants map to `watch?v=<id>`; X host normalized to `x.com`; Instagram share params stripped), expires after `CACHE_TTL_HOURS` (default 24; zero-trigger timelines after `EMPTY_CACHE_TTL_MINUTES`, default 30), and can be bypassed per-request with `"force_refresh": true` or the popup's **Force Rescan** button. Results derived from client-supplied transcript hints, and scans whose forensics `FAILED`, are returned to the caller but never written to the shared cache. Delete `backend/doomfilter.db` (and its `-wal`/`-shm` files) to clear it.
+- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, `DOOMFILTER_DB_PATH`, plus cache/access: `CACHE_TTL_HOURS`, `EMPTY_CACHE_TTL_MINUTES`, `DB_PATH` (docker-compose persistent volume; `DOOMFILTER_DB_PATH` takes precedence), `CORS_ALLOW_ORIGINS` (exact-origin override list), `DOOMFILTER_API_KEY` (optional `X-API-Key` enforcement on `POST /analyze`; empty = off), `ANALYZE_RATE_LIMIT_PER_MIN` (per-IP sliding window, default 10, `0` disables, HTTP 429 + `Retry-After`), `YOUTUBE_INNERTUBE_CLIENT_VERSION` (default `20.10.38`), plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL`, `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT`, `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
 - Reference-study upgrades: the extension passively captures live captions (hybrid debounce + window) and can fetch signed timedtext in the YouTube page (MAIN world) as a fallback hint for the backend. See `docs/REFERENCE_AUDIT.md` for what was adopted, adapted, or intentionally not copied (no side panel; backend Whisper instead of browser Whisper).
 
 Quick API checks:
@@ -143,12 +146,15 @@ curl http://127.0.0.1:8000/demo-timeline
 curl -X POST http://127.0.0.1:8000/analyze \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://www.youtube.com/watch?v=aircAruvnKk"}'
+# force a fresh scan bypassing the 24h cache:
+curl -X POST http://127.0.0.1:8000/analyze -H 'Content-Type: application/json' \
+  -d '{"url":"https://www.youtube.com/watch?v=aircAruvnKk","force_refresh":true}'
 ```
 
 ## Tests, lint & releasing
 
 ```bash
-# from repo root, with the backend venv active (CI installs a CPU-safe subset)
+# from repo root, with the backend venv active (CI installs requirements.txt core deps)
 ruff check backend/
 python -m pytest backend/tests -q
 npx --yes web-ext lint --source-dir=extension --warnings-as-errors
@@ -237,5 +243,5 @@ Behavior details:
 
 - Claims with insufficient live-search evidence are skipped rather than labeled without support, so a scan can arm fewer checkpoints than claims spoken.
 - The popup’s `Verifying claims...` status is a timed hint while the single `/analyze` request runs; the backend does not stream per-phase progress in V2.
-- CORS is open (`*`, no credentials) so extension origins (`chrome-extension://`, `moz-extension://`) can call the local API. The server binds only to `127.0.0.1`.
-- Sticker badges are custom inline SVGs loaded from `extension/assets/stickers.js`; the overlay never uses `innerHTML` for dynamic content.
+- CORS allows only extension origins (`chrome-extension://`, `moz-extension://`) and loopback `http(s)` origins by default (override with `CORS_ALLOW_ORIGINS`); no credentials are accepted. Local runs bind `127.0.0.1`, and docker-compose publishes the port on loopback only (`127.0.0.1:8000:8000`) with persistent volumes for the SQLite cache (`DB_PATH=/data/doomfilter.db`) and ML model downloads. `GET /health` reports honest runtime state — `deepfake_status` is one of `ACTIVE_LOCAL`, `ACTIVE_HF_API`, `DISABLED`, or `DEGRADED_MISSING_DEPS`, plus `llm_configured` and `cache_ttl_hours` — and the popup footer renders it live (never hardcoded).
+- Sticker badges are bundled die-cut PNGs (`extension/assets/stickers/*.png`, generated by `scripts/generate_stickers.py`) loaded via `extension/stickers.js` + `chrome.runtime.getURL`, with custom inline SVG fallbacks from the same catalog; the overlay never uses `innerHTML` for dynamic content. Dropping replacement PNGs with the same filenames into `assets/stickers/` swaps the art with zero code changes.
