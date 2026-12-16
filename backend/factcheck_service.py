@@ -27,6 +27,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -2344,10 +2345,16 @@ def _clean_text(value: Any, max_length: int = 500) -> str:
 
 
 def _normalize_for_match(value: str) -> str:
-    # Unicode-aware: keep letters/digits from every script (Devanagari
-    # included). An ASCII-only class silently emptied pure-Hindi claims,
-    # which then deduped against each other and were all filtered out.
-    return re.sub(r"[^\w]+", " ", value.lower(), flags=re.UNICODE).strip()
+    # Unicode-aware: keep letters/digits from every script plus combining
+    # marks (Devanagari vowel signs are category Mc/Mn, not \w in `re`).
+    # An ASCII-only class silently emptied pure-Hindi claims, which then
+    # deduped against each other and were all filtered out.
+    lowered = value.lower()
+    kept = "".join(
+        ch if (ch.isalnum() or ch == "_" or unicodedata.category(ch).startswith("M")) else " "
+        for ch in lowered
+    )
+    return " ".join(kept.split())
 
 
 def _truncate(text: str, max_length: int) -> str:
