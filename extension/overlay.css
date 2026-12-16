@@ -701,22 +701,70 @@
   visibility: visible !important;
 }
 
-/* Verdict-tinted lightning flash on checkpoint pop (2s, behind the HUD) ------ */
+/* Verdict lightning: jagged SVG bolts across the frame on checkpoint pop
+   (1500ms, 3-flash curve, behind the HUD card at z-index 3). RED danger
+   bolts for FALSE/CAP/MISLEADING/OUT_OF_CONTEXT, GREEN safe bolts for
+   VERIFIED. Container carries data-lightning="danger"|"safe". ---------- */
 
 .doomcheck-lightning-fx {
   position: absolute !important;
   inset: 0 !important;
   z-index: 2 !important;
   pointer-events: none !important;
-  background: radial-gradient(circle at 50% 35%, rgba(var(--df-accent-rgb, 16, 185, 129), 0.32), rgba(7, 9, 11, 0.75) 75%) !important;
-  animation: doomcheck-lightning-overlay 2s ease-out forwards !important;
+  overflow: hidden !important;
+  background: radial-gradient(circle at 50% 35%, rgba(var(--df-accent-rgb, 16, 185, 129), 0.18), rgba(7, 9, 11, 0.55) 75%) !important;
+  animation: doomcheck-lightning-overlay 1500ms ease-out forwards !important;
+}
+
+.doomcheck-lightning-svg {
+  display: block !important;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.df-bolt {
+  fill: none !important;
+  stroke-linecap: round !important;
+  stroke-linejoin: round !important;
+}
+
+.df-bolt-main.df-bolt-glow { stroke-width: 7 !important; opacity: 0.85 !important; }
+.df-bolt-main.df-bolt-core { stroke-width: 2.2 !important; }
+.df-bolt-branch.df-bolt-glow { stroke-width: 3.5 !important; opacity: 0.8 !important; }
+.df-bolt-branch.df-bolt-core { stroke-width: 1.3 !important; }
+
+.doomcheck-lightning-fx[data-lightning="danger"] .df-bolt-glow {
+  stroke: #FF1E42 !important;
+  filter: drop-shadow(0 0 16px #E11D48) drop-shadow(0 0 42px rgba(225, 29, 72, 0.85)) !important;
+}
+
+.doomcheck-lightning-fx[data-lightning="danger"] .df-bolt-core {
+  stroke: #FFF1F2 !important;
+}
+
+.doomcheck-lightning-fx[data-lightning="danger"] .df-bolt-flash {
+  fill: rgba(225, 29, 72, 0.10) !important;
+}
+
+.doomcheck-lightning-fx[data-lightning="safe"] .df-bolt-glow {
+  stroke: #39FF14 !important;
+  filter: drop-shadow(0 0 16px #22C55E) drop-shadow(0 0 42px rgba(34, 197, 94, 0.85)) !important;
+}
+
+.doomcheck-lightning-fx[data-lightning="safe"] .df-bolt-core {
+  stroke: #ECFDF5 !important;
+}
+
+.doomcheck-lightning-fx[data-lightning="safe"] .df-bolt-flash {
+  fill: rgba(34, 197, 94, 0.10) !important;
 }
 
 @keyframes doomcheck-lightning-overlay {
   0% { opacity: 0; }
   10% { opacity: 1; }
-  20% { opacity: 0.35; }
+  20% { opacity: 0.25; }
   32% { opacity: 0.95; }
+  55% { opacity: 0.4; }
   100% { opacity: 0; }
 }
 
@@ -724,6 +772,68 @@
   .doomcheck-lightning-fx {
     animation: none !important;
     opacity: 0 !important;
+  }
+}
+
+/* Live scan pill: tiny frosted progress pill, top-right of the player.
+   Host mirrors overlay geometry (fixed at the video rect, or inset-0 in
+   fullscreen via the Popover top layer). Never interactive. ------------- */
+
+.doomfilter-scan-pill-host {
+  position: fixed !important;
+  pointer-events: none !important;
+  z-index: 2147483646 !important;
+}
+
+.doomfilter-scan-pill-host--fullscreen,
+.doomfilter-scan-pill-host[popover="manual"] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  overflow: visible !important;
+  z-index: 2147483647 !important;
+  pointer-events: none !important;
+  display: block !important;
+}
+
+.doomfilter-scan-pill {
+  position: absolute !important;
+  top: 10px !important;
+  right: 12px !important;
+  max-width: min(62%, 520px) !important;
+  padding: 5px 10px !important;
+  border-radius: 999px !important;
+  border: 1px solid rgba(34, 197, 94, 0.45) !important;
+  background: rgba(7, 9, 11, 0.62) !important;
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
+  color: #ECFDF5 !important;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.02em !important;
+  line-height: 1.3 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45) !important;
+  transition: opacity 0.6s ease !important;
+}
+
+.doomfilter-scan-pill-host.is-fading .doomfilter-scan-pill {
+  opacity: 0 !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doomfilter-scan-pill {
+    transition: none !important;
   }
 }
 

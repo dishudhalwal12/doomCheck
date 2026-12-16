@@ -82,6 +82,7 @@ class FakeEl {
   }
   setAttribute(name, value) {
     this.attrs[name] = String(value);
+    if (name === "class") this.className = String(value);
   }
   getAttribute(name) {
     return this.attrs[name];
@@ -158,6 +159,7 @@ ytProgressContainer.appendChild(ytProgressBar);
 
 const documentFake = {
   createElement: (tag) => new FakeEl(tag),
+  createElementNS: (ns, tag) => new FakeEl(tag),
   querySelectorAll: (sel) => (sel === "*" ? [video] : []),
   querySelector: (sel) =>
     sel === ".ytp-progress-bar" ? ytProgressBar :
@@ -436,6 +438,71 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   }
   const finalMarkers = findAllByClass(ytProgressContainer, "doomfilter-marker");
   if (finalMarkers.length !== 4) fail("deepfake trigger created a marker: " + finalMarkers.length);
+
+  // --- Live scan pill: shows progress, hides under HUD, fades after done ---
+  messageListener(
+    {
+      type: "DOOMFILTER_SCAN_PROGRESS",
+      scan: {
+        status: "running",
+        steps: [{ step_id: "part1", status: "running", message: "Part 1/2: Searching 2 claims\u2026", elapsed_sec: 3 }],
+        armed: 1, part: 1, totalParts: 2,
+        startedAt: Date.now() - 4000, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+      }
+    },
+    {},
+    () => {}
+  );
+  await sleep(30);
+  const pillHost = findByClass(body, "doomfilter-scan-pill-host");
+  if (!pillHost) fail("scan pill host was not mounted");
+  const pill = findByClass(body, "doomfilter-scan-pill");
+  if (!pill) fail("scan pill element missing");
+  if (!String(pill.textContent).includes("DOOMFILTER")) fail("pill text missing brand: " + pill.textContent);
+  if (!String(pill.textContent).includes("Searching 2 claims")) fail("pill text missing step message: " + pill.textContent);
+  if (!String(pill.textContent).includes("1 armed")) fail("pill text missing armed count: " + pill.textContent);
+
+  // --- Lightning: RED jagged SVG on the danger (FALSE) trigger ---
+  const markersForPill = findAllByClass(ytProgressContainer, "doomfilter-marker");
+  markersForPill[0].dispatch("click");
+  await sleep(30);
+  if (pillHost.style.display !== "none") fail("scan pill not hidden while HUD card open: " + pillHost.style.display);
+  let fx = findByClass(body, "doomcheck-lightning-fx");
+  if (!fx) fail("lightning fx layer missing on danger trigger");
+  if (fx.attrs["data-lightning"] !== "danger") fail("danger lightning attr wrong: " + JSON.stringify(fx.attrs));
+  const boltSvg = findByClass(fx, "doomcheck-lightning-svg");
+  if (!boltSvg) fail("lightning SVG missing");
+  if (boltSvg.attrs.viewBox !== "0 0 1280 720") fail("lightning viewBox wrong: " + boltSvg.attrs.viewBox);
+  if (findAllByClass(fx, "df-bolt-glow").length < 5) fail("jagged bolt glow paths missing");
+  if (findAllByClass(fx, "df-bolt-core").length < 5) fail("bolt core paths missing");
+
+  const pillResume = findByClass(body, "doomfilter-btn-resume");
+  if (!pillResume) fail("resume missing after pill-lightning scenario");
+  pillResume.dispatch("click");
+  await sleep(30);
+  if (pillHost.style.display === "none") fail("scan pill not restored after HUD dismiss");
+
+  // --- Lightning: GREEN jagged SVG on the VERIFIED trigger ---
+  const verifiedMarkers = findAllByClass(ytProgressContainer, "doomfilter-marker");
+  verifiedMarkers[2].dispatch("click");
+  await sleep(30);
+  fx = findByClass(body, "doomcheck-lightning-fx");
+  if (!fx) fail("lightning fx layer missing on verified trigger");
+  if (fx.attrs["data-lightning"] !== "safe") fail("safe lightning attr wrong: " + JSON.stringify(fx.attrs));
+  const verifiedResume = findByClass(body, "doomfilter-btn-resume");
+  if (verifiedResume) verifiedResume.dispatch("click");
+  await sleep(30);
+
+  // --- Pill fades + removes 2.5s after scan completes ---
+  messageListener(
+    { type: "DOOMFILTER_SCAN_PROGRESS", scan: { status: "complete", steps: [], armed: 4, part: 2, totalParts: 2, startedAt: Date.now() - 9000, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" } },
+    {},
+    () => {}
+  );
+  await sleep(30);
+  if (!pillHost._classes.has("is-fading")) fail("scan pill did not start fading on complete");
+  await sleep(2600);
+  if (findByClass(body, "doomfilter-scan-pill-host")) fail("scan pill was not removed after fade-out");
 
   console.log("PASS content trigger collision preserves both triggers");
   process.exit(0);

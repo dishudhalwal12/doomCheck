@@ -144,6 +144,12 @@
     discoveryIntervalId: 0,
     lastDiscoveryAt: 0,
     navigationTimers: [],
+    scanProgress: null,
+    scanPillHost: null,
+    scanPillEl: null,
+    scanPillRafId: 0,
+    scanPillHideTimer: 0,
+    scanPillLastTextAt: 0,
     captionPollTimer: 0,
     liveCaptionSegments: [],
     liveCaptionLocationKey: null,
@@ -451,6 +457,9 @@
       return;
     }
     rebuildMarkers();
+    if (state.scanPillHost) {
+      updateScanPillPosition();
+    }
     if (!state.overlayHost) {
       return;
     }
@@ -706,6 +715,7 @@
     state.overlayCard = null;
     state.overlayResumeButton = null;
     state.overlayMuteButton = null;
+    refreshScanPillVisibility();
 
     if (opts.stopSpeech !== false) {
       stopSpeech();
@@ -882,6 +892,271 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Live scan pill: subtle top-right on-video progress while a background
+  // scan runs (normal + fullscreen, hidden while a checkpoint HUD is open).
+  // -------------------------------------------------------------------------
+
+  function scanPillStepMessage(scan) {
+    var steps = scan && Array.isArray(scan.steps) ? scan.steps : [];
+    var chosen = null;
+    for (var i = steps.length - 1; i >= 0; i -= 1) {
+      if (steps[i] && steps[i].status === "running") {
+        chosen = steps[i];
+        break;
+      }
+    }
+    if (!chosen && steps.length) {
+      chosen = steps[steps.length - 1];
+    }
+    var message = chosen ? String(chosen.message || "") : "";
+    return message.replace(/^\u2713\s*/, "").trim();
+  }
+
+  function updateScanPillText() {
+    if (!state.scanPillEl || !state.scanProgress) {
+      return;
+    }
+    var scan = state.scanProgress;
+    var message = scanPillStepMessage(scan) || "Scanning\u2026";
+    var elapsed = 0;
+    if (Number(scan.startedAt) > 0) {
+      elapsed = Math.max(0, Math.floor((Date.now() - Number(scan.startedAt)) / 1000));
+    }
+    var armed = Number(scan.armed) || 0;
+    var stamp = formatTime(elapsed);
+    if (armed > 0) {
+      stamp += " \u00B7 " + armed + " armed";
+    }
+    var next = "\u26A1 DOOMFILTER \u00B7 " + message + " (" + stamp + ")";
+    if (state.scanPillEl.textContent !== next) {
+      state.scanPillEl.textContent = next;
+    }
+  }
+
+  function refreshScanPillVisibility() {
+    if (!state.scanPillHost) {
+      return;
+    }
+    var hudOpen = Boolean(state.overlayCard);
+    state.scanPillHost.style.display = hudOpen ? "none" : "";
+  }
+
+  function removeScanPill() {
+    if (state.scanPillHideTimer) {
+      window.clearTimeout(state.scanPillHideTimer);
+      state.scanPillHideTimer = 0;
+    }
+    if (state.scanPillRafId) {
+      cancelAnimationFrame(state.scanPillRafId);
+      state.scanPillRafId = 0;
+    }
+    if (state.scanPillHost) {
+      releaseHostPopover(state.scanPillHost);
+      try {
+        state.scanPillHost.remove();
+      } catch (error) {
+        /* ignore */
+      }
+    }
+    state.scanPillHost = null;
+    state.scanPillEl = null;
+    state.scanPillLastTextAt = 0;
+  }
+
+  function hideScanPillForHud() {
+    if (state.scanPillHideTimer) {
+      window.clearTimeout(state.scanPillHideTimer);
+      state.scanPillHideTimer = 0;
+    }
+    // Force-hidden directly: at showOverlay entry the new card is not yet
+    // assigned to state.overlayCard, so the visibility check would race.
+    if (state.scanPillHost) {
+      state.scanPillHost.style.display = "none";
+    }
+  }
+
+  function updateScanPillPosition() {
+    var host = state.scanPillHost;
+    if (!host) {
+      return;
+    }
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      removeScanPill();
+      return;
+    }
+    var fs = getFullscreenElement();
+    var fsIsMount = Boolean(fs && fs !== video && fs.nodeType === 1 && typeof fs.appendChild === "function");
+    var mount = fsIsMount ? fs : getNormalMount();
+    if (!mount) {
+      return;
+    }
+    if (host.parentNode !== mount) {
+      try {
+        mount.appendChild(host);
+      } catch (error) {
+        return;
+      }
+    }
+    if (fsIsMount) {
+      host.classList.add("doomfilter-scan-pill-host--fullscreen");
+      ensureHostPopover(host);
+      try {
+        if (typeof host.style.removeProperty === "function") {
+          host.style.removeProperty("left");
+          host.style.removeProperty("top");
+          host.style.removeProperty("width");
+          host.style.removeProperty("height");
+        }
+      } catch (error) {
+        /* ignore */
+      }
+      host.style.visibility = "visible";
+      return;
+    }
+    host.classList.remove("doomfilter-scan-pill-host--fullscreen");
+    releaseHostPopover(host);
+    var rect = video.getBoundingClientRect();
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    var x1 = Math.max(0, rect.left);
+    var y1 = Math.max(0, rect.top);
+    var x2 = Math.min(viewportWidth, rect.right);
+    var y2 = Math.min(viewportHeight, rect.bottom);
+    var width = Math.max(0, x2 - x1);
+    var height = Math.max(0, y2 - y1);
+    if (width < 2 || height < 2) {
+      host.style.visibility = "hidden";
+      return;
+    }
+    host.style.setProperty("position", "fixed", "important");
+    host.style.setProperty("left", x1 + "px", "important");
+    host.style.setProperty("top", y1 + "px", "important");
+    host.style.setProperty("width", width + "px", "important");
+    host.style.setProperty("height", height + "px", "important");
+    host.style.visibility = "visible";
+  }
+
+  function startScanPillLoop() {
+    if (state.scanPillRafId) {
+      return;
+    }
+    var tick = function () {
+      state.scanPillRafId = 0;
+      if (!state.scanPillHost) {
+        return;
+      }
+      updateScanPillPosition();
+      if (!state.scanPillHost) {
+        return;
+      }
+      var now = Date.now();
+      if (now - state.scanPillLastTextAt >= 500) {
+        state.scanPillLastTextAt = now;
+        updateScanPillText();
+        refreshScanPillVisibility();
+      }
+      state.scanPillRafId = window.requestAnimationFrame(tick);
+    };
+    state.scanPillRafId = window.requestAnimationFrame(tick);
+  }
+
+  function ensureScanPill() {
+    if (state.scanPillHost) {
+      return;
+    }
+    var host = document.createElement("div");
+    host.className = "doomfilter-scan-pill-host";
+    host.setAttribute("data-doomfilter", "scan-pill");
+    host.setAttribute("role", "presentation");
+    var pill = document.createElement("div");
+    pill.className = "doomfilter-scan-pill";
+    pill.setAttribute("aria-hidden", "true");
+    host.appendChild(pill);
+    state.scanPillHost = host;
+    state.scanPillEl = pill;
+    updateScanPillText();
+    updateScanPillPosition();
+    startScanPillLoop();
+  }
+
+  function handleScanProgress(scan) {
+    if (!scan || typeof scan !== "object") {
+      return;
+    }
+    state.scanProgress = scan;
+    var status = String(scan.status || "");
+    if (status === "running") {
+      if (state.scanPillHideTimer) {
+        window.clearTimeout(state.scanPillHideTimer);
+        state.scanPillHideTimer = 0;
+      }
+      if (state.scanPillHost) {
+        state.scanPillHost.classList.remove("is-fading");
+      }
+      ensureScanPill();
+      updateScanPillText();
+      refreshScanPillVisibility();
+    } else if (status === "complete") {
+      if (!state.scanPillHost) {
+        return;
+      }
+      state.scanPillHost.classList.add("is-fading");
+      if (state.scanPillHideTimer) {
+        window.clearTimeout(state.scanPillHideTimer);
+      }
+      state.scanPillHideTimer = window.setTimeout(function () {
+        state.scanPillHideTimer = 0;
+        removeScanPill();
+      }, 2500);
+    } else if (status === "error" || status === "superseded") {
+      removeScanPill();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Verdict lightning: jagged SVG bolts across the full video frame.
+  // RED (danger) for FALSE/CAP/MISLEADING/OUT_OF_CONTEXT, GREEN (safe) for
+  // VERIFIED. Built only with createElementNS (zero innerHTML).
+  // -------------------------------------------------------------------------
+
+  function buildLightningSvg(container) {
+    var svgNs = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(svgNs, "svg");
+    svg.setAttribute("viewBox", "0 0 1280 720");
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.setAttribute("class", "doomcheck-lightning-svg");
+    svg.setAttribute("aria-hidden", "true");
+
+    function addPath(d, kind) {
+      ["glow", "core"].forEach(function (layer) {
+        var path = document.createElementNS(svgNs, "path");
+        path.setAttribute("d", d);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke-linecap", "round");
+        path.setAttribute("stroke-linejoin", "round");
+        path.setAttribute("class", "df-bolt df-bolt-" + kind + " df-bolt-" + layer);
+        svg.appendChild(path);
+      });
+    }
+
+    var flash = document.createElementNS(svgNs, "rect");
+    flash.setAttribute("x", "0");
+    flash.setAttribute("y", "0");
+    flash.setAttribute("width", "1280");
+    flash.setAttribute("height", "720");
+    flash.setAttribute("class", "df-bolt-flash");
+    svg.appendChild(flash);
+
+    addPath("M180 -20 L150 180 L230 210 L120 420 L190 450 L90 740", "main");
+    addPath("M760 -20 L720 150 L800 180 L680 380 L750 410 L660 740", "main");
+    addPath("M1120 -20 L1090 140 L1150 170 L1060 330 L1100 360 L1030 560", "main");
+    addPath("M215 205 L95 300 L135 322", "branch");
+    addPath("M760 180 L885 262 L852 302", "branch");
+    container.appendChild(svg);
+  }
+
   function showOverlay(trigger) {
     detachOverlayKeyboard();
     if (state.overlayHost) {
@@ -908,14 +1183,18 @@
     host.classList.remove("doomfilter-theme-danger", "doomfilter-theme-verified");
     host.classList.add("doomfilter-theme-" + theme);
 
-    // Brief verdict-tinted lightning flash behind the Corner HUD card.
+    // Dramatic verdict-colored jagged SVG lightning behind the Corner HUD
+    // card: RED for danger verdicts, GREEN for VERIFIED (1500ms, 3-flash).
+    hideScanPillForHud();
     var fx = document.createElement("div");
     fx.className = "doomcheck-lightning-fx";
     fx.setAttribute("aria-hidden", "true");
+    fx.setAttribute("data-lightning", theme === "verified" ? "safe" : "danger");
+    buildLightningSvg(fx);
     host.appendChild(fx);
     window.setTimeout(function () {
       try { fx.remove(); } catch (error) { /* already detached */ }
-    }, 2000);
+    }, 1500);
     var card = document.createElement("div");
     card.className = "doomfilter-card doomfilter-theme-" + theme;
     card.setAttribute("role", "dialog");
@@ -2422,6 +2701,16 @@
         } catch (error) {
           sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
         }
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_SCAN_PROGRESS") {
+        try {
+          handleScanProgress(message.scan);
+        } catch (error) {
+          /* pill is ambient; never break scanning */
+        }
+        sendResponse({ ok: true });
         return false;
       }
 
