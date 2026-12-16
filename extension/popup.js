@@ -1404,6 +1404,57 @@
   // Actions: Scan + Demo
   // -------------------------------------------------------------------------
 
+  async function fetchBackgroundScanState(tabId) {
+    try {
+      var resp = await ext.runtime.sendMessage({ type: "DOOMFILTER_GET_SCAN_STATE", tabId: tabId });
+      return resp && resp.ok && resp.state ? resp.state : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function isLiveBackgroundScan(scanState) {
+    if (!scanState || scanState.status !== "running") {
+      return false;
+    }
+    // Orphan guard: a scan whose worker died mid-stream stops persisting
+    // updates; don't attach to a fossil state forever.
+    var updatedAt = Number(scanState.updatedAt || 0);
+    return !updatedAt || Date.now() - updatedAt < 120000;
+  }
+
+  // Reattach this popup to an already-running background scan (e.g. popup was
+  // closed and reopened mid-scan) instead of starting a duplicate that aborts
+  // the original and surfaces a stale "Scan cancelled." error.
+  function attachToBackgroundScan(tab, existingState) {
+    var seq = ++state.actionSeq;
+    clearStatusTimers();
+    setBusy(true, "scan");
+    if (existingState && existingState.deepfakeAnalysis) {
+      renderForensics(existingState.deepfakeAnalysis);
+    } else {
+      setForensicsAnalyzing();
+    }
+    if (existingState) {
+      applyScanState(existingState, seq);
+    }
+    var scanStartedAt = Date.now();
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
+      var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (state.streamStatusText) {
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 closing this popup won\u2019t stop it.");
+      } else {
+        setStatus("loading", "Scanning in background...", "Verifying claims against live sources." + suffix);
+      }
+    }, 500);
+    pollScanState(seq, tab.id);
+    return seq;
+  }
+
   function applyScanState(scanState, seq) {
     if (!scanState || seq !== state.actionSeq) {
       return;
@@ -1421,6 +1472,14 @@
       if (scanState.part) {
         setScanProgress(scanState.part, scanState.totalParts, scanState.armed);
       }
+      return;
+    }
+    // Stale cancellation from a scan superseded by a newer one: keep polling
+    // and let the live scan's state land instead of surfacing a dead error.
+    if (
+      scanState.status === "superseded" ||
+      (scanState.status === "error" && scanState.detail === "Scan cancelled.")
+    ) {
       return;
     }
     stopScanPoll();
@@ -1493,6 +1552,19 @@
         extensionTranscript = await collectExtensionTranscript(tab.id, info.platform);
       } catch (hintError) {
         extensionTranscript = null;
+      }
+      // Reuse a live background scan for this tab/URL instead of aborting it
+      // with a duplicate START_SCAN (the classic "Scan cancelled." loop when
+      // the popup is reopened mid-scan).
+      var existingScan = await fetchBackgroundScanState(tab.id);
+      if (
+        !forceRefresh &&
+        isLiveBackgroundScan(existingScan) &&
+        existingScan.url === canonicalizeScanUrl(tab.url)
+      ) {
+        console.log("[DoomFilter] scan transport: background (resuming)", existingScan.url);
+        attachToBackgroundScan(tab, existingScan);
+        return;
       }
       var scanMessage = {
         type: "DOOMFILTER_START_SCAN",
@@ -2061,6 +2133,24 @@
     loadSettings();
     refreshHealthStatus();
     await refreshActiveTab();
+    // Reattach to a still-running (or just-completed) background scan for
+    // this tab so reopening the popup resumes live progress + report.
+    try {
+      var tab = state.activeTab;
+      var info = state.tabInfo;
+      if (tab && tab.id && info && info.scanSupported) {
+        var existingScan = await fetchBackgroundScanState(tab.id);
+        var scanUrl = canonicalizeScanUrl(tab.url);
+        if (existingScan && existingScan.url === scanUrl && isLiveBackgroundScan(existingScan)) {
+          attachToBackgroundScan(tab, existingScan);
+        } else if (existingScan && existingScan.url === scanUrl && existingScan.status === "complete") {
+          state.lightningFiredForScan = true; // don't flash for a scan finished before reopening
+          applyScanState(existingScan, ++state.actionSeq);
+        }
+      }
+    } catch (error) {
+      /* background resume is best-effort; manual scan still works */
+    }
   }
 
   if (document.readyState === "loading") {

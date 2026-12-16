@@ -24,6 +24,7 @@ let installedListener = null;
 let menuClickListener = null;
 const sentToTab = [];
 const sessionStore = new Map();
+const persistLog = [];
 const createdMenus = [];
 const executedScripts = [];
 let menuRemoveAllCalls = 0;
@@ -60,6 +61,9 @@ const chromeFake = {
         return out;
       },
       set: async (items) => {
+        if (items && items.doomfilterScan) {
+          persistLog.push(JSON.parse(JSON.stringify(items.doomfilterScan)));
+        }
         for (const [k, v] of Object.entries(items)) sessionStore.set(k, v);
       }
     },
@@ -87,6 +91,7 @@ const chunks = [joined.slice(0, cut), joined.slice(cut)];
 const encoder = new TextEncoder();
 
 let lastFetchBody = null;
+let streamCallCount = 0;
 const contextFetches = [];
 async function fakeFetch(url, options) {
   const urlText = String(url);
@@ -100,6 +105,25 @@ async function fakeFetch(url, options) {
   if (!urlText.endsWith("/analyze/stream")) throw new Error("unexpected url " + url);
   if (!options.headers["X-API-Key"]) throw new Error("missing api key header");
   lastFetchBody = JSON.parse(options.body);
+  streamCallCount += 1;
+  if (streamCallCount === 2) {
+    // Supersede scenario: this stream hangs until aborted.
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: () => new Promise((resolve, reject) => {
+            const onAbort = () => { const e = new Error("aborted"); e.name = "AbortError"; reject(e); };
+            if (options.signal && options.signal.addEventListener) {
+              if (options.signal.aborted) onAbort();
+              else options.signal.addEventListener("abort", onAbort, { once: true });
+            }
+          })
+        })
+      }
+    };
+  }
   let i = 0;
   return {
     ok: true,
@@ -247,6 +271,35 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const lastToast = executedScripts[executedScripts.length - 1];
   if (!String(lastToast.args[1]).includes("blob:")) {
     fail("blob: error toast missing guidance: " + JSON.stringify(lastToast.args));
+  }
+
+  // Supersede race: scan A (tab 11) hangs mid-stream; scan B for the same tab
+  // aborts A. A's "Scan cancelled." must never overwrite B's persisted state.
+  const logMark = persistLog.length;
+  messageListener(
+    { type: "DOOMFILTER_START_SCAN", tabId: 11, url: "https://www.youtube.com/watch?v=hang", forceRefresh: false, apiKey: "k" },
+    {},
+    () => {}
+  );
+  await sleep(80);
+  const runningA = sessionStore.get("doomfilterScan");
+  if (!runningA || runningA.status !== "running" || runningA.tabId !== 11) {
+    fail("hanging scan A did not persist running state: " + JSON.stringify(runningA));
+  }
+  messageListener(
+    { type: "DOOMFILTER_START_SCAN", tabId: 11, url: "https://www.youtube.com/watch?v=x", forceRefresh: false, apiKey: "k" },
+    {},
+    () => {}
+  );
+  await sleep(400);
+  const finalB = sessionStore.get("doomfilterScan");
+  if (!finalB || finalB.status !== "complete") {
+    fail("superseding scan B did not complete cleanly: " + JSON.stringify(finalB));
+  }
+  if (finalB.detail === "Scan cancelled.") fail("final state is the stale cancellation");
+  const cancelledAfterB = persistLog.slice(logMark).filter((s) => s.detail === "Scan cancelled.");
+  if (cancelledAfterB.length) {
+    fail("superseded scan A persisted a cancellation over B: " + JSON.stringify(cancelledAfterB));
   }
 
   console.log("PASS background stream appends parts + forensics and persists state");

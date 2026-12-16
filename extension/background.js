@@ -23,7 +23,13 @@
     return (ext.storage && ext.storage.local) || null;
   }
 
-  async function persistScan(state) {
+  async function persistScan(state, controller) {
+    // Superseded scans (aborted by a newer START_SCAN for the same tab) must
+    // never overwrite the newer scan's persisted state -- in particular their
+    // "Scan cancelled." error landing in finally after the new scan started.
+    if (controller && state && state.tabId && activeScans.get(state.tabId) !== controller) {
+      return;
+    }
     var store = sessionStorage();
     if (!store) return;
     try {
@@ -96,7 +102,7 @@
       detail: "",
       updatedAt: Date.now()
     };
-    await persistScan(state);
+    await persistScan(state, controller);
 
     function noteTrigger(trigger) {
       state.armed += 1;
@@ -188,7 +194,7 @@
             state.detail = String(event.detail || "Scan failed.");
           }
           state.updatedAt = Date.now();
-          await persistScan(state);
+          await persistScan(state, controller);
           if (state.status === "error") break;
         }
         if (state.status === "error") break;
@@ -199,8 +205,15 @@
       }
     } catch (error) {
       if (error && error.name === "AbortError") {
-        state.status = "error";
-        state.detail = "Scan cancelled.";
+        if (activeScans.get(tabId) !== controller) {
+          // Superseded by a newer scan for this tab: stay silent (persistScan
+          // is generation-guarded) instead of flashing "Scan cancelled."
+          state.status = "superseded";
+          state.detail = "";
+        } else {
+          state.status = "error";
+          state.detail = "Scan cancelled.";
+        }
       } else {
         state.status = "error";
         state.detail = error && error.message ? String(error.message) : "Backend offline. Start it with: cd backend && python main.py";
@@ -212,7 +225,7 @@
       }
       state.totalTriggers = state.totalTriggers || state.armed;
       state.updatedAt = Date.now();
-      await persistScan(state);
+      await persistScan(state, controller);
       if (activeScans.get(tabId) === controller) activeScans.delete(tabId);
     }
     return state;
