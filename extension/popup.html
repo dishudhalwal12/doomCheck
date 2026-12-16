@@ -8,6 +8,14 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
+  <div class="doom-lightning-overlay" id="doomLightningOverlay" aria-hidden="true">
+    <svg class="doom-lightning-svg" viewBox="0 0 384 480" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+      <path class="doom-bolt doom-bolt-main" d="M210 0 L155 125 L220 140 L130 290 L195 305 L95 480" fill="none" stroke="#10B981" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path class="doom-bolt doom-bolt-branch" d="M175 130 L95 205 L125 220" fill="none" stroke="#00E59B" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+      <path class="doom-bolt doom-bolt-branch" d="M165 295 L275 355 L245 385" fill="none" stroke="#10B981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div class="doom-lightning-badge">DOOMFILTER · VERDICT LOCKED</div>
+  </div>
   <main class="popup" id="app">
     <header class="topbar">
       <div class="brand">
@@ -17,10 +25,13 @@
           <p class="brand-tag">INSTANT VIDEO FACT-CHECK</p>
         </div>
       </div>
-      <span class="health-pill" id="healthPill" data-state="unknown" title="Live backend / forensics status">
-        <span class="health-dot" aria-hidden="true"></span>
-        <span id="healthLabel">…</span>
-      </span>
+      <div class="header-cluster">
+        <span class="health-pill" id="healthPill" data-state="unknown" title="Live backend / forensics status">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="healthLabel">…</span>
+        </span>
+        <button type="button" class="version-chip" id="floatBtn" title="Pop out as a draggable widget on the page">FLOAT ↗</button>
+      </div>
     </header>
 
     <section class="target-pill" aria-labelledby="activeTabLabel">
@@ -76,6 +87,14 @@
         <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
         <span class="switch-state" id="toggleState" data-on="true">ON</span>
       </label>
+    </section>
+
+    <section class="verdict-report-panel" id="verdictReportPanel" hidden aria-label="Final fact-check conclusion">
+      <div class="verdict-report-head">
+        <span class="eyebrow">FINAL CONCLUSION</span>
+        <span class="verdict-summary-pill" id="verdictSummaryPill">—</span>
+      </div>
+      <div class="verdict-report-list" id="verdictReportList"></div>
     </section>
 
     <footer class="footer">

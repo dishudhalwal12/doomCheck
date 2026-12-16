@@ -636,3 +636,209 @@ input {
     animation: none !important;
   }
 }
+
+/* Header cluster (health pill + FLOAT) -------------------------------------- */
+
+.header-cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.version-chip {
+  padding: 5px 9px;
+  border: 1px solid var(--df-line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--df-muted);
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+}
+
+.version-chip:hover {
+  color: var(--df-emerald);
+  border-color: rgba(16, 185, 129, 0.5);
+}
+
+.eyebrow {
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  color: var(--df-dim);
+}
+
+/* Verdict-locked lightning flash (2s, fires once per scan) ------------------- */
+
+.doom-lightning-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 35%, rgba(16, 185, 129, 0.22), rgba(7, 9, 11, 0.88) 72%);
+}
+
+.doom-lightning-overlay.active {
+  animation: doom-lightning-flash 2s ease-out forwards;
+}
+
+.doom-lightning-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 0 10px #10B981) drop-shadow(0 0 22px rgba(16, 185, 129, 0.6));
+}
+
+.doom-lightning-badge {
+  position: relative;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(7, 9, 11, 0.92);
+  border: 1px solid #10B981;
+  color: #00E59B;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  box-shadow: 0 0 24px rgba(16, 185, 129, 0.4);
+}
+
+@keyframes doom-lightning-flash {
+  0% { opacity: 0; }
+  8% { opacity: 1; }
+  16% { opacity: 0.35; }
+  26% { opacity: 1; }
+  45% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+
+/* Final Conclusion report panel ---------------------------------------------- */
+
+.verdict-report-panel {
+  padding: 10px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--df-line);
+}
+
+.verdict-report-panel[hidden] {
+  display: none;
+}
+
+.verdict-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.verdict-summary-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+  color: #00E59B;
+}
+
+.verdict-summary-pill[data-kind="danger"] {
+  border-color: rgba(225, 29, 72, 0.55);
+  background: rgba(225, 29, 72, 0.14);
+  color: #FB7185;
+}
+
+.verdict-report-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.verdict-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(7, 9, 11, 0.65);
+  border: 1px solid var(--df-line);
+}
+
+.verdict-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.verdict-item-tag {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: #00E59B;
+}
+
+.verdict-item-tag[data-kind="danger"] {
+  color: #FB7185;
+}
+
+.verdict-item-time {
+  font-size: 10px;
+  color: var(--df-dim);
+  font-family: ui-monospace, monospace;
+}
+
+.verdict-item-headline {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--df-text);
+  margin-bottom: 3px;
+}
+
+.verdict-item-exp {
+  font-size: 11.5px;
+  color: var(--df-muted);
+  line-height: 1.4;
+}
+
+.verdict-item-sources {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.verdict-item-sources a {
+  display: inline-block;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #00E59B;
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.verdict-load-more {
+  margin-top: 2px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px dashed rgba(16, 185, 129, 0.45);
+  color: #00E59B;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}

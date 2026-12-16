@@ -36,6 +36,7 @@ class FakeElement {
   constructor(tag) {
     this.tagName = (tag || "div").toUpperCase();
     this.children = [];
+    this.childNodes = this.children;
     this.dataset = {};
     this.style = {};
     this.classList = new FakeClassList();
@@ -139,7 +140,7 @@ const chromeFake = {
 
 const streamLines = [
   JSON.stringify({ type: "meta", total_parts: 2, duration_sec: 300, transcript_source: "captions" }),
-  JSON.stringify({ type: "part_ready", part: 1, total_parts: 2, triggers: [{ id: "claim_1", trigger_sec: 20, verdict: "FALSE", headline: "First", claim: "first claim" }] }),
+  JSON.stringify({ type: "part_ready", part: 1, total_parts: 2, triggers: [{ id: "claim_1", trigger_sec: 20, verdict: "FALSE", headline: "First", claim: "first claim", explanation: "first explanation", sources: [{ title: "Src", url: "https://example.com/a" }] }] }),
   JSON.stringify({ type: "part_ready", part: 2, total_parts: 2, triggers: [{ id: "claim_2", trigger_sec: 120, verdict: "VERIFIED", headline: "Second", claim: "second claim" }] }),
   JSON.stringify({
     type: "forensics_ready",
@@ -268,6 +269,32 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (statusTitle !== "Armed: 3 checkpoints ready") {
     fail("final status title wrong: " + statusTitle);
   }
+
+  // Final Conclusion report rendered from accumulated streamed triggers,
+  // while armTab appends (asserted above) still fired for the overlay.
+  const reportPanel = elementById("verdictReportPanel");
+  if (reportPanel.hidden !== false) fail("verdict report panel stayed hidden after completion");
+  const reportList = elementById("verdictReportList");
+  if (reportList.children.length !== 3) {
+    fail("report should show 2 cards + Load More, got " + reportList.children.length + " children");
+  }
+  const summaryPill = elementById("verdictSummaryPill");
+  if (summaryPill.textContent !== "DEEPFAKE / FALSE" || summaryPill.dataset.kind !== "danger") {
+    fail("summary pill wrong: " + summaryPill.textContent + "/" + summaryPill.dataset.kind);
+  }
+  const loadMore = reportList.children[reportList.children.length - 1];
+  loadMore.dispatch("click");
+  if (reportList.children.length < 4) fail("Load More did not append remaining card");
+
+  // Lightning fired exactly once for this scan (still in its 2s window).
+  const lightning = elementById("doomLightningOverlay");
+  if (!lightning.classList.contains("active")) fail("lightning overlay did not fire on completion");
+
+  // FLOAT button bound; without scripting support it hints instead of throwing.
+  const floatBtn = elementById("floatBtn");
+  if (!(floatBtn.listeners.click || []).length) fail("popup did not bind FLOAT button click");
+  floatBtn.dispatch("click");
+  await sleep(30);
 
   console.log("PASS popup-stream appends parts live, forwards hint, never calls sync /analyze");
   process.exit(0);
