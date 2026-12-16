@@ -31,17 +31,18 @@ docker run -p 127.0.0.1:8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12
 - Layered timestamped transcripts for YouTube: `youtube-transcript-api` en/hi captions → any-language caption tracks → signed `timedtext` (Innertube/player tracks, JSON3 or SRV3) → extension-supplied timedtext/live-caption fallback → `yt-dlp` + `faster-whisper` (`base`, `int8`, VAD). X/Twitter and Instagram use audio transcription.
 - Two-phase analysis (patterns adapted from the `live-fact-checker` reference study, see `REFERENCE_AUDIT.md`): overlapping 90s transcript windows identify specifically anchored claims with separate assertion/counterevidence queries → 12–20s pacing filter (default 14s) → sequential verification queue with primary + counterevidence `ddgs` searches, claimed-vs-found verdict prompts, and adaptive rate-limit backoff.
 - Manifest V3 extension for Chrome and Firefox: popup URL detection, live status, auto-pausing overlay, clickable sources, speech synthesis, **Resume Video**, **Mute Voice**, and toggle persistence.
-- `GET /demo-timeline` with mock checkpoints at 10s, 25s, and 42s.
-- V2 multimodal deepfake forensics on every timeline (`deepfake_analysis`): claim-guided 4s sampling, ViT spatial classifier + FFT artifact score + MediaPipe lip-sync correlation, late fusion verdict, and an auto-injected deepfake checkpoint trigger on detection/mismatch. The popup shows a Forensics Telemetry Pill and forensics triggers show score/lip-sync badges in the overlay. (`deepfake_status` remains as a deprecated alias mirroring the analysis status.)
+- Two independent popup actions: green **Scan This Video** (`/analyze` or `/analyze/stream`, fact-check/web-search only) and matching green **Detect Deepfake** (`POST /analyze-deepfake`, deepfake forensics only, no LLM key needed).
+- Standalone deepfake detection samples up to 3 windows across the whole video (4s each), scores face crops with the Wvolf ViT classifier + FFT artifact score, checks MediaPipe lip-sync correlation when enough face frames are available, and late-fuses them into an honest verdict (`AUTHENTIC`, `SUSPICIOUS_MANIPULATION`, `DEEPFAKE_DETECTED`, or `NO_FACE_DETECTED`). Confident detections return a deepfake checkpoint that the overlay arms and displays with score/lip-sync badges. The popup shows a Forensics Telemetry Panel and verdict report for the deepfake run. (`GET /demo-timeline` remains a backend-only mock endpoint for API smoke tests; the extension has no demo overlay feature.)
 
 ## System Architecture
 
 ```mermaid
 flowchart LR
-  A[Browser Extension popup and on-video overlay] --> B[FastAPI backend POST /analyze]
+  A[Browser Extension popup and on-video overlay] --> B[POST /analyze or /analyze/stream]
+  A --> F[POST /analyze-deepfake]
   B --> C[Transcript layer Innertube timedtext or Whisper]
   B --> D[Fact-check 2-phase claims plus counterevidence search]
-  B --> E[Forensics ViT plus FFT plus MediaPipe lip-sync]
+  F --> E[Deepfake forensics multi-window ViT plus FFT plus lip-sync]
   D --> A
   E --> A
   A --> G[Auto-pause overlay stickers plus voice readout]
@@ -78,7 +79,7 @@ doomCheck/
 │   ├── workflows/          # ci.yml + release.yml (GH Releases + GHCR)
 │   └── ISSUE_TEMPLATE/
 ├── backend/
-│   ├── main.py             # FastAPI app (/analyze, /demo-timeline, /health)
+│   ├── main.py             # FastAPI app (/analyze, /analyze/stream, /analyze-deepfake, /health)
 │   ├── transcript_service.py
 │   ├── factcheck_service.py
 │   ├── deepfake_service.py
@@ -119,7 +120,7 @@ python main.py
 
 The API listens on `http://127.0.0.1:8000` (interactive docs at `/docs`). `uvicorn main:app --host 127.0.0.1 --port 8000` works too.
 
-`GET /demo-timeline` and `/health` work without an LLM key. `POST /analyze` needs one OpenAI-compatible provider configured in `backend/.env`:
+`GET /health`, `GET /demo-timeline` (API smoke fixture), and `POST /analyze-deepfake` work without an LLM key. `POST /analyze` and `POST /analyze/stream` need one OpenAI-compatible provider configured in `backend/.env`:
 
 | Provider | `LLM_BASE_URL` | `LLM_MODEL` example |
 | --- | --- | --- |
@@ -133,19 +134,23 @@ Important backend notes:
 - `yt-dlp` cannot download many X/Instagram posts without a logged-in session. Export a Netscape-format cookies file and point `YTDLP_COOKIES_FILE` at it in `.env`.
 - There is no caching of any kind: no SQLite timeline cache, no refresh-bypass flag, no rescan button. Every scan is fresh and live, so a healthy extension-supplied transcript hint (>=10 segments) is used instantly with no shared-cache poisoning risk. (`backend/doomfilter.db`, if an old checkout still has one, is simply never read again; delete it freely.)
 - Providers: pure OpenCode Go, pure Groq, or hybrid via `LLM_FAST_BASE_URL`/`LLM_FAST_API_KEY`/`LLM_FAST_MODEL` (Phase 1 only; each defaults to its `LLM_*` counterpart). Reasoning params and generous token budgets apply only to reasoning endpoints (OpenCode Go); Groq-class endpoints get lean budgets (`LLM_MAX_TOKENS_PHASE1/2` override). `PART_CONCURRENCY` (default 3) fans out Parts 2-N; Part 1 always arms first. Groq Whisper (`GROQ_API_KEY`) uses `/audio/translations` + `whisper-large-v3` after 16kHz/32kbps downsampling, falling through to local `faster-whisper` (`task=translate`). See the provider presets in `backend/.env.example`.
-- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, plus access: `CORS_ALLOW_ORIGINS` (exact-origin override list), `DOOMFILTER_API_KEY` (optional `X-API-Key` enforcement on `POST /analyze`; empty = off), `ANALYZE_RATE_LIMIT_PER_MIN` (per-IP sliding window, default 10, `0` disables, HTTP 429 + `Retry-After`), `YOUTUBE_INNERTUBE_CLIENT_VERSION` (default `20.10.38`), plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL`, `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT`, `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
+- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, plus access: `CORS_ALLOW_ORIGINS` (exact-origin override list), `DOOMFILTER_API_KEY` (optional `X-API-Key` enforcement on `POST /analyze`; empty = off), `ANALYZE_RATE_LIMIT_PER_MIN` (per-IP sliding window, default 10, `0` disables, HTTP 429 + `Retry-After`), `YOUTUBE_INNERTUBE_CLIENT_VERSION` (default `20.10.38`), plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL` (Wvolf primary, prithiv fallback), `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT` (default 720), `DEEPFAKE_SCAN_WINDOWS` (default 3), `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
 - Reference-study upgrades: the extension passively captures live captions (hybrid debounce + window) and can fetch signed timedtext in the YouTube page (MAIN world) as a fallback hint for the backend. See `docs/REFERENCE_AUDIT.md` for what was adopted, adapted, or intentionally not copied (no side panel; backend Whisper instead of browser Whisper).
 
 Quick API checks:
 
 ```bash
 curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/demo-timeline
 
 curl -X POST http://127.0.0.1:8000/analyze \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://www.youtube.com/watch?v=aircAruvnKk"}'
 # every scan is always fresh/live -- there is no cache to bypass
+
+curl -X POST http://127.0.0.1:8000/analyze-deepfake \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://www.youtube.com/watch?v=aircAruvnKk"}'
+# independent deepfake-only pipeline; does not need an LLM key
 ```
 
 ## Tests, lint & releasing
@@ -179,9 +184,9 @@ git push origin v1.0.0
 
 1. Start the backend and open a YouTube, X/Twitter, or Instagram video.
 2. Click the DoomFilter toolbar icon. The popup shows the active tab URL and its platform.
-3. Click **Scan This Video**. The status indicator moves through `Fetching transcript...` → `Verifying claims...` → `Armed: X checkpoints ready`.
-4. Close the popup and keep watching. At each checkpoint the video pauses, the verdict card appears over the player, and the voice script is read aloud. Use **Resume Video** (or `Esc`) to continue and **Mute Voice** to stop/mute speech without resuming.
-5. **Test Demo Overlay** works without scanning. It loads `/demo-timeline`, cues playback to 1.5s before the 10s checkpoint, and runs the three demo verdicts (10s, 25s, 42s). Use a clip at least ~45s long. If autoplay is blocked, close the popup and press play; the first pause arrives about 1.5s later.
+3. Click **Scan This Video** to fact-check claims against live web search. The status indicator moves through `Fetching transcript...` → `Cross-checking sources...` → `Armed: X checkpoints ready`.
+4. Optionally click **Detect Deepfake** to run the separate deepfake-only pipeline. It samples up to 3 windows across the whole video, fills the Forensics Telemetry Panel (face integrity, lip-sync, score) and verdict report, and arms a deepfake checkpoint when manipulation is detected. It does not run fact-check/web search and needs no LLM key.
+5. Close the popup and keep watching. At each checkpoint the video pauses, the verdict card appears over the player, and the voice script is read aloud. Use **Resume Video** (or `Esc`) to continue and **Mute Voice** to stop/mute speech without resuming.
 6. The **Auto-Pause & Voice Readout** toggle persists via extension storage. Turning it off while a card is open closes the card and releases the pause.
 
 Behavior details:
@@ -189,7 +194,7 @@ Behavior details:
 - The content script finds the largest visible `<video>`, including inside open shadow roots, and re-checks on DOM mutations and SPA navigation.
 - A checkpoint fires only when `video.currentTime` is between `trigger_sec` and `trigger_sec + 1.5`. Each checkpoint fires once per playback; scrubbing backward before its timestamp resets it.
 - The overlay mounts inside the fullscreen container when one exists. If the raw `<video>` itself is native-fullscreen (which cannot render DOM children), DoomFilter exits that fullscreen state so the card stays visible.
-- Scanning is enabled on individual video/post URLs; the demo works on any normal HTTP(S) page with an HTML5 video, which is handy for local testing.
+- Both Scan This Video and Detect Deepfake are enabled on individual video/post URLs (YouTube, X/Twitter, Instagram). Fact-check and deepfake state are kept separate in the popup and overlay.
 
 ## Verdicts and stickers
 
@@ -202,41 +207,53 @@ Behavior details:
 
 ## API response shape
 
+`POST /analyze` and `/analyze/stream` return fact-check triggers only; deepfake forensics is represented by a skipped placeholder (`deepfake_status: "SKIPPED"`, verdict `DISABLED_FOR_FACTCHECK_MODE`) and is never run there.
+
+`POST /analyze-deepfake` returns the independent deepfake analysis and optional deepfake checkpoint:
+
 ```json
 {
   "url": "https://www.youtube.com/watch?v=...",
+  "deepfake_status": "COMPLETED",
   "deepfake_analysis": {
     "status": "COMPLETED",
     "verdict": "AUTHENTIC",
-    "deepfake_score": 0.18,
-    "visual_vit_prob": 0.14,
-    "fft_artifact_score": 0.22,
-    "lip_sync_correlation": 0.78,
-    "lip_sync_status": "SYNCED",
-    "sampled_window_sec": [14.0, 18.0],
-    "frames_analyzed": 8
+    "reason": "Appears natural / authentic (ViT AI-score: 15%, FFT artifact score: 0%).",
+    "deepfake_score": 0.13,
+    "visual_vit_prob": 0.15,
+    "fft_artifact_score": 0.0,
+    "lip_sync_correlation": null,
+    "lip_sync_status": "UNKNOWN",
+    "sampled_window_sec": [78.0, 82.0],
+    "frames_analyzed": 4,
+    "windows_analyzed": [[0.0, 4.0], [39.0, 43.0], [78.0, 82.0]]
   },
-  "deepfake_status": "COMPLETED",
-  "triggers": [
-    {
-      "id": "claim_1",
-      "trigger_sec": 18.4,
-      "verdict": "OUT_OF_CONTEXT",
-      "sticker": "DOOM_CONTEXT",
-      "headline": "Clip Missing Context",
-      "claim": "Short quote of what was said",
-      "explanation": "Clear 1-2 sentence explanation with original date/context.",
-      "voice_script": "Short punchy spoken alert for text-to-speech.",
-      "sources": [{ "title": "Source Title", "url": "https://..." }]
-    }
-  ]
+  "deepfake_trigger": null,
+  "triggers": []
+}
+```
+
+A fact-check trigger looks like:
+
+```json
+{
+  "id": "claim_1",
+  "trigger_sec": 18.4,
+  "verdict": "OUT_OF_CONTEXT",
+  "sticker": "DOOM_CONTEXT",
+  "headline": "Clip Missing Context",
+  "claim": "Short quote of what was said",
+  "explanation": "Clear 1-2 sentence explanation with original date/context.",
+  "voice_script": "Short punchy spoken alert for text-to-speech.",
+  "sources": [{ "title": "Source Title", "url": "https://..." }]
 }
 ```
 
 ## V2 notes
 
-- Deepfake forensics inspect one claim-guided 4s window (ending at the first flagged trigger, or 5–9s with no claims), so CPU cost stays bounded on long videos. Set `DEEPFAKE_ENABLED=false` to skip clip download/inference entirely (analysis reports `SKIPPED`).
-- If the verdict is `DEEPFAKE_DETECTED` or lip-sync is `LIP_SYNC_MISMATCH`, a high-priority deepfake checkpoint is injected into `triggers` and included with the timeline; the popup telemetry pill shows face-integrity and lip-sync scores after every scan/demo.
+- Fact-check and deepfake detection are independent pipelines. `POST /analyze` and `POST /analyze/stream` never download clips or run deepfake inference; `POST /analyze-deepfake` never needs an LLM key or transcript.
+- The standalone deepfake pipeline probes the video duration and samples up to `DEEPFAKE_SCAN_WINDOWS` (default 3) evenly spread 4s windows across the whole video instead of a single claim-guided window. Set `DEEPFAKE_ENABLED=false` to skip clip download/inference entirely (analysis reports `SKIPPED`).
+- The ViT model is the primary signal (Wvolf primary, prithiv fallback; 720p target height) with a small FFT auxiliary weight; lip-sync only contributes when at least 5 face frames with real mouth movement are available. The UI derives its risk label from the backend verdict and floors percentages so a sub-threshold score cannot round up to a misleading "REAL • 45%". On `DEEPFAKE_DETECTED` (or suspicious manipulation with lip-sync mismatch), `/analyze-deepfake` returns a high-priority deepfake checkpoint trigger that the overlay arms and displays with score/lip-sync badges.
 
 - Claims with insufficient live-search evidence are skipped rather than labeled without support, so a scan can arm fewer checkpoints than claims spoken.
 - The popup’s `Verifying claims...` status is a timed hint while the single `/analyze` request runs; the backend does not stream per-phase progress in V2.

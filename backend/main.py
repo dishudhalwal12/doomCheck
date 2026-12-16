@@ -5,9 +5,11 @@ Run from this directory:
     # or: uvicorn main:app --host 127.0.0.1 --port 8000
 
 Endpoints:
-    POST /analyze        Analyze a YouTube, X/Twitter, or Instagram video URL.
-    GET  /demo-timeline  Three mock checkpoints at 10s, 25s, and 42s.
-    GET  /health         Lightweight connectivity check.
+    POST /analyze           Fact-check pipeline: transcript -> claims -> web verification.
+    POST /analyze/stream    Streaming fact-check pipeline (NDJSON).
+    POST /analyze-deepfake  Independent deepfake forensics pipeline (no LLM needed).
+    GET  /demo-timeline     Three mock checkpoints at 10s, 25s, and 42s.
+    GET  /health            Lightweight connectivity check.
 """
 
 from __future__ import annotations
@@ -39,15 +41,15 @@ try:  # Running as a package: uvicorn backend.main:app
     from .deepfake_service import (
         analyze_image_bytes,
         analyze_image_url,
-        build_deepfake_trigger,  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
+        build_deepfake_trigger,
         get_deepfake_runtime_status,
     )
-    from .deepfake_service import analyze_video as analyze_deepfake_video  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
+    from .deepfake_service import analyze_video_full as analyze_deepfake_video_full
     from .factcheck_service import (
         FactCheckConfigError,
         FactCheckError,
         LLMRateLimitError,
-        _skipped_deepfake_analysis,  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
+        _skipped_deepfake_analysis,
         analyze_text_claims,
         build_timeline,
         ensure_llm_configured,
@@ -67,15 +69,15 @@ except ImportError:  # Running from inside backend/: uvicorn main:app / python m
     from deepfake_service import (
         analyze_image_bytes,
         analyze_image_url,
-        build_deepfake_trigger,  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
+        build_deepfake_trigger,
         get_deepfake_runtime_status,
     )
-    from deepfake_service import analyze_video as analyze_deepfake_video  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
+    from deepfake_service import analyze_video_full as analyze_deepfake_video_full
     from factcheck_service import (
         FactCheckConfigError,
         FactCheckError,
         LLMRateLimitError,
-        _skipped_deepfake_analysis,  # noqa: F401  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS
+        _skipped_deepfake_analysis,
         analyze_text_claims,
         build_timeline,
         ensure_llm_configured,
@@ -238,10 +240,9 @@ class TimelineResponse(BaseModel):
 app = FastAPI(
     title="DoomFilter API",
     description=(
-        "Instant timestamped video fact-checking with V2 multimodal deepfake & "
-        "lip-sync forensics. Covers transcript extraction, live web verification "
-        "(including out-of-context quotes), overlay triggers, and claim-guided "
-        "deepfake_analysis on every timeline."
+        "Instant timestamped video fact-checking (transcript extraction + live web "
+        "verification + overlay triggers) and an independent deepfake detection "
+        "pipeline (POST /analyze-deepfake: ViT face forensics, FFT, and lip-sync)."
     ),
     version="2.0.0",
 )
@@ -310,7 +311,8 @@ def _analyze_rate_limit_per_min() -> int:
     return max(0, min(100_000, value))
 
 
-# TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
+# Fact-check timelines keep an explicit placeholder: deepfake forensics runs
+# only through its own pipeline (POST /analyze-deepfake).
 _DISABLED_DEEPFAKE_PLACEHOLDER: dict = {
     "status": "SKIPPED",
     "verdict": "DISABLED_FOR_FACTCHECK_MODE",
@@ -350,6 +352,8 @@ def root() -> dict[str, str]:
         "service": "DoomFilter",
         "version": "2.0.0",
         "health": "/health",
+        "analyze": "/analyze",
+        "analyze_deepfake": "/analyze-deepfake",
         "demo": "/demo-timeline",
         "docs": "/docs",
     }
@@ -400,42 +404,11 @@ def analyze(payload: AnalyzeRequest, request: Request) -> dict:
         segments, _relied_on_client_hint, _transcript_kind = _resolve_segments(payload, url)
         timeline = build_timeline(url, segments, video_title=_clean_video_title(payload))
 
-        # V2: claim-guided deepfake & lip-sync forensics on the timeline.
-        # Fail-soft: forensics problems never discard the fact-check timeline.
-        try:
-            deepfake_analysis = analyze_deepfake_video(url, timeline.get("triggers") or [])
-        except Exception:
-            logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
-            deepfake_analysis = dict(timeline.get("deepfake_analysis") or {})
-            deepfake_analysis.update({"status": "FAILED", "verdict": "UNKNOWN"})
+        # Fact-check pipeline only: deepfake forensics is an independent
+        # pipeline exposed at POST /analyze-deepfake. Never mix the two.
         timeline = dict(timeline)
-        timeline["deepfake_analysis"] = deepfake_analysis
-        timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")
-#         # V2: claim-guided deepfake & lip-sync forensics on the timeline.
-#         # Fail-soft: forensics problems never discard the fact-check timeline.
-#         try:
-#             deepfake_analysis = analyze_deepfake_video(url, timeline.get("triggers") or [])
-#         except Exception:
-#             logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
-#             deepfake_analysis = dict(timeline.get("deepfake_analysis") or {})
-#             deepfake_analysis.update({"status": "FAILED", "verdict": "UNKNOWN"})
-#         timeline = dict(timeline)
-#         timeline["deepfake_analysis"] = deepfake_analysis
-#         timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")
-#         deepfake_trigger = build_deepfake_trigger(
-#             deepfake_analysis, len(timeline.get("triggers") or [])
-#         )
-#         if deepfake_trigger is not None:
-#             merged_triggers = [*(timeline.get("triggers") or []), deepfake_trigger]
-#             merged_triggers.sort(key=lambda item: float(item.get("trigger_sec") or 0.0))
-#             timeline["triggers"] = merged_triggers
-#             logger.info(
-#                 "Injected deepfake checkpoint at %.2fs for %s (verdict=%s, lip_sync=%s).",
-#                 float(deepfake_trigger.get("trigger_sec") or 0.0),
-#                 url,
-#                 deepfake_analysis.get("verdict"),
-#                 deepfake_analysis.get("lip_sync_status"),
-#             )
+        timeline["deepfake_analysis"] = dict(_DISABLED_DEEPFAKE_PLACEHOLDER)
+        timeline["deepfake_status"] = "SKIPPED"
     except UnsupportedUrlError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FactCheckConfigError as exc:
@@ -507,6 +480,69 @@ class AnalyzeTextRequest(BaseModel):
 class AnalyzeImageRequest(BaseModel):
     image_url: str | None = None
     image_base64: str | None = None
+
+
+class AnalyzeDeepfakeRequest(BaseModel):
+    url: str = Field(
+        ...,
+        min_length=1,
+        max_length=2048,
+        description="Video URL to analyze for deepfake artifacts (YouTube, X/Twitter, or Instagram).",
+    )
+    video_title: str | None = Field(default=None, max_length=300)
+
+    @field_validator("url")
+    @classmethod
+    def strip_url(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("url must not be blank")
+        return stripped
+
+
+@app.post("/analyze-deepfake")
+def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request) -> dict:
+    """Independent deepfake detection pipeline (no LLM / fact-check required).
+
+    Samples multiple windows across the whole video, scores face crops with the
+    ViT deepfake model + FFT auxiliary signal, and returns the analysis plus an
+    optional deepfake overlay trigger.
+    """
+    _enforce_analyze_access(request)
+    url = payload.url
+    try:
+        classify_video_url(url)
+    except UnsupportedUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        analysis = analyze_deepfake_video_full(url)
+    except Exception:
+        logger.exception("Standalone deepfake scan failed for %s", url)
+        analysis = {
+            **_skipped_deepfake_analysis(),
+            "status": "FAILED",
+            "verdict": "UNKNOWN",
+        }
+
+    trigger = build_deepfake_trigger(analysis, 0)
+    if trigger is not None:
+        trigger = {**trigger, "id": "claim_deepfake"}
+    triggers = [trigger] if trigger is not None else []
+    logger.info(
+        "Standalone deepfake scan for %s: verdict=%s score=%s windows=%s",
+        url,
+        analysis.get("verdict"),
+        analysis.get("deepfake_score"),
+        len(analysis.get("windows_analyzed") or []),
+    )
+    return {
+        "url": url,
+        "deepfake_status": str(analysis.get("status") or "COMPLETED"),
+        "deepfake_analysis": analysis,
+        "deepfake_trigger": trigger,
+        "triggers": triggers,
+    }
 
 
 @app.post("/analyze-text")
@@ -640,69 +676,21 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         timeline: dict | None = None
         duration_sec = 0.0
 
-        # Async forensics: spawned as soon as Part 1 completes (anchored on
-        # Part 1's first claim via analyze_deepfake_video, or the default
-        # [5s, 9s] window when Part 1 produced no claims) while Parts 2-5
-        # keep streaming. forensics_ready is emitted between parts as soon
-        # as the thread finishes, or right after Part 5 if still running.
-        forensics_thread: threading.Thread | None = None
-        forensics_holder: dict[str, Any] = {}  # noqa: F841  # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS (used by commented forensics thread)
+        # Fact-check streaming pipeline: deepfake forensics is intentionally
+        # NOT run here. A single skipped placeholder event is emitted so older
+        # clients keep a compatible NDJSON shape (zero download/inference cost).
         forensics_emitted = False
-        deepfake_trigger: dict | None = None
-        deepfake_analysis: dict | None = None
-
-        # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
-#         def _run_forensics(anchor_triggers: list[dict]) -> None:
-#             try:
-#                 forensics_holder["analysis"] = analyze_deepfake_video(url, anchor_triggers)
-#             except Exception:
-#                 logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
-#                 failed = _skipped_deepfake_analysis()
-#                 failed.update({"status": "FAILED", "verdict": "UNKNOWN"})
-#                 forensics_holder["analysis"] = failed
-#             finally:
-#                 forensics_holder["done"] = True
-#
-        def _start_forensics(anchor_triggers: list[dict]) -> None:
-            nonlocal forensics_thread
-            # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
-#             forensics_thread = threading.Thread(
-#                 target=_run_forensics,
-#                 args=(list(anchor_triggers),),
-#                 name="doomfilter-forensics",
-#                 daemon=True,
-#             )
-            return None
-#             forensics_thread.start()
-#             logger.info(
-#                 "Deepfake forensics started after Part 1 for %s (anchor triggers=%d).",
-#                 url, len(anchor_triggers),
-#             )
+        deepfake_analysis: dict = dict(_DISABLED_DEEPFAKE_PLACEHOLDER)
 
         def _ready_forensics_event() -> dict | None:
-            nonlocal forensics_emitted, deepfake_trigger, deepfake_analysis
+            nonlocal forensics_emitted
             if forensics_emitted:
                 return None
             forensics_emitted = True
-            deepfake_analysis = dict(_DISABLED_DEEPFAKE_PLACEHOLDER)
-#             deepfake_analysis = forensics_holder.get("analysis") or {
-#                 **_skipped_deepfake_analysis(),
-#                 "status": "FAILED",
-#                 "verdict": "UNKNOWN",
-#             }
-#             raw_trigger = build_deepfake_trigger(deepfake_analysis, len(all_triggers))
-#             if raw_trigger is not None:
-#                 # Stable unique id: at early-emission time later fact
-#                 # triggers (claim_3, claim_4, ...) are not numbered yet.
-#                 deepfake_trigger = {**raw_trigger, "id": "claim_deepfake"}
-            logger.info(
-                "Emitting forensics_ready for %s (verdict=%s) after %d trigger(s).",
-                url, deepfake_analysis.get("verdict"), len(all_triggers),
-            )
             return {
                 "type": "forensics_ready",
                 "deepfake_analysis": deepfake_analysis,
-                "deepfake_trigger": deepfake_trigger,
+                "deepfake_trigger": None,
             }
 
         try:
@@ -723,8 +711,6 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
                 elif kind == "part":
                     part_triggers = list(event.get("triggers") or [])
                     all_triggers = [*all_triggers, *part_triggers]
-                    if event.get("part") == 1 and forensics_thread is None:
-                        _start_forensics(part_triggers)
                     ready_event = _ready_forensics_event()
                     if ready_event is not None:
                         yield emit(ready_event)
@@ -756,29 +742,11 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
             ready_event = _ready_forensics_event()
             if ready_event is not None:
                 yield emit(ready_event)
-#         if not forensics_emitted:
-#             if forensics_thread is not None:
-#                 forensics_thread.join()
-#             else:
-#                 _run_forensics(all_triggers)
-#             ready_event = _ready_forensics_event()
-#             if ready_event is not None:
-#                 yield emit(ready_event)
-#         if deepfake_analysis is None:
-#             deepfake_analysis = forensics_holder.get("analysis") or {
-#                 **_skipped_deepfake_analysis(),
-#                 "status": "FAILED",
-#                 "verdict": "UNKNOWN",
-#             }
-#
+
         merged = list(all_triggers)
-        # TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
-#         if deepfake_trigger is not None:
-#             merged = [*merged, deepfake_trigger]
-#             merged.sort(key=lambda item: float(item.get("trigger_sec") or 0.0))
         timeline = dict(timeline)
         timeline["deepfake_analysis"] = deepfake_analysis
-        timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")
+        timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "SKIPPED")
         timeline["triggers"] = merged
 
         for _queued_step in _drain_steps():

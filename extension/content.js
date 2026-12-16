@@ -123,7 +123,6 @@
     markerTrack: null,
     markerTrackKind: null,
     armedLocationKey: null,
-    pendingDemoCue: false,
     video: null,
     boundVideoHandlers: null,
     lastTime: 0,
@@ -2014,7 +2013,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Video attachment + demo cueing
+  // Video attachment
   // -------------------------------------------------------------------------
 
   function clearMarkers() {
@@ -2267,89 +2266,6 @@
     video.removeEventListener("durationchange", handlers.durationchange);
   }
 
-  function cueDemoPlayback(video) {
-    if (!video || !video.isConnected || !state.triggers.length) {
-      return;
-    }
-    // Cue 1.5s before the first demo checkpoint (10s -> 8.5s) so closing the
-    // popup gives an almost immediate auto-pause + voice demo.
-    var cueTime = Math.max(0, state.triggers[0].trigger_sec - 1.5);
-    var cued = false;
-
-    var applyCue = function () {
-      if (cued) {
-        return true;
-      }
-      if (state.video !== video || !video.isConnected) {
-        return false;
-      }
-      try {
-        video.currentTime = cueTime;
-        state.lastTime = cueTime;
-        state.seekOrigin = null;
-        cued = true;
-        return true;
-      } catch (error) {
-        return false;
-      }
-    };
-
-    var startPlayback = function () {
-      if (state.video !== video || !video.isConnected || state.overlayTrigger) {
-        return;
-      }
-      try {
-        var result = video.play();
-        if (result && typeof result.catch === "function") {
-          result.catch(function () {});
-        }
-      } catch (error) {
-        /* Autoplay blocked: the cue is still set, so pressing play fires shortly. */
-      }
-    };
-
-    if (applyCue()) {
-      startPlayback();
-      return;
-    }
-
-    var onMeta = function () {
-      video.removeEventListener("loadedmetadata", onMeta);
-      if (state.video !== video) {
-        return;
-      }
-      if (applyCue()) {
-        startPlayback();
-      }
-    };
-    try {
-      video.addEventListener("loadedmetadata", onMeta);
-    } catch (error) {
-      /* ignore */
-    }
-
-    // Some players have metadata ready but reject the first seek during a source swap.
-    window.setTimeout(function () {
-      if (state.video !== video || !video.isConnected || state.overlayTrigger) {
-        return;
-      }
-      if (Number(video.readyState) >= 1) {
-        video.removeEventListener("loadedmetadata", onMeta);
-        if (applyCue()) {
-          startPlayback();
-        }
-      }
-    }, 400);
-  }
-
-  function consumePendingDemoCue(video) {
-    if (!state.pendingDemoCue) {
-      return;
-    }
-    state.pendingDemoCue = false;
-    cueDemoPlayback(video);
-  }
-
   function setActiveVideo(video) {
     var next = video || null;
     if (state.video === next) {
@@ -2370,9 +2286,6 @@
       rebuildMarkers();
       var current = Number(next.currentTime);
       state.lastTime = Number.isFinite(current) ? current : 0;
-      if (state.pendingDemoCue) {
-        consumePendingDemoCue(next);
-      }
     } else {
       state.lastTime = 0;
     }
@@ -2384,7 +2297,6 @@
     state.triggeredIds.clear();
     clearPendingTriggers();
     clearMarkers();
-    state.pendingDemoCue = false;
     state.armedLocationKey = null;
     state.seekOrigin = null;
     resetLiveCaptions(currentLocationKey());
@@ -2517,10 +2429,6 @@
       }
 
       var kind = item.kind === "deepfake" ? "deepfake" : "factcheck";
-      // TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: uncomment to re-enable video forensics triggers
-      if (kind === "deepfake") {
-        return;
-      }
       var rawDeepfakeScore = item.deepfake_score;
       var deepfakeScore =
         rawDeepfakeScore !== null && typeof rawDeepfakeScore !== "undefined" && Number.isFinite(Number(rawDeepfakeScore))
@@ -2569,8 +2477,7 @@
     };
   }
 
-  function armTimeline(raw, options) {
-    var demo = Boolean(options && options.demo);
+  function armTimeline(raw) {
     var clean = sanitizeTimeline(raw);
 
     if (state.overlayTrigger) {
@@ -2585,18 +2492,13 @@
     clearPendingTriggers();
     state.seekOrigin = null;
     state.armedLocationKey = currentLocationKey();
-    state.pendingDemoCue = demo && clean.triggers.length > 0;
 
     var best = findBestVideo();
     if (best !== state.video) {
-      // setActiveVideo consumes pendingDemoCue when a video is available.
       setActiveVideo(best);
     } else if (best) {
       var current = Number(best.currentTime);
       state.lastTime = Number.isFinite(current) ? current : 0;
-      if (state.pendingDemoCue) {
-        consumePendingDemoCue(best);
-      }
     } else if (state.video) {
       setActiveVideo(null);
     }
@@ -2607,8 +2509,7 @@
       armed: true,
       checkpoints: clean.triggers.length,
       videoFound: Boolean(state.video && state.video.isConnected),
-      firstTriggerSec: clean.triggers.length ? clean.triggers[0].trigger_sec : null,
-      demo: demo
+      firstTriggerSec: clean.triggers.length ? clean.triggers[0].trigger_sec : null
     };
   }
 
@@ -2696,7 +2597,7 @@
 
       if (message.type === "DOOMFILTER_ARM") {
         try {
-          var result = armTimeline(message.timeline, { demo: Boolean(message.demo) });
+          var result = armTimeline(message.timeline);
           sendResponse(Object.assign({ ok: true }, result));
         } catch (error) {
           sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });

@@ -40,16 +40,15 @@
       <span class="tab-title" id="tabUrl" dir="ltr">Reading active tab…</span>
     </section>
 
-    <section class="actions" aria-label="Fact-check actions">
-      <button type="button" class="btn btn-primary" id="scanBtn" disabled>
+    <section class="actions" aria-label="Investigation actions">
+      <button type="button" class="btn btn-primary" id="scanBtn" title="Fact-check claims with live web search" disabled>
         <span class="btn-progress" id="scanProgress" aria-hidden="true"></span>
         <span class="btn-label">Scan This Video</span>
       </button>
-      <div class="actions-secondary">
-        <button type="button" class="btn btn-secondary" id="demoBtn" disabled>
-          <span class="btn-label">Demo Overlay</span>
-        </button>
-      </div>
+      <button type="button" class="btn btn-primary" id="deepfakeBtn" title="Detect deepfake faces and lip-sync mismatch" disabled>
+        <span class="btn-progress" id="deepfakeProgress" aria-hidden="true"></span>
+        <span class="btn-label">Detect Deepfake</span>
+      </button>
     </section>
 
     <section class="status-panel" id="statusPanel" data-state="idle" role="status" aria-live="polite" aria-atomic="true">
@@ -68,8 +67,7 @@
       <div class="pipeline-log" id="pipelineLog" role="log" aria-live="polite"></div>
     </section>
 
-    <!-- TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: telemetry hidden while in fact-check-only mode; remove hidden to re-enable display. -->
-    <section class="forensics-panel" id="forensicsPanel" data-state="idle" aria-label="Deepfake forensics telemetry" hidden>
+    <section class="forensics-panel" id="forensicsPanel" data-state="idle" aria-label="Deepfake forensics telemetry">
       <div class="forensics-grid">
         <div class="forensics-metric">
           <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="faceDot" aria-hidden="true"></span>Face Integrity</span>
