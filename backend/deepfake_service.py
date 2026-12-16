@@ -37,8 +37,11 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VIT_MODEL = "prithivMLmods/Deep-Fake-Detector-v2-Model"
-DEFAULT_VIT_FALLBACK_MODEL = "Wvolf/ViT_Deepfake_Detection"
+# Wvolf first: empirically near-perfect on Hemg/deepfake-and-real-images
+# (20+20 balanced local benchmark), while prithivMLmods' probabilities are
+# inverted on that dataset (benchmark ROC-AUC 0.0175 with it as primary).
+DEFAULT_VIT_MODEL = "Wvolf/ViT_Deepfake_Detection"
+DEFAULT_VIT_FALLBACK_MODEL = "prithivMLmods/Deep-Fake-Detector-v2-Model"
 DEFAULT_DETECTION_THRESHOLD = 0.5
 DEFAULT_WINDOW_SEC = 4.0
 DEFAULT_NO_CLAIM_WINDOW = (5.0, 9.0)

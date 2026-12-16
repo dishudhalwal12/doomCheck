@@ -577,3 +577,14 @@ def test_llm_client_sends_go_headers(monkeypatch):
     first_session = headers["x-opencode-session"]
     fs._make_client(config)
     assert captured["default_headers"]["x-opencode-session"] == first_session
+
+
+def test_default_vit_model_order(monkeypatch):
+    """Wvolf is primary: prithivMLmods scored inverted (AUC 0.0175) on the
+    Hemg benchmark locally, while Wvolf is near-perfect on the same samples."""
+    monkeypatch.delenv("DEEPFAKE_VIT_MODEL", raising=False)
+    monkeypatch.delenv("DEEPFAKE_FALLBACK_MODEL", raising=False)
+    assert ds.get_vit_models() == [
+        "Wvolf/ViT_Deepfake_Detection",
+        "prithivMLmods/Deep-Fake-Detector-v2-Model",
+    ]
