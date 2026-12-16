@@ -351,7 +351,8 @@ def test_sequential_queue_retries_rate_limit(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="factcheck_service"):
         triggers = fs._verify_claims_sequentially([claim], client, config)
     assert len(triggers) == 1 and triggers[0]["verdict"] == "FALSE"
-    assert sleeps == [0.5]
+    # _Status429 carries retry_after=3.0: header-aware wait is min(3+0.5, 25).
+    assert sleeps == [3.5]
     assert "attempt 1/3" in caplog.text  # accurate 1-based attempt/total log
 
 
@@ -612,7 +613,7 @@ def test_ddgs_backend_and_fallback(monkeypatch):
     ])
     fs._SEARCH_CACHE_VAR.set(None)
     out = fs.search_web("some query")
-    assert captured["timeout"] == 5
+    assert captured["timeout"] == 3.5
     assert captured["backend"] == "brave,yahoo"
     assert "bing" not in (captured["backend"] or "")
     assert "startpage" not in (captured["backend"] or "")
@@ -860,7 +861,8 @@ def _sequence_client(payloads):
     ), completions
 
 
-def test_extract_claims_zero_safety_pass_recovers():
+def test_extract_claims_zero_safety_pass_recovers(monkeypatch):
+    monkeypatch.setenv("ENABLE_ZERO_CLAIM_RETRY", "true")
     chunks = [
         fs.TranscriptChunk(1, 0.0, 35.0, "Welcome back to the show today friends."),
         fs.TranscriptChunk(2, 35.0, 70.0, "The WHO ruled out the lab leak for good in 2021."),
@@ -943,6 +945,7 @@ def test_search_query_cache_dedupes_within_scan(monkeypatch):
 
 
 def test_multi_source_runs_even_when_ddgs_hits(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
     called = []
 
     def fake(name, results):
@@ -1530,8 +1533,8 @@ def test_phase_token_budgets_reasoning_vs_lean(monkeypatch):
     groq = fs.LLMConfig("k", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", 30)
     assert fs._phase_token_budget(go, "phase1") == 16000
     assert fs._phase_token_budget(go, "phase2") == 12000
-    assert fs._phase_token_budget(groq, "phase1") == 3000
-    assert fs._phase_token_budget(groq, "phase2") == 2500
+    assert fs._phase_token_budget(groq, "phase1") == 2048
+    assert fs._phase_token_budget(groq, "phase2") == 2048
     monkeypatch.setenv("LLM_MAX_TOKENS_PHASE1", "777")
     assert fs._phase_token_budget(groq, "phase1") == 777
     assert fs._phase_token_budget(go, "phase1") == 777

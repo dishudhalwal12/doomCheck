@@ -333,6 +333,128 @@ def _is_opencode_go_url(base_url: str | None) -> bool:
     return host == "opencode.ai" or host.endswith(".opencode.ai")
 
 
+def _config_host(config: LLMConfig) -> str:
+    return (urlparse(config.base_url).hostname or "").lower() if config.base_url else ""
+
+
+def _is_gemini_endpoint(config: LLMConfig) -> bool:
+    """Google AI Studio (OpenAI-compatible) endpoint detection."""
+    host = _config_host(config)
+    if host == "generativelanguage.googleapis.com" or host.endswith(".googleapis.com"):
+        return True
+    return "gemini-" in (config.model or "").lower()
+
+
+def _is_gemini_flash(config: LLMConfig) -> bool:
+    return "gemini-2.5-flash" in (config.model or "").lower()
+
+
+def _is_groq_endpoint(config: LLMConfig) -> bool:
+    host = _config_host(config)
+    return host == "api.groq.com" or host.endswith(".groq.com")
+
+
+def _env_llm_config_or_none() -> LLMConfig | None:
+    try:
+        return get_llm_config()
+    except Exception:
+        return None
+
+
+def _env_is_groq() -> bool:
+    cfg = _env_llm_config_or_none()
+    return bool(cfg and _is_groq_endpoint(cfg))
+
+
+# Live "warn" step hook (set per part by iter_part_timelines so 429 backoff
+# pauses surface in the popup feed / on-video pill instead of freezing).
+_STEP_WARN_VAR: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "doomfilter_step_warn", default=None
+)
+
+
+def _notify_step_warn(message: str) -> None:
+    hook = _STEP_WARN_VAR.get()
+    if hook is None:
+        return
+    try:
+        hook(message)
+    except Exception:  # noqa: BLE001 - telemetry must never fail a scan
+        logger.debug("step warn hook failed", exc_info=True)
+
+
+# --- LLM_MAX_RPM pacing (free-tier Gemini ~10 RPM) -------------------------
+_RPM_LOCK = threading.Lock()
+_RPM_NEXT_AT = 0.0
+
+
+def _llm_max_rpm(config: LLMConfig) -> float:
+    """Requests-per-minute cap for LLM calls; 0 disables pacing.
+
+    ``LLM_MAX_RPM`` overrides (``0`` disables). When unset, free Gemini
+    endpoints default to 9 RPM (just under the ~10 RPM free-tier limit);
+    all other providers are unpaced.
+    """
+    raw = os.getenv("LLM_MAX_RPM", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 0.0
+    return 9.0 if _is_gemini_endpoint(config) else 0.0
+
+
+def _wait_for_rpm_slot(config: LLMConfig) -> None:
+    rpm = _llm_max_rpm(config)
+    if rpm <= 0:
+        return
+    global _RPM_NEXT_AT
+    interval = 60.0 / rpm
+    now = time.monotonic()
+    with _RPM_LOCK:
+        slot = max(now, _RPM_NEXT_AT)
+        _RPM_NEXT_AT = slot + interval
+    wait = slot - now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _parse_duration_header(value: Any) -> float | None:
+    """Parse rate-limit headers: ``120``, ``7.66s``, ``1m2s``, ``500ms``, HTTP-date."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = float(text)
+        return parsed if math.isfinite(parsed) and parsed >= 0 else None
+    except ValueError:
+        pass
+    lowered = text.lower().replace(" ", "")
+    total = 0.0
+    matched = False
+    for amount, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|m|s|h)", lowered):
+        matched = True
+        factor = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[unit]
+        total += float(amount) * factor
+    if matched:
+        return total
+    try:
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(text)
+        if dt is not None:
+            import datetime as _dt
+
+            now = _dt.datetime.now(tz=_dt.timezone.utc)
+            delta = (dt - now).total_seconds()
+            return max(0.0, delta)
+    except Exception:  # noqa: BLE001 - best-effort header parsing
+        return None
+    return None
+
+
 def _fast_config(config: LLMConfig) -> LLMConfig:
     """Phase-1 config: fast provider when configured, else the primary one.
 
@@ -612,14 +734,32 @@ def _extract_retry_after(exc: BaseException) -> float | None:
             return parsed
     headers = getattr(getattr(exc, "response", None), "headers", None)
     if headers is not None:
-        try:
-            raw = headers.get("retry-after") or headers.get("Retry-After")
-            parsed = float(raw) if raw is not None else None
-        except (TypeError, ValueError, AttributeError):
-            parsed = None
-        if parsed is not None and math.isfinite(parsed) and parsed >= 0:
-            return parsed
+        candidates: list[float] = []
+        for key in ("retry-after", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests"):
+            try:
+                raw = headers.get(key)
+            except Exception:  # noqa: BLE001 - best-effort header access
+                raw = None
+            parsed = _parse_duration_header(raw)
+            if parsed is not None:
+                candidates.append(parsed)
+        if candidates:
+            return max(candidates)
     return None
+
+
+def _rate_limit_wait(exc: BaseException, pacer: _Phase2Pacer, attempt: int) -> float:
+    """Smart 429 wait: honor Retry-After / Groq reset headers when present.
+
+    Parsed waits sleep ``min(parsed + 0.5, 25.0)``; otherwise the shared
+    pacer’s exponential backoff applies.
+    """
+    parsed = getattr(exc, "retry_after", None)
+    if parsed is None:
+        parsed = _extract_retry_after(exc)
+    if parsed is not None and math.isfinite(float(parsed)):
+        return min(float(parsed) + 0.5, 25.0)
+    return pacer.on_rate_limit(attempt)
 
 
 def _wrap_llm_exception(exc: Exception, config: LLMConfig) -> FactCheckError:
@@ -666,6 +806,10 @@ def _reasoning_effort_for(config: LLMConfig, default_effort: str | None = None) 
     if raw is not None:
         value = raw.strip().lower()
         return None if value in {"", "off", "none"} else value
+    if _is_gemini_flash(config):
+        # Gemini 2.5 Flash dynamic thinking burns budget/latency; "none"
+        # maps to thinking_budget=0 on Google's OpenAI-compatible endpoint.
+        return "none"
     if _is_opencode_go_url(config.base_url):
         return default_effort or "low"
     return None
@@ -679,14 +823,16 @@ def _reasoning_efforts_for(
     """Efforts to try for one call, in order, provider-gated.
 
     Explicit ``LLM_REASONING_EFFORT`` wins (single value, ``off`` disables).
-    Otherwise only OpenCode Go endpoints receive reasoning effort: Phase 1
-    tries ``minimal`` then ``low``; Phase 2 uses ``low``. Groq and other
-    non-reasoning endpoints receive none.
+    Otherwise: Gemini 2.5 Flash gets ``("none",)`` (thinking off); OpenCode
+    Go gets Phase 1 ``minimal`` then ``low`` / Phase 2 ``low``. Groq and
+    other non-reasoning endpoints receive none unless explicitly set.
     """
     raw = os.getenv("LLM_REASONING_EFFORT")
     if raw is not None:
         value = raw.strip().lower()
         return () if value in {"", "off", "none"} else (value,)
+    if _is_gemini_flash(config):
+        return ("none",)
     if not _is_opencode_go_url(config.base_url):
         return ()
     if reasoning_efforts:
@@ -719,6 +865,15 @@ def _phase_token_budget(config: LLMConfig, phase: str, batch_claims: int = 1) ->
     override = _env_int(env_name, 0)
     if override > 0:
         return override
+    if _is_gemini_flash(config):
+        # Thinking disabled via reasoning_effort="none"; verdicts/extraction
+        # JSON fits comfortably in 4096 completion tokens.
+        return 4096
+    if _is_groq_endpoint(config):
+        # Lean free-tier TPM budget: avoid instant 6K-12K TPM 429s.
+        if phase == "phase1" or batch_claims <= 1:
+            return 2048
+        return min(4096, max(2048, 700 * batch_claims))
     reasoning = _is_reasoning_active(config, phase=phase)
     if phase == "phase1":
         return 16000 if reasoning else 3000
@@ -734,9 +889,27 @@ def _phase_token_budget(config: LLMConfig, phase: str, batch_claims: int = 1) ->
 def get_part_concurrency() -> int:
     """Concurrent transcript-part workers (default 3, clamped 1-5).
 
-    Set ``PART_CONCURRENCY=1`` or ``2`` on tight free-tier Groq keys.
+    Provider-aware defaults when ``PART_CONCURRENCY`` is unset: Groq free
+    tier serializes parts (1) to stay under TPM limits; Gemini free tier
+    runs 2 (under its ~10 RPM bucket); everything else defaults to 3.
     """
-    return max(1, min(5, _env_int("PART_CONCURRENCY", 3)))
+    if os.getenv("PART_CONCURRENCY", "").strip():
+        return max(1, min(5, _env_int("PART_CONCURRENCY", 3)))
+    cfg = _env_llm_config_or_none()
+    if cfg is not None and _is_groq_endpoint(cfg):
+        return 1
+    if cfg is not None and _is_gemini_endpoint(cfg):
+        return 2
+    return 3
+
+
+def _zero_claim_retry_enabled() -> bool:
+    """Zero-claim safety retry is OFF by default (audit: 16/19 retries wasted).
+
+    Opt in with ``ENABLE_ZERO_CLAIM_RETRY=true``.
+    """
+    raw = os.getenv("ENABLE_ZERO_CLAIM_RETRY", "").strip().lower()
+    return raw in {"true", "1", "yes", "on"}
 
 
 def _finish_reason_of(response: Any) -> str:
@@ -821,6 +994,7 @@ def _chat_json(
 
     for index, variant in enumerate(variants):
         try:
+            _wait_for_rpm_slot(config)
             response = client.chat.completions.create(
                 model=config.model,
                 messages=messages,
@@ -969,9 +1143,15 @@ def make_transcript_windows(
     return windows
 
 
-def _batch_chunks(chunks: Sequence[TranscriptChunk]) -> list[list[TranscriptChunk]]:
-    """Backward-compatible alias: Phase-1 batches are now overlapping windows."""
-    return make_transcript_windows(chunks)
+def _batch_chunks(
+    chunks: Sequence[TranscriptChunk], window_sec: float | None = None
+) -> list[list[TranscriptChunk]]:
+    """Backward-compatible alias: Phase-1 batches are now overlapping windows.
+
+    ``window_sec`` overrides the env/default window (Parts 2–5 pass 180s to
+    halve Phase-1 call count; Part 1 passes None for the fast-lane window).
+    """
+    return make_transcript_windows(chunks, window_sec=window_sec)
 
 
 def _resolve_chunk(
@@ -1021,6 +1201,7 @@ def extract_claims(
     *,
     fast_client: OpenAI | None = None,
     video_title: str | None = None,
+    window_sec: float | None = None,
 ) -> list[ExtractedClaim]:
     """Phase 1: identify claims across overlapping windows.
 
@@ -1205,7 +1386,7 @@ def extract_claims(
             )
         return accepted, stats
 
-    for batch in _batch_chunks(chunks):
+    for batch in _batch_chunks(chunks, window_sec=window_sec):
         transcript_text = "\n".join(_chunk_prompt_line(chunk) for chunk in batch)
         batch_span_sec = float(batch[-1].end - batch[0].start) if batch else 0.0
         messages = [
@@ -1241,7 +1422,7 @@ def extract_claims(
             # Duplicate-dominated zero: an earlier overlapping window already
             # accepted these claims; a safety retry would just re-filter them.
             duplicate_dominated = stats["raw"] > 0 and stats.get("duplicate", 0) >= stats["filtered"]
-            if batch_span_sec >= 60.0 and not duplicate_dominated:
+            if batch_span_sec >= 60.0 and not duplicate_dominated and _zero_claim_retry_enabled():
                 # Zero-claim safety pass: one concise retry for the top
                 # checkable assertions/quotes in this window. Fail-soft: a
                 # failed safety pass never discards the primary result.
@@ -1351,7 +1532,7 @@ def select_paced_claims(claims: Sequence[ExtractedClaim], min_spacing_sec: float
 # startpage/mojeek return nothing, and "bing" has no text engine at all
 # (it only logs "backends do not exist"). Never re-add those names here.
 _DDGS_BACKEND = "brave,yahoo"
-_DDGS_TIMEOUT_SEC = 5
+_DDGS_TIMEOUT_SEC = 3.5
 # Cap simultaneous ddgs connections so parallel claim searches do not fire
 # a burst of scraped-engine requests and get the IP throttled. The direct
 # RSS/Wikipedia/Tavily sources below run unthrottled in parallel.
@@ -1471,7 +1652,7 @@ def _search_wikipedia(query: str) -> list[dict[str, str]]:
         f"https://en.wikipedia.org/w/api.php?{params}",
         headers={"User-Agent": WIKIPEDIA_USER_AGENT},
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=3.5) as response:
         data = json.loads(response.read().decode("utf-8", "ignore"))
     pages = []
     query_block = data.get("query") if isinstance(data, dict) else None
@@ -1496,7 +1677,7 @@ def _search_google_news(query: str) -> list[dict[str, str]]:
         f"https://news.google.com/rss/search?{params}",
         headers={"User-Agent": "doomfilter/1.1"},
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=3.5) as response:
         body = response.read().decode("utf-8", "ignore")
     root = ET.fromstring(body.encode("utf-8"))
     out = []
@@ -1520,7 +1701,7 @@ def _search_tavily(query: str) -> list[dict[str, str]]:
         data=body,
         headers={"Content-Type": "application/json", "User-Agent": "doomfilter/1.1"},
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=3.5) as response:
         data = json.loads(response.read().decode("utf-8", "ignore"))
     out = []
     for item in data.get("results") or []:
@@ -1535,15 +1716,18 @@ def _search_query_multi(query: str) -> list[dict[str, str]]:
     """Query every source in parallel (tight per-source timeouts, fail-soft).
 
     Sources are merged back in a fixed priority order (ddgs, Google News
-    RSS, Wikipedia, Tavily) and de-duplicated by URL. This ALWAYS runs all
-    sources - it never waits for a 0-result ddgs answer before falling back.
+    RSS, Wikipedia, Tavily-when-configured) and de-duplicated by URL. This
+    ALWAYS runs all configured sources - it never waits for a 0-result
+    ddgs answer before falling back. Tavily is omitted entirely (zero
+    overhead, no log mention) when TAVILY_API_KEY is unset.
     """
     sources = [
         ("ddgs", _search_ddgs),
         ("google_news_rss", _search_google_news),
         ("wikipedia", _search_wikipedia),
-        ("tavily", _search_tavily),
     ]
+    if os.getenv("TAVILY_API_KEY", "").strip():
+        sources.append(("tavily", _search_tavily))
     collected: dict[str, list[dict[str, str]]] = {}
     workers = max(1, min(len(sources), _env_int("SEARCH_SOURCE_CONCURRENCY", 4)))
     if workers == 1:
@@ -1584,9 +1768,12 @@ def search_web(query: str) -> list[dict[str, str]]:
 
     results = _search_query_multi(cleaned_query)
     if not results:
+        tried = "ddgs/google-news/wikipedia" + (
+            "/tavily" if os.getenv("TAVILY_API_KEY", "").strip() else ""
+        )
         logger.warning(
-            "Live web search returned no results for %r across ddgs/google-news/wikipedia/tavily.",
-            cleaned_query,
+            "Live web search returned no results for %r across %s.",
+            cleaned_query, tried,
         )
     _query_cache_put(cleaned_query, results)
     return results
@@ -1995,13 +2182,18 @@ def _merge_search_results(
     return merged[:limit]
 
 
-def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
+def _search_claim_evidence(
+    claim: ExtractedClaim, fast_lane: bool = False
+) -> list[dict[str, str]]:
     """Search primary + counterevidence English queries in parallel.
 
     English queries run first as one wave (live sources index English far
     better); native-script queries run only afterwards, and only for an
     angle whose English wave returned nothing across all sources. Results
-    are merged/deduped and capped at the top 6 richest snippets.
+    are merged/deduped and capped at the top 6 richest snippets (Groq:
+    top 4, ~220 chars each, for free-tier TPM). In the Part-1 fast lane
+    (``fast_lane=True``) the native wave is skipped entirely once the
+    English primary returned ≥2 hits, so Part 1 never stalls on wave 2.
     """
     primary_en = _clean_text(getattr(claim, "primary_query_en", "") or claim.search_query, 220)
     native = _clean_text(claim.search_query, 220)
@@ -2031,19 +2223,25 @@ def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
 
     primary_query_used = primary_en if primary_en else native
     primary = by_query.get(primary_query_used, [])
-    if not primary and native and native != primary_query_used:
+    fast_lane_satisfied = fast_lane and len(primary) >= 2
+    if not primary and native and native != primary_query_used and not fast_lane_satisfied:
         primary = search_web(native)
 
     counter_query_used = counter_en or counter_native
     counterevidence = by_query.get(counter_query_used, []) if counter_query_used else []
     if counter_query_used and counter_query_used == primary_query_used:
         counterevidence = []
-    if not counterevidence and counter_native and counter_native not in {counter_query_used, primary_query_used, native}:
+    if (
+        not counterevidence
+        and counter_native
+        and counter_native not in {counter_query_used, primary_query_used, native}
+        and not fast_lane_satisfied
+    ):
         counterevidence = search_web(counter_native)
-    return _merge_search_results(
+    merged_evidence = _merge_search_results(
         primary,
         counterevidence,
-        limit=6,
+        limit=4 if _env_is_groq() else 6,
         relevance_texts=[
             primary_query_used,
             counter_query_used,
@@ -2052,6 +2250,20 @@ def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
             claim.claim or "",
         ],
     )
+    if _env_is_groq():
+        for entry in merged_evidence:
+            if isinstance(entry, dict) and entry.get("snippet"):
+                entry["snippet"] = _truncate(str(entry["snippet"]), 220)
+    return merged_evidence
+
+
+def _evidence_for_claim(claim: ExtractedClaim, fast_lane: bool = False) -> list[dict[str, str]]:
+    """Evidence seam tolerating older 1-arg test doubles/monkeypatches."""
+    try:
+        return _search_claim_evidence(claim, fast_lane=fast_lane)
+    except TypeError:
+        return _search_claim_evidence(claim)  # type: ignore[call-arg]
+
 
 class _Phase2Pacer:
     """Shared adaptive pacing/backoff state across Phase-2 workers (locked)."""
@@ -2095,7 +2307,7 @@ def _verify_one_claim_with_results(
             return trigger
         except FactCheckError as exc:
             if _is_rate_limit_error(exc) and attempt < pacer.max_retries:
-                wait = pacer.on_rate_limit(attempt)
+                wait = _rate_limit_wait(exc, pacer, attempt)
                 logger.warning(
                     "LLM rate limit verifying %r (attempt %d/%d); waiting %.1fs before retry.",
                     _truncate(claim.claim, 70),
@@ -2103,6 +2315,7 @@ def _verify_one_claim_with_results(
                     pacer.max_retries + 1,
                     wait,
                 )
+                _notify_step_warn(f"Rate limit hit — pausing {wait:.0f}s before retry…")
                 time.sleep(wait)
                 attempt += 1
                 continue
@@ -2206,7 +2419,7 @@ def _verify_claim_batch(
             break
         except FactCheckError as exc:
             if _is_rate_limit_error(exc) and attempt < pacer.max_retries:
-                wait = pacer.on_rate_limit(attempt)
+                wait = _rate_limit_wait(exc, pacer, attempt)
                 logger.warning(
                     "LLM rate limit verifying batch starting with %r (attempt %d/%d); waiting %.1fs before retry.",
                     _truncate(items[0][1].claim, 70),
@@ -2214,6 +2427,7 @@ def _verify_claim_batch(
                     pacer.max_retries + 1,
                     wait,
                 )
+                _notify_step_warn(f"Rate limit hit — pausing {wait:.0f}s before retry…")
                 time.sleep(wait)
                 attempt += 1
                 continue
@@ -2272,6 +2486,7 @@ def _verify_claims_sequentially(
     config: LLMConfig,
     *,
     phase_callback: Any | None = None,
+    fast_lane: bool = False,
 ) -> list[dict[str, Any]]:
     """Phase 2: parallel evidence fetch, then batched LLM verification.
 
@@ -2291,7 +2506,9 @@ def _verify_claims_sequentially(
     if owns_cache:
         _begin_search_scan(force=True)
     try:
-        return _verify_claims_inner(list(selected), client, config, phase_callback=phase_callback)
+        return _verify_claims_inner(
+            list(selected), client, config, phase_callback=phase_callback, fast_lane=fast_lane
+        )
     finally:
         if owns_cache:
             _SEARCH_CACHE_VAR.set(None)
@@ -2303,6 +2520,7 @@ def _verify_claims_inner(
     config: LLMConfig,
     *,
     phase_callback: Any | None = None,
+    fast_lane: bool = False,
 ) -> list[dict[str, Any]]:
     pacer = _Phase2Pacer()
     workers = max(1, min(5, _env_int("PHASE2_CONCURRENCY", 4), len(selected)))
@@ -2322,14 +2540,14 @@ def _verify_claims_inner(
     if workers == 1:
         for index, claim in enumerate(selected):
             try:
-                evidence_by_index[index] = _search_claim_evidence(claim)
+                evidence_by_index[index] = _evidence_for_claim(claim, fast_lane)
             except BaseException as exc:  # noqa: BLE001 - re-raised below in order
                 errors[index] = exc
                 break
     else:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-evidence") as pool:
             futures = {
-                _submit_fresh_context(pool, _search_claim_evidence, claim): index
+                _submit_fresh_context(pool, _evidence_for_claim, claim, fast_lane): index
                 for index, claim in enumerate(selected)
             }
             for future in as_completed(futures):
@@ -2431,7 +2649,7 @@ def _part_cut_points(duration_sec: float) -> list[float]:
         return []
     if duration < 300:
         return [duration / 2.0]
-    first = min(90.0, duration * 0.2)
+    first = min(60.0, duration * 0.2)
     cuts = [first]
     remaining = duration - first
     for i in range(1, 4):
@@ -2534,10 +2752,20 @@ def iter_part_timelines(
             if len(kept) + reserved >= cap:
                 return part_triggers
         _emit_step(f"part{part_index}", "running", f"Part {part_index}/{total_parts}: Extracting checkable claims…")
+        _STEP_WARN_VAR.set(
+            lambda msg: _emit_step(f"part{part_index}", "warn", msg)
+        )
+        _t_start = time.monotonic()
+        _marks: dict[str, float] = {}
         claims = extract_claims(
-            part_chunks, client, config, fast_client=fast_client, video_title=cleaned_title
+            part_chunks, client, config, fast_client=fast_client,
+            video_title=cleaned_title,
+            window_sec=None if part_index == 1 else 180.0,
         )
         selected = select_paced_claims(claims, spacing, duration_sec=duration)
+        if part_index == 1:
+            # Fast lane: at most 3 claims so Part 1 arms in seconds.
+            selected = selected[:3]
         filtered: list[ExtractedClaim] = []
         with state_lock:
             for candidate in selected:
@@ -2554,6 +2782,7 @@ def iter_part_timelines(
         )
 
         def _phase_step(stage: str, detail: dict[str, Any]) -> None:
+            _marks[stage] = time.monotonic()
             if stage == "search":
                 _emit_step(
                     f"part{part_index}", "running",
@@ -2567,7 +2796,11 @@ def iter_part_timelines(
 
         try:
             raw_triggers = (
-                _verify_claims_sequentially(filtered, client, config, phase_callback=_phase_step)
+                _verify_claims_sequentially(
+                    filtered, client, config,
+                    phase_callback=_phase_step,
+                    fast_lane=(part_index == 1),
+                )
                 if filtered
                 else []
             )
@@ -2580,6 +2813,17 @@ def iter_part_timelines(
                 assigned["id"] = f"claim_{len(kept) + 1}"
                 kept.append(assigned)
                 part_triggers.append(assigned)
+        _t_end = time.monotonic()
+        _t_search = _marks.get("search", _t_start)
+        _t_verify = _marks.get("verify", _t_search)
+        logger.info(
+            "Part %d Phase-1: %.1fs | Search: %.1fs | Phase-2: %.1fs (kept %d/%d).",
+            part_index,
+            max(0.0, _t_search - _t_start),
+            max(0.0, _t_verify - _t_search),
+            max(0.0, _t_end - _t_verify),
+            len(part_triggers), len(filtered),
+        )
         _emit_step(
             f"part{part_index}", "done",
             f"✓ Part {part_index}/{total_parts} armed — {len(part_triggers)} checkpoint(s) added",

@@ -132,6 +132,8 @@ const chromeFake = {
     insertCSS: async () => [],
     executeScript: async () => [{
       result: {
+        source: "pot-timedtext",
+        debugReason: "pot-url",
         segments: [
           { start: 0, end: 2, text: "hint segment one two three four" },
           { start: 2, end: 4, text: "hint segment five six seven eight" },
@@ -350,8 +352,11 @@ async function runReattachTimerScenario(sleepFn) {
   if (!Array.isArray(body.transcript_segments) || body.transcript_segments.length !== 3) {
     fail("popup-stream did not send timedtext hint: " + JSON.stringify(body));
   }
-  if (body.transcript_source !== "youtube-timedtext") {
+  if (body.transcript_source !== "pot-timedtext") {
     fail("popup-stream hint source wrong: " + body.transcript_source);
+  }
+  if (!String(body.transcript_hint_debug || "").includes("pot-timedtext")) {
+    fail("popup-stream hint debug missing: " + JSON.stringify(body.transcript_hint_debug));
   }
   if (body.video_title !== "Big Claim Video") {
     fail("popup-stream did not send cleaned video_title: " + JSON.stringify(body));

@@ -23,6 +23,22 @@
     return (ext.storage && ext.storage.local) || null;
   }
 
+  function scanKey(tabId) {
+    return "doomfilterScan_" + tabId;
+  }
+
+  function videoIdFromUrl(url) {
+    try {
+      var parsed = new URL(String(url || ""));
+      var v = parsed.searchParams.get("v");
+      if (v) return v;
+      var m = /\/(?:shorts|live|embed)\/([^/]+)/.exec(parsed.pathname || "");
+      return m ? m[1] : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
   async function persistScan(state, controller) {
     // Superseded scans (aborted by a newer START_SCAN for the same tab) must
     // never overwrite the newer scan's persisted state -- in particular their
@@ -31,9 +47,11 @@
       return;
     }
     var store = sessionStorage();
-    if (!store) return;
+    if (!store || !state) return;
     try {
-      await store.set({ doomfilterScan: state });
+      var record = {};
+      record[scanKey(state.tabId)] = state;
+      await store.set(record);
     } catch (error) {
       /* storage is best-effort; streaming continues regardless */
     }
@@ -43,8 +61,11 @@
     var store = sessionStorage();
     if (!store) return null;
     try {
-      var stored = await store.get({ doomfilterScan: null });
-      var state = stored && stored.doomfilterScan;
+      var key = scanKey(tabId);
+      var defaults = { doomfilterScan: null };
+      defaults[key] = null;
+      var stored = await store.get(defaults);
+      var state = (stored && stored[key]) || (stored && stored.doomfilterScan);
       return state && state.tabId === tabId ? state : null;
     } catch (error) {
       return null;
@@ -74,11 +95,28 @@
     // MV3 keepalive: Chrome terminates idle service workers after ~30s even
     // mid-fetch. A storage write every 20s during streaming resets the idle
     // timer; cleared in finally when the stream ends.
+    var lastByteAt = Date.now();
+    var stalled = false;
     function beatHeartbeat() {
       try {
+        // Stall detector: no NDJSON byte for 90s while still marked active
+        // means the backend stream wedged — abort so the popup gets an
+        // honest error instead of an eternal spinner.
+        if (!stalled && Date.now() - lastByteAt > 90000 && activeScans.get(tabId) === controller) {
+          stalled = true;
+          try { controller.abort(); } catch (error) {}
+        }
         var store = sessionStorage();
         if (store && typeof store.set === "function") {
-          var pending = store.set({ _doomfilterHeartbeat: Date.now() });
+          var record = { _doomfilterHeartbeat: Date.now() };
+          // Keep the scan record's updatedAt fresh (only while this
+          // controller is genuinely active) so the popup's 120s orphan
+          // guard never misclassifies a healthy long scan as dead.
+          if (activeScans.get(tabId) === controller) {
+            state.updatedAt = Date.now();
+            record[scanKey(tabId)] = state;
+          }
+          var pending = store.set(record);
           if (pending && typeof pending.catch === "function") {
             pending.catch(function () {});
           }
@@ -113,6 +151,7 @@
       // state remains the popup's source of truth on reopen.
       notifyTab(tabId, {
         type: "DOOMFILTER_SCAN_PROGRESS",
+        videoId: videoIdFromUrl(url),
         scan: {
           status: state.status,
           steps: state.steps.slice(),
@@ -149,6 +188,9 @@
       if (request.transcript_source) {
         streamBody.transcript_source = String(request.transcript_source);
       }
+      if (typeof request.transcript_hint_debug === "string" && request.transcript_hint_debug.trim()) {
+        streamBody.transcript_hint_debug = request.transcript_hint_debug.trim().slice(0, 300);
+      }
       var response = await fetch(BACKEND_URL + "/analyze/stream", {
         method: "POST",
         headers: headers,
@@ -174,6 +216,7 @@
       for (;;) {
         var chunk = await reader.read();
         if (chunk.done) break;
+        lastByteAt = Date.now();
         buffer += decoder.decode(chunk.value, { stream: true });
         var newlineAt;
         while ((newlineAt = buffer.indexOf("\n")) >= 0) {
@@ -215,6 +258,7 @@
             notifyTab(tabId, {
               type: "DOOMFILTER_APPEND_TRIGGERS",
               triggers: partTriggers,
+              videoId: videoIdFromUrl(url),
               part: state.part,
               totalParts: state.totalParts
             });
@@ -222,7 +266,7 @@
             state.deepfakeAnalysis = event.deepfake_analysis || null;
             if (event.deepfake_trigger) {
               noteTrigger(event.deepfake_trigger);
-              notifyTab(tabId, { type: "DOOMFILTER_APPEND_TRIGGERS", triggers: [event.deepfake_trigger] });
+              notifyTab(tabId, { type: "DOOMFILTER_APPEND_TRIGGERS", triggers: [event.deepfake_trigger], videoId: videoIdFromUrl(url) });
             }
           } else if (event.type === "done") {
             state.totalTriggers = Number(event.total_triggers) || state.armed;
@@ -244,7 +288,10 @@
         state.detail = "Stream ended unexpectedly. Try scanning again.";
       }
     } catch (error) {
-      if (error && error.name === "AbortError") {
+      if (stalled) {
+        state.status = "error";
+        state.detail = "Backend stream stalled — no data for 90s. Try scanning again.";
+      } else if (error && error.name === "AbortError") {
         if (activeScans.get(tabId) !== controller) {
           // Superseded by a newer scan for this tab: stay silent (persistScan
           // is generation-guarded) instead of flashing "Scan cancelled."

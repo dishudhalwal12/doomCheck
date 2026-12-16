@@ -236,12 +236,24 @@ def _healthy_browser_hint(
     return hint
 
 
+def _is_ip_blocked_caption_error(exc: BaseException) -> bool:
+    """True when youtube-transcript-api reports an IP-level block.
+
+    ``_friendly_youtube_error`` maps RequestBlocked/IpBlocked to the
+    "blocked the caption request" wording; raw 403/429 text also counts.
+    On a blocked IP, sparse-track and any-language retries are pointless.
+    """
+    message = str(exc or "").lower()
+    return "blocked the caption request" in message or "ip blocked" in message or "403" in message or "429" in message
+
+
 def _transcript_hint_or_whisper(
     url: str,
     caption_error: TranscriptUnavailableError | None,
     fallback_segments: Sequence[dict[str, Any]] | None,
     *,
     warn_callback: Any | None = None,
+    video_title: str | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Extension-supplied trusted hint, else yt-dlp + faster-whisper."""
     trusted_fallback = sanitize_transcript_segments(fallback_segments)
@@ -255,7 +267,9 @@ def _transcript_hint_or_whisper(
         return trusted_fallback, "extension_hint"
 
     try:
-        segments, whisper_source = _transcribe_media_url(url, warn_callback=warn_callback)
+        segments, whisper_source = _transcribe_media_url(
+            url, warn_callback=warn_callback, video_title=video_title
+        )
         _log_caption_density(url, whisper_source, _caption_density(segments))
         return segments, whisper_source
     except TranscriptUnavailableError as exc:
@@ -273,6 +287,7 @@ def _fetch_youtube_transcript_fallbacks(
     fallback_segments: Sequence[dict[str, Any]] | None,
     *,
     warn_callback: Any | None = None,
+    video_title: str | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """yt-dlp subtitles, then signed timedtext, trusted hint, then Whisper."""
     try:
@@ -302,7 +317,8 @@ def _fetch_youtube_transcript_fallbacks(
             f"{caption_error}; timedtext fallback also failed: {exc}"
         )
     return _transcript_hint_or_whisper(
-        url, caption_error, fallback_segments, warn_callback=warn_callback
+        url, caption_error, fallback_segments, warn_callback=warn_callback,
+        video_title=video_title,
     )
 
 
@@ -311,6 +327,7 @@ def fetch_transcript_with_source(
     fallback_segments: Sequence[dict[str, Any]] | None = None,
     *,
     warn_callback: Any | None = None,
+    video_title: str | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Like :func:`fetch_transcript`, plus which path produced the segments.
 
@@ -384,15 +401,27 @@ def fetch_transcript_with_source(
                 return best_segments, best_kind
         except TranscriptUnavailableError as exc:
             caption_error = exc
-            logger.info(
-                "YouTube caption API unavailable for %s (%s); trying other caption tracks.",
-                video_id,
-                exc,
-            )
+            if _is_ip_blocked_caption_error(exc):
+                # IP-level block: sparse/any-language retries on the same IP
+                # will fail identically — short-circuit to yt-dlp/Whisper.
+                skip_any_language = True
+                logger.info(
+                    "YouTube caption API IP-blocked for %s (%s); skipping "
+                    "sparse/any-language retries, going straight to fallbacks.",
+                    video_id,
+                    exc,
+                )
+            else:
+                logger.info(
+                    "YouTube caption API unavailable for %s (%s); trying other caption tracks.",
+                    video_id,
+                    exc,
+                )
 
         if skip_any_language:
             return _fetch_youtube_transcript_fallbacks(
-                url, video_id, caption_error, fallback_segments, warn_callback=warn_callback
+                url, video_id, caption_error, fallback_segments, warn_callback=warn_callback,
+                video_title=video_title,
             )
 
         try:
@@ -410,10 +439,14 @@ def fetch_transcript_with_source(
             )
 
         return _fetch_youtube_transcript_fallbacks(
-            url, video_id, caption_error, fallback_segments, warn_callback=warn_callback
+            url, video_id, caption_error, fallback_segments, warn_callback=warn_callback,
+            video_title=video_title,
         )
 
-    return _transcript_hint_or_whisper(url, caption_error, fallback_segments, warn_callback=warn_callback)
+    return _transcript_hint_or_whisper(
+        url, caption_error, fallback_segments, warn_callback=warn_callback,
+        video_title=video_title,
+    )
 
 
 def _fetch_youtube_captions(video_id: str) -> list[TranscriptSegment]:
@@ -599,8 +632,10 @@ def _fetch_ytdlp_subtitles(url: str) -> list[TranscriptSegment]:
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
-            "retries": 2,
-            "socket_timeout": 30,
+            # Fast-fail: a bot-blocked IP will not recover on retries; don't
+            # burn 60s+ of socket timeouts before moving on.
+            "retries": 0,
+            "socket_timeout": 8,
             "restrictfilenames": True,
         }
         cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
@@ -1219,7 +1254,7 @@ def _transcribe_groq(audio_path: str, tmp_dir: str) -> list[TranscriptSegment]:
 
 
 def _transcribe_media_url(
-    url: str, *, warn_callback: Any | None = None
+    url: str, *, warn_callback: Any | None = None, video_title: str | None = None
 ) -> tuple[list[TranscriptSegment], str]:
     """Download low-bitrate audio with yt-dlp and transcribe it.
 
@@ -1247,7 +1282,11 @@ def _transcribe_media_url(
                     segments = []
                     source = "whisper"
             if not segments:
-                segments = _transcribe_audio(audio_path)
+                try:
+                    segments = _transcribe_audio(audio_path, video_title=video_title)
+                except TypeError:
+                    # Tolerate older 1-arg test doubles/substitutes.
+                    segments = _transcribe_audio(audio_path)  # type: ignore[call-arg]
                 source = "whisper"
         finally:
             # yt-dlp usually leaves one audio file; remove it before the directory
@@ -1357,13 +1396,85 @@ def _iter_download_paths(info: Any) -> Iterator[str | None]:
             yield from _iter_download_paths(entry)
 
 
-def _transcribe_audio(audio_path: str) -> list[TranscriptSegment]:
+_PERSO_ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+
+def _perso_arabic_share(text: str) -> float:
+    """Fraction of alphabetic characters in Perso-Arabic script (0..1)."""
+    letters = [ch for ch in (text or "") if ch.isalpha()]
+    if not letters:
+        return 0.0
+    arabic = sum(1 for ch in letters if _PERSO_ARABIC_RE.match(ch))
+    return arabic / len(letters)
+
+
+def _needs_hindi_pin(detected_language: str | None, video_title: str | None, segments: Sequence[TranscriptSegment]) -> bool:
+    """Hindi-speech misdetected as Arabic/Urdu? (audit: 2gtgeTAdT5c → 'ar' 1.00)
+
+    Pin when Whisper auto-detects ar/ur AND the title has Devanagari cues
+    OR pass-1 output is majority Perso-Arabic script.
+    """
+    if (detected_language or "").lower() not in {"ar", "ur"}:
+        return False
+    if video_title and _DEVANAGARI_RE.search(video_title):
+        return True
+    joined = " ".join(str(seg.get("text") or "") for seg in segments or [])
+    return _perso_arabic_share(joined) > 0.5
+
+
+def _try_transcribe_mlx(audio_path: str) -> list[TranscriptSegment] | None:
+    """MLX Whisper on Apple Silicon — opt-in only (WHISPER_BACKEND=mlx).
+
+    Returns None when mlx-whisper is not installed or transcription fails,
+    so callers fall through to faster-whisper. No hard dependency.
+    """
+    if os.getenv("WHISPER_BACKEND", "").strip().lower() != "mlx":
+        return None
+    try:
+        import mlx_whisper  # type: ignore[import-not-found]
+    except Exception:
+        logger.info("WHISPER_BACKEND=mlx but mlx-whisper is not installed; using faster-whisper.")
+        return None
+    try:
+        model_name = os.getenv("WHISPER_MODEL", "").strip() or "mlx-community/whisper-base-mlx"
+        raw = mlx_whisper.transcribe(audio_path, path_or_hf_repo=model_name, verbose=False)
+        result: list[TranscriptSegment] = []
+        for item in (raw or {}).get("segments") or []:
+            if not isinstance(item, dict):
+                continue
+            text = " ".join(str(item.get("text") or "").split())
+            if not text:
+                continue
+            start = float(item.get("start") or 0.0)
+            end = float(item.get("end") or start)
+            if not math.isfinite(start) or not math.isfinite(end):
+                continue
+            result.append(
+                {
+                    "start": round(max(0.0, start), 3),
+                    "end": round(max(0.0, end), 3),
+                    "text": text,
+                }
+            )
+        result.sort(key=lambda segment: segment["start"])
+        return result or None
+    except Exception as exc:  # noqa: BLE001 - fall through to faster-whisper
+        logger.warning("MLX Whisper failed (%s); falling back to faster-whisper.", _clean_error(exc, 160))
+        return None
+
+
+def _transcribe_audio(audio_path: str, video_title: str | None = None) -> list[TranscriptSegment]:
     try:
         size = Path(audio_path).stat().st_size
     except OSError as exc:
         raise TranscriptUnavailableError("The downloaded audio file could not be read.") from exc
     if size <= 0:
         raise TranscriptUnavailableError("The downloaded audio file is empty.")
+
+    mlx_result = _try_transcribe_mlx(audio_path)
+    if mlx_result:
+        return mlx_result
 
     # Serialise Whisper work: the base int8 model is CPU-heavy and one cached
     # instance is shared across FastAPI's worker threads.
@@ -1385,25 +1496,46 @@ def _transcribe_audio(audio_path: str) -> list[TranscriptSegment]:
                 )
             else:
                 transcribe_kwargs["task"] = "translate"
+            def _collect(segment_iter: Any) -> list[TranscriptSegment]:
+                collected: list[TranscriptSegment] = []
+                for segment in segment_iter:
+                    text = " ".join(str(getattr(segment, "text", "")).split())
+                    if not text:
+                        continue
+                    start = float(segment.start)
+                    end = float(segment.end)
+                    if not math.isfinite(start) or not math.isfinite(end):
+                        continue
+                    if end < start:
+                        start, end = end, start
+                    collected.append(
+                        {
+                            "start": round(max(0.0, start), 3),
+                            "end": round(max(0.0, end), 3),
+                            "text": text,
+                        }
+                    )
+                return collected
+
             segment_iter, _info = model.transcribe(audio_path, **transcribe_kwargs)
-            result: list[TranscriptSegment] = []
-            for segment in segment_iter:
-                text = " ".join(str(getattr(segment, "text", "")).split())
-                if not text:
-                    continue
-                start = float(segment.start)
-                end = float(segment.end)
-                if not math.isfinite(start) or not math.isfinite(end):
-                    continue
-                if end < start:
-                    start, end = end, start
-                result.append(
-                    {
-                        "start": round(max(0.0, start), 3),
-                        "end": round(max(0.0, end), 3),
-                        "text": text,
-                    }
+            result = _collect(segment_iter)
+            # Hindi/Arabic misdetect guard (audit: Hindi speech → 'ar' 1.00):
+            # re-run pinned to hi+translate and keep the cleaner output.
+            if _needs_hindi_pin(getattr(_info, "language", None), video_title, result):
+                detected = getattr(_info, "language", None)
+                logger.warning(
+                    "Whisper detected %r for likely-Hindi audio; re-running pinned language='hi' task='translate'.",
+                    detected,
                 )
+                pinned_iter, _pinned_info = model.transcribe(
+                    audio_path, task="translate", language="hi", vad_filter=True, beam_size=1
+                )
+                pinned = _collect(pinned_iter)
+                if pinned:
+                    first_share = _perso_arabic_share(" ".join(seg.get("text", "") for seg in result))
+                    pinned_share = _perso_arabic_share(" ".join(seg.get("text", "") for seg in pinned))
+                    if pinned_share < first_share:
+                        result = pinned
         except TranscriptUnavailableError:
             raise
         except Exception as exc:
