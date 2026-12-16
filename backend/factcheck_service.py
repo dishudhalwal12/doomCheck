@@ -432,7 +432,7 @@ Context and rigor rules:
 
 When evidence is sufficient, return:
 - "headline": a punchy, specific title of at most 5 words (for example "Clip Missing Context").
-- "explanation": 1-2 razor-sharp plain-English sentences, at most 22 words, in claimed-vs-found form: "Claim says [X]. [Source type/name] shows [Y] for [date/population/speaker]. Therefore ..." Include original date/speaker/context for OUT_OF_CONTEXT. The explanation must be consistent with the verdict (if found numbers differ materially, do not choose VERIFIED). No markdown.
+- "explanation": 1-2 razor-sharp plain-English sentences, STRICTLY at most 22 words (count them before answering; exceeding 22 words is a formatting failure — cut adjectives and subordinate clauses, keep only claimed-vs-found-source), in claimed-vs-found form: "Claim says [X]. [Source type/name] shows [Y] for [date/population/speaker]. Therefore ..." Include original date/speaker/context for OUT_OF_CONTEXT. The explanation must be consistent with the verdict (if found numbers differ materially, do not choose VERIFIED). No markdown.
 - "counterevidence_assessment": brief note on what counterevidence results showed, or "none found" if none were relevant.
 - "confidence": number 0.0-1.0 reflecting evidence strength for the chosen verdict.
 - "voice_script": 1-2 short spoken sentences for text-to-speech, at most 18 words, starting with the core finding. No markdown, URLs, or emoji.
