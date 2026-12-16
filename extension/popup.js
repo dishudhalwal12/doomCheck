@@ -229,7 +229,13 @@
     els.demoBtnLabel = els.demoBtn.querySelector(".btn-label");
     els.forceBtnLabel = els.forceBtn ? els.forceBtn.querySelector(".btn-label") : null;
     els.apiKeyInput = document.getElementById("apiKeyInput");
-    els.forensicsFooter = document.getElementById("forensicsFooter");
+    els.healthPill = document.getElementById("healthPill");
+    els.healthLabel = document.getElementById("healthLabel");
+    els.scanProgress = document.getElementById("scanProgress");
+    els.advancedToggle = document.getElementById("advancedToggle");
+    els.advancedPanel = document.getElementById("advancedPanel");
+    els.faceDot = document.getElementById("faceDot");
+    els.lipDot = document.getElementById("lipDot");
     els.autoPauseToggle = document.getElementById("autoPauseToggle");
     els.toggleState = document.getElementById("toggleState");
     els.toggleRow = document.getElementById("toggleRow");
@@ -265,9 +271,18 @@
     }
   }
 
-  // Honest backend/forensics status in the footer (never hardcoded "Active").
+  // Honest backend/forensics status in the header pill (never hardcoded).
+  function setHealthPill(stateName, label) {
+    if (els.healthPill) {
+      els.healthPill.dataset.state = stateName;
+    }
+    if (els.healthLabel) {
+      els.healthLabel.textContent = label;
+    }
+  }
+
   async function refreshHealthStatus() {
-    if (!els.forensicsFooter) {
+    if (!els.healthPill || !els.healthLabel) {
       return;
     }
     var controller = new AbortController();
@@ -287,16 +302,18 @@
         throw new Error("health HTTP " + response.status);
       }
       var data = await response.json();
-      var labels = {
-        ACTIVE_LOCAL: "Forensics: Active (Local)",
-        ACTIVE_HF_API: "Forensics: Active (HF API)",
-        DISABLED: "Forensics: Disabled",
-        DEGRADED_MISSING_DEPS: "Forensics: Degraded (missing ML deps)"
-      };
-      els.forensicsFooter.textContent =
-        labels[String((data && data.deepfake_status) || "").toUpperCase()] || "Forensics: Unknown";
+      var status = String((data && data.deepfake_status) || "").toUpperCase();
+      if (status === "ACTIVE_LOCAL") {
+        setHealthPill("local", "LOCAL ACTIVE");
+      } else if (status === "ACTIVE_HF_API") {
+        setHealthPill("hf", "HF API");
+      } else if (status === "DEGRADED_MISSING_DEPS") {
+        setHealthPill("degraded", "DEGRADED");
+      } else {
+        setHealthPill("offline", "OFFLINE");
+      }
     } catch (error) {
-      els.forensicsFooter.textContent = "Backend offline";
+      setHealthPill("offline", "OFFLINE");
     } finally {
       clearTimeout(timer);
     }
@@ -335,6 +352,12 @@
     els.faceIntegrityValue.dataset.kind = faceKind;
     els.lipSyncValue.textContent = lipText;
     els.lipSyncValue.dataset.kind = lipKind;
+    if (els.faceDot) {
+      els.faceDot.dataset.kind = faceKind;
+    }
+    if (els.lipDot) {
+      els.lipDot.dataset.kind = lipKind;
+    }
   }
 
   function resetForensics() {
@@ -418,6 +441,12 @@
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
     }
+    if (els.faceDot) {
+      els.faceDot.dataset.kind = els.faceIntegrityValue.dataset.kind || "unknown";
+    }
+    if (els.lipDot) {
+      els.lipDot.dataset.kind = els.lipSyncValue.dataset.kind || "unknown";
+    }
   }
 
   function syncControls() {
@@ -440,6 +469,36 @@
       : "Open a normal webpage with an HTML5 video to test the overlay.";
   }
 
+  function setScanProgress(part, total, armed) {
+    if (!els.scanProgress) {
+      return;
+    }
+    var partNum = Number(part);
+    var totalNum = Number(total);
+    els.scanProgress.classList.remove("is-indeterminate");
+    if (Number.isFinite(partNum) && Number.isFinite(totalNum) && totalNum > 0) {
+      var pct = Math.min(100, Math.max(4, (partNum / totalNum) * 100));
+      els.scanProgress.style.width = pct + "%";
+      if (els.scanBtn) {
+        els.scanBtn.classList.add("is-armed");
+      }
+      if (els.scanBtnLabel) {
+        els.scanBtnLabel.textContent =
+          "PART " + partNum + "/" + totalNum + " \u00b7 " + (Number(armed) || 0) + " ARMED";
+      }
+    }
+  }
+
+  function resetScanProgress() {
+    if (els.scanProgress) {
+      els.scanProgress.classList.remove("is-indeterminate");
+      els.scanProgress.style.width = "0";
+    }
+    if (els.scanBtn) {
+      els.scanBtn.classList.remove("is-armed");
+    }
+  }
+
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
     state.activeAction = state.busy ? action || null : null;
@@ -453,6 +512,11 @@
       els.forceBtn.setAttribute("aria-busy", forcing ? "true" : "false");
     }
     els.scanBtn.setAttribute("aria-busy", scanning ? "true" : "false");
+    if (scanning && els.scanProgress) {
+      els.scanProgress.classList.add("is-indeterminate");
+    } else if (!state.busy) {
+      resetScanProgress();
+    }
     els.demoBtn.setAttribute("aria-busy", demoing ? "true" : "false");
     els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan This Video";
     els.demoBtnLabel.textContent = demoing ? "Arming demo…" : "Test Demo Overlay";
@@ -471,10 +535,30 @@
     els.toggleRow.dataset.enabled = isOn ? "true" : "false";
   }
 
+  function cleanTabTitle(tab, rawUrl) {
+    var title = tab && typeof tab.title === "string" ? tab.title.trim() : "";
+    title = title
+      .replace(/\s*-\s*YouTube\s*$/i, "")
+      .replace(/\s*\/\s*X\s*$/i, "")
+      .trim();
+    if (title) {
+      return title;
+    }
+    try {
+      var videoId = extractYouTubeId(new URL(rawUrl));
+      if (videoId) {
+        return "Video " + videoId;
+      }
+    } catch (error) {
+      /* fall through to the raw URL below */
+    }
+    return rawUrl || "No URL available for this tab.";
+  }
+
   function renderTab() {
     var tab = state.activeTab;
     var rawUrl = tab && typeof tab.url === "string" ? tab.url : "";
-    els.tabUrl.textContent = rawUrl || "No URL available for this tab.";
+    els.tabUrl.textContent = cleanTabTitle(tab, rawUrl);
     els.tabUrl.title = rawUrl || "";
     els.platformPill.textContent = state.tabInfo.platformLabel;
     els.platformPill.dataset.kind = state.tabInfo.platform;
@@ -987,6 +1071,9 @@
       if (scanState.deepfakeAnalysis) {
         renderForensics(scanState.deepfakeAnalysis);
       }
+      if (scanState.part) {
+        setScanProgress(scanState.part, scanState.totalParts, scanState.armed);
+      }
       return;
     }
     stopScanPoll();
@@ -1304,6 +1391,7 @@
             } else if (streamEvent.type === "part_ready") {
               var partTriggers = Array.isArray(streamEvent.triggers) ? streamEvent.triggers : [];
               appendStreamedTriggers(partTriggers);
+              setScanProgress(streamEvent.part, streamEvent.total_parts, streamedCount);
               state.streamStatusText =
                 "Part " + streamEvent.part + "/" + (streamEvent.total_parts || "?") +
                 " armed (" + streamedCount + " checkpoints) \u2014 keep this popup open\u2026";
@@ -1525,6 +1613,15 @@
       });
     }
     els.demoBtn.addEventListener("click", handleDemoClick);
+
+    if (els.advancedToggle && els.advancedPanel) {
+      els.advancedToggle.addEventListener("click", function () {
+        var opening = !els.advancedPanel.classList.contains("is-open");
+        els.advancedPanel.classList.toggle("is-open", opening);
+        els.advancedPanel.hidden = !opening;
+        els.advancedToggle.setAttribute("aria-expanded", opening ? "true" : "false");
+      });
+    }
 
     if (els.apiKeyInput) {
       els.apiKeyInput.addEventListener("change", function () {
