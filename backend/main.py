@@ -285,43 +285,49 @@ def analyze(payload: AnalyzeRequest) -> dict:
         live_hint = (
             sanitize_transcript_segments(raw_hint) if hint_source == "live-captions" else []
         )
-        try:
-            segments = (
-                fetch_transcript(url, fallback_segments=trusted_hint)
-                if trusted_hint
-                else fetch_transcript(url)
-            )
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _run_factcheck() -> dict:
             try:
-                timeline = build_timeline(url, segments)
-            except FactCheckConfigError:
-                raise
-            except FactCheckError as exc:
-                logger.warning("Fact-check failed for %s (%s); continuing with deepfake forensics.", url, exc)
-                timeline = {"url": url, "deepfake_status": "PENDING_V2", "triggers": []}
-        except TranscriptUnavailableError as exc:
-            if len(live_hint) >= 3:
-                logger.info(
-                    "Using %d extension live-caption segment(s) for %s after backend transcript paths failed.",
-                    len(live_hint),
-                    url,
+                segments = (
+                    fetch_transcript(url, fallback_segments=trusted_hint)
+                    if trusted_hint
+                    else fetch_transcript(url)
                 )
-                timeline = build_timeline(url, live_hint)
-            else:
+                try:
+                    return build_timeline(url, segments)
+                except FactCheckConfigError:
+                    raise
+                except FactCheckError as exc:
+                    logger.warning("Fact-check failed for %s (%s); continuing with deepfake forensics.", url, exc)
+                    return {"url": url, "deepfake_status": "PENDING_V2", "triggers": []}
+            except TranscriptUnavailableError as exc:
+                if len(live_hint) >= 3:
+                    logger.info(
+                        "Using %d extension live-caption segment(s) for %s after backend transcript paths failed.",
+                        len(live_hint),
+                        url,
+                    )
+                    return build_timeline(url, live_hint)
                 logger.info(
                     "Transcript unavailable for %s (%s); continuing with deepfake forensics only.",
                     url,
                     exc,
                 )
-                timeline = {"url": url, "deepfake_status": "PENDING_V2", "triggers": []}
+                return {"url": url, "deepfake_status": "PENDING_V2", "triggers": []}
 
-        # V2: claim-guided deepfake & lip-sync forensics on the timeline.
-        # Fail-soft: forensics problems never discard the fact-check timeline.
-        try:
-            deepfake_analysis = analyze_deepfake_video(url, timeline.get("triggers") or [])
-        except Exception:
-            logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
-            deepfake_analysis = dict(timeline.get("deepfake_analysis") or {})
-            deepfake_analysis.update({"status": "FAILED", "verdict": "UNKNOWN"})
+        def _run_deepfake() -> dict:
+            try:
+                return analyze_deepfake_video(url, [])
+            except Exception:
+                logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
+                return {"status": "FAILED", "verdict": "UNKNOWN", "reason": "Could not analyze media frames."}
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fc_future = pool.submit(_run_factcheck)
+            df_future = pool.submit(_run_deepfake)
+            timeline = fc_future.result()
+            deepfake_analysis = df_future.result()
         timeline = dict(timeline)
         timeline["deepfake_analysis"] = deepfake_analysis
         timeline["deepfake_status"] = str(deepfake_analysis.get("status") or "COMPLETED")

@@ -164,6 +164,37 @@ def choose_sampling_window(
     return [round(start, 3), round(start + duration, 3)]
 
 
+def _build_deepfake_reason(
+    status: str,
+    verdict: str,
+    score: float,
+    visual: float | None,
+    fft: float | None,
+    lip_status: str,
+) -> str:
+    if status == "SKIPPED":
+        return "Deepfake forensics skipped."
+    if status == "FAILED":
+        return "Could not analyze media frames for deepfake artifacts."
+    if verdict == "NO_FACE_DETECTED":
+        return "No human face detected in the sampled frames."
+    parts: list[str] = []
+    if visual is not None:
+        parts.append(f"ViT AI-score: {round(_clamp01(visual) * 100)}%")
+    if fft is not None:
+        parts.append(f"FFT artifact score: {round(_clamp01(fft) * 100)}%")
+    if lip_status in {"SYNCED", "LIP_SYNC_MISMATCH"}:
+        parts.append(f"Lip-sync: {lip_status.replace('_', ' ').lower()}")
+    detail = f" ({', '.join(parts)})" if parts else ""
+    if verdict == "DEEPFAKE_DETECTED":
+        return f"Likely AI-generated or manipulated{detail}."
+    if verdict == "SUSPICIOUS_MANIPULATION":
+        return f"Suspicious manipulation signals detected{detail}."
+    if verdict == "AUTHENTIC":
+        return f"Appears natural / authentic{detail}."
+    return f"Forensics inconclusive{detail}."
+
+
 def _base_analysis(
     status: str,
     verdict: str,
@@ -180,6 +211,7 @@ def _base_analysis(
     return {
         "status": status,
         "verdict": verdict,
+        "reason": _build_deepfake_reason(status, verdict, score, visual, fft, lip_status),
         "deepfake_score": round(_clamp01(score), 4),
         "visual_vit_prob": round(_clamp01(visual), 4) if visual is not None else None,
         "fft_artifact_score": round(_clamp01(fft), 4) if fft is not None else None,
@@ -392,7 +424,7 @@ def fuse_deepfake_scores(
     visual_strong = visual_prob is not None and float(visual_prob) >= 0.80
     if score >= 0.65 or visual_strong:
         return "DEEPFAKE_DETECTED", score
-    if score >= 0.45 or lip_status == "LIP_SYNC_MISMATCH":
+    if score >= 0.45 or (lip_status == "LIP_SYNC_MISMATCH" and score >= 0.35):
         return "SUSPICIOUS_MANIPULATION", score
     return "AUTHENTIC", score
 
@@ -404,7 +436,10 @@ def build_deepfake_trigger(
     verdict = str(analysis.get("verdict") or "")
     lip_status = str(analysis.get("lip_sync_status") or "")
     is_deepfake = verdict == "DEEPFAKE_DETECTED"
-    is_lip_mismatch = lip_status == "LIP_SYNC_MISMATCH"
+    is_lip_mismatch = lip_status == "LIP_SYNC_MISMATCH" and verdict in {
+        "DEEPFAKE_DETECTED",
+        "SUSPICIOUS_MANIPULATION",
+    }
     if not is_deepfake and not is_lip_mismatch:
         return None
 
@@ -936,8 +971,16 @@ def _download_clip(url: str, window: Sequence[float], tmp_dir: str) -> tuple[Pat
             raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.")
         options["cookiefile"] = str(cookie_file)
 
-    with YoutubeDL(options) as ydl:
-        ydl.extract_info(url, download=True)
+    try:
+        with YoutubeDL(options) as ydl:
+            ydl.extract_info(url, download=True)
+    except Exception as exc:
+        logger.info("Ranged clip download failed (%s); falling back to full <=%dp download.", exc, target_height)
+        fallback_options = {
+            k: v for k, v in options.items() if k not in {"download_ranges", "force_keyframes_at_cuts"}
+        }
+        with YoutubeDL(fallback_options) as ydl:
+            ydl.extract_info(url, download=True)
 
     source = _locate_downloaded_file(tmp_dir)
     if source is None:

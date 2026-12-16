@@ -416,13 +416,16 @@
     var score = Number(analysis.deepfake_score);
     var risk =
       verdict === "DEEPFAKE_DETECTED" ||
-      verdict === "SUSPICIOUS_MANIPULATION" ||
-      lipStatus === "LIP_SYNC_MISMATCH";
+      verdict === "SUSPICIOUS_MANIPULATION";
     els.forensicsPanel.dataset.state = status ? status.toLowerCase() : "unknown";
     els.forensicsPanel.dataset.risk = risk ? "true" : "false";
 
     var stateText = verdict && verdict !== "UNKNOWN" ? verdict.replace(/_/g, " ") : status || "NOT RUN";
     els.forensicsState.textContent = stateText;
+    var reasonEl = document.getElementById("forensicsReason");
+    if (reasonEl) {
+      reasonEl.textContent = analysis.reason ? String(analysis.reason) : "";
+    }
 
     if (status === "FAILED" || status === "SKIPPED" || verdict === "UNKNOWN") {
       els.faceIntegrityValue.textContent = "—";
