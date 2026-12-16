@@ -1,9 +1,10 @@
 """Regression tests for the P1/P2/P3 audit fixes (offline, mocked).
 
-Covers: URL canonicalization, cache TTL + force_refresh, client-hint cache
-bypass, FAILED-forensics cache skip, honest /health, structured 429 retry,
+Covers: zero-cache live scans, honest /health, structured 429 retry,
 CORS allowlist, optional API key + rate limiting, Innertube version env,
-fetch_transcript_with_source, DB_PATH, and the content.js trigger queue.
+fetch_transcript_with_source, the content.js trigger queue, browser-first
+transcripts, Groq/local Whisper, unconditional script guard, dual-provider
+budgeting, concurrent parts, and live step events.
 """
 
 from __future__ import annotations
@@ -12,13 +13,11 @@ import itertools
 import json
 import logging
 import shutil
-import sqlite3
 import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import cache_db
 import deepfake_service as ds
 import factcheck_service as fs
 import main
@@ -50,15 +49,6 @@ def _uid() -> str:
 
 def _watch(vid: str) -> str:
     return f"https://www.youtube.com/watch?v={vid}"
-
-
-def _backdate(canonical_url: str, seconds: float) -> None:
-    path = cache_db.get_db_path()
-    with sqlite3.connect(str(path)) as conn:
-        conn.execute(
-            "UPDATE analyses SET created_epoch = ? WHERE url = ?",
-            (time.time() - seconds, canonical_url),
-        )
 
 
 class _SmartCompletions:
@@ -110,7 +100,7 @@ def _install_pipeline(monkeypatch, *, transcript_kind="captions",
     }])
     monkeypatch.setattr(
         main, "fetch_transcript_with_source",
-        lambda url, fallback_segments=None: (list(_SEGMENTS), transcript_kind),
+        lambda url, fallback_segments=None, **kwargs: (list(_SEGMENTS), transcript_kind),
     )
     result = _AUTHENTIC_DEEPFAKE if deepfake_result is None else deepfake_result
     monkeypatch.setattr(
@@ -134,89 +124,35 @@ _TRIGGER = {
 
 
 # ---------------------------------------------------------------------------
-# URL canonicalization
+# Zero-cache guarantee
 # ---------------------------------------------------------------------------
 
-def test_canonicalize_youtube_variants():
-    expected = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-    for variant in (
-        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&si=abc&list=PL123&utm_source=x",
-        "https://youtu.be/dQw4w9WgXcQ?t=5&si=share",
-        "https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share",
-        "https://www.youtube.com/embed/dQw4w9WgXcQ",
-        "https://m.youtube.com/watch?v=dQw4w9WgXcQ&pp=ygU",
-        "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
-        "http://youtube.com/live/dQw4w9WgXcQ?si=x",
-    ):
-        assert cache_db.canonicalize_url(variant) == expected, variant
+def test_no_sqlite_cache_module():
+    import importlib.util
+
+    assert importlib.util.find_spec("cache_db") is None
+    assert not hasattr(main, "get_cached_timeline")
+    assert not hasattr(main, "save_timeline")
 
 
-def test_canonicalize_x_instagram_and_generic():
-    assert cache_db.canonicalize_url(
-        "https://twitter.com/someuser/status/1234567890?s=20&t=abc&utm_source=x#frag"
-    ) == "https://x.com/someuser/status/1234567890"
-    assert cache_db.canonicalize_url(
-        "https://mobile.x.com/user/statuses/42/"
-    ) == "https://x.com/user/status/42"
-    assert cache_db.canonicalize_url(
-        "https://www.instagram.com/reels/AbC123x/?igsh=zz&utm_medium=share"
-    ) == "https://www.instagram.com/reel/AbC123x"
-    assert cache_db.canonicalize_url(
-        "https://instagr.am/p/XYZ789/"
-    ) == "https://www.instagram.com/p/XYZ789"
-    assert cache_db.canonicalize_url(
-        "https://example.com/watch?utm_source=x&keep=2#frag"
-    ) == "https://example.com/watch?keep=2"
-    for sample in (
-        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-        "https://x.com/user/status/1",
-        "https://www.instagram.com/reel/AbC",
-        "https://example.com/a?b=1",
-    ):
-        once = cache_db.canonicalize_url(sample)
-        assert cache_db.canonicalize_url(once) == once  # idempotent
-
-
-# ---------------------------------------------------------------------------
-# Cache TTL, empty-TTL, DB_PATH
-# ---------------------------------------------------------------------------
-
-def test_cache_ttl_expiration(monkeypatch):
-    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
-    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
+def test_every_scan_is_fresh_no_cache(monkeypatch):
+    state = _install_pipeline(monkeypatch, transcript_kind="captions")
     vid = _uid()
-    url = _watch(vid)
-    cache_db.save_timeline(url, _timeline_payload(url, [_TRIGGER]))
-    # Canonical hit via a different URL spelling.
-    assert cache_db.get_cached_timeline(f"https://youtu.be/{vid}?t=9") is not None
-    _backdate(url, 25 * 3600)
-    assert cache_db.get_cached_timeline(url) is None
-
-
-def test_empty_trigger_short_ttl(monkeypatch):
-    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
-    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
-    vid = _uid()
-    url = _watch(vid)
-    cache_db.save_timeline(url, _timeline_payload(url, []))
-    _backdate(url, 10 * 60)
-    assert cache_db.get_cached_timeline(url) is not None  # inside empty TTL
-    cache_db.save_timeline(url, _timeline_payload(url, []))
-    _backdate(url, 3600)  # 1h: past empty TTL, well inside normal TTL
-    assert cache_db.get_cached_timeline(url) is None
-
-
-def test_db_path_env_honored(monkeypatch, tmp_path):
-    target = tmp_path / "custom.db"
-    monkeypatch.delenv("DOOMFILTER_DB_PATH", raising=False)
-    monkeypatch.setenv("DB_PATH", str(target))
-    assert cache_db.get_db_path() == target
-    vid = _uid()
-    url = _watch(vid)
-    cache_db.save_timeline(url, _timeline_payload(url, [_TRIGGER]))
-    assert cache_db.get_cached_timeline(url) is not None
-    assert target.is_file()
+    with TestClient(main.app) as client:
+        first = client.post("/analyze", json={"url": _watch(vid)})
+        assert first.status_code == 200
+        assert first.json()["triggers"]
+        assert "cache_skipped_reason" not in first.json()
+        calls_after_first = state["phase1"]
+        assert calls_after_first >= 1
+        second = client.post("/analyze", json={"url": _watch(vid)})
+        assert second.status_code == 200
+        assert state["phase1"] > calls_after_first  # full live rescan, never cached
+        third = client.post(
+            "/analyze", json={"url": _watch(vid), "force_refresh": True}
+        )
+        assert third.status_code == 200  # legacy field ignored; still a fresh scan
+        assert state["phase1"] > calls_after_first
 
 
 # ---------------------------------------------------------------------------
@@ -233,10 +169,9 @@ def test_health_dynamic_statuses(monkeypatch):
     monkeypatch.setattr(ds, "_module_available", lambda name: True)
 
     monkeypatch.setenv("DEEPFAKE_ENABLED", "false")
-    monkeypatch.setenv("CACHE_TTL_HOURS", "12")
     body = health()
     assert body["deepfake_status"] == "DISABLED"
-    assert body["cache_ttl_hours"] == 12
+    assert "cache_ttl_hours" not in body
 
     monkeypatch.setenv("LLM_API_KEY", "")
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
@@ -324,30 +259,12 @@ def test_api_key_and_rate_limit(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# /analyze: force_refresh, hint bypass, FAILED skip, empty caching
+# /analyze: every scan is live (no cache in any form)
 # ---------------------------------------------------------------------------
 
-def test_force_refresh_bypasses_cache(monkeypatch):
-    state = _install_pipeline(monkeypatch, transcript_kind="captions")
-    vid = _uid()
-    with TestClient(main.app) as client:
-        first = client.post("/analyze", json={"url": _watch(vid)})
-        assert first.status_code == 200
-        assert first.json()["cache_skipped_reason"] is None
-        assert state["phase1"] == 1
-        # Same video, different spelling -> canonical cache hit.
-        client.post("/analyze", json={"url": f"https://youtu.be/{vid}?t=5"})
-        assert state["phase1"] == 1
-        forced = client.post(
-            "/analyze", json={"url": _watch(vid), "force_refresh": True}
-        )
-        assert forced.status_code == 200
-        assert state["phase1"] == 2
-        client.post("/analyze", json={"url": _watch(vid)})
-        assert state["phase1"] == 2  # fresh result was cached again
-
-
-def test_client_hint_bypasses_shared_cache(monkeypatch):
+def test_client_hint_scan_is_live(monkeypatch):
+    # Client hints are used live (browser-first) but nothing is ever cached:
+    # a repeat scan always re-runs the pipeline.
     state = _install_pipeline(monkeypatch, transcript_kind="extension_hint")
     vid = _uid()
     body = {
@@ -358,86 +275,10 @@ def test_client_hint_bypasses_shared_cache(monkeypatch):
     with TestClient(main.app) as client:
         response = client.post("/analyze", json=body)
         assert response.status_code == 200
-        assert response.json()["cache_skipped_reason"] == "client_hint"
-        assert response.json()["triggers"]  # caller still gets the full analysis
-        assert cache_db.get_cached_timeline(_watch(vid)) is None
+        assert response.json()["triggers"]  # caller gets the full analysis
+        calls_after_first = state["phase1"]
         client.post("/analyze", json=body)
-        assert state["phase1"] == 2  # not cached, so it rescanned
-
-
-def test_server_transcript_caches_normally_with_hint_present(monkeypatch):
-    _install_pipeline(monkeypatch, transcript_kind="captions")
-    vid = _uid()
-    body = {
-        "url": _watch(vid),
-        "transcript_segments": _SEGMENTS,
-        "transcript_source": "youtube-timedtext",
-    }
-    with TestClient(main.app) as client:
-        response = client.post("/analyze", json=body)
-        assert response.status_code == 200
-        assert response.json()["cache_skipped_reason"] is None
-        assert cache_db.get_cached_timeline(_watch(vid)) is not None
-
-
-def test_disabled_deepfake_with_triggers_cached_normal_ttl(monkeypatch):
-    """Fact-check-only mode: forensics placeholder SKIPPED, normal 24h TTL.
-
-    TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: the mocked deepfake result is
-    never consulted; the timeline caches under the regular TTL.
-    """
-    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
-    monkeypatch.setenv("FAILED_CACHE_TTL_HOURS", "2")
-    failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
-    _install_pipeline(monkeypatch, deepfake_result=failed)
-    monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
-    vid = _uid()
-    with TestClient(main.app) as client:
-        response = client.post("/analyze", json={"url": _watch(vid)})
-        assert response.status_code == 200
-        assert response.json()["deepfake_analysis"]["status"] == "SKIPPED"
-        assert response.json()["deepfake_analysis"]["verdict"] == "DISABLED_FOR_FACTCHECK_MODE"
-        assert response.json()["triggers"]
-        assert response.json()["cache_skipped_reason"] is None
-        assert cache_db.get_cached_timeline(_watch(vid)) is not None
-    _backdate(_watch(vid), 3 * 3600)  # 3h: still inside the normal 24h TTL
-    assert cache_db.get_cached_timeline(_watch(vid)) is not None
-    _backdate(_watch(vid), 25 * 3600)  # 25h: expired under normal TTL
-    assert cache_db.get_cached_timeline(_watch(vid)) is None
-
-
-def test_disabled_deepfake_without_triggers_cached_empty_ttl(monkeypatch):
-    """Fact-check-only mode: empty timelines cache under the empty TTL.
-
-    TEMP_DISABLED_DEEPFAKE_VIDEO_CHECKPOINTS: no deepfake_failed skip reason.
-    """
-    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
-    failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
-    _install_pipeline(monkeypatch, deepfake_result=failed, empty_claims=True)
-    monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
-    vid = _uid()
-    with TestClient(main.app) as client:
-        response = client.post("/analyze", json={"url": _watch(vid)})
-        assert response.status_code == 200
-        assert response.json()["triggers"] == []
-        assert response.json()["cache_skipped_reason"] is None
-        assert cache_db.get_cached_timeline(_watch(vid)) is not None
-    _backdate(_watch(vid), 3600)  # 1h: past the 30m empty TTL
-    assert cache_db.get_cached_timeline(_watch(vid)) is None
-
-
-def test_empty_result_cached_with_short_ttl(monkeypatch):
-    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
-    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
-    _install_pipeline(monkeypatch, empty_claims=True)
-    vid = _uid()
-    with TestClient(main.app) as client:
-        response = client.post("/analyze", json={"url": _watch(vid)})
-        assert response.status_code == 200
-        assert response.json()["triggers"] == []
-        assert cache_db.get_cached_timeline(_watch(vid)) is not None
-    _backdate(_watch(vid), 3600)
-    assert cache_db.get_cached_timeline(_watch(vid)) is None
+        assert state["phase1"] > calls_after_first  # rescanned live
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +372,7 @@ def test_fetch_transcript_with_source(monkeypatch):
     monkeypatch.setattr(ts, "_fetch_youtube_captions", unavailable)
     monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", unavailable)
     monkeypatch.setattr(ts, "_fetch_youtube_timedtext", unavailable)
+    monkeypatch.setattr(ts, "_fetch_ytdlp_subtitles", unavailable)
     segments, kind = ts.fetch_transcript_with_source(
         _watch(_uid()), fallback_segments=[seg]
     )
@@ -569,8 +411,8 @@ def test_innertube_client_version_env(monkeypatch):
     assert ts._innertube_client_version() == "20.10.38"
 
 
-def test_lifespan_hook_exists():
-    assert callable(main.lifespan)
+def test_no_lifespan_db_init():
+    assert not hasattr(main, "lifespan")  # SQLite cache init removed
 
 
 # ---------------------------------------------------------------------------
@@ -627,17 +469,23 @@ def test_default_vit_model_order(monkeypatch):
 # Progressive streaming / EN queries / search fallbacks / concurrency
 # ---------------------------------------------------------------------------
 
-def test_stream_cached_event_immediate(monkeypatch):
+def test_stream_steps_and_never_cached(monkeypatch):
+    _install_pipeline(monkeypatch, transcript_kind="captions")
     vid = _uid()
-    url = _watch(vid)
-    cache_db.save_timeline(url, _timeline_payload(url, [_TRIGGER]))
     with TestClient(main.app) as client:
-        with client.stream("POST", "/analyze/stream", json={"url": url}) as resp:
+        with client.stream("POST", "/analyze/stream", json={"url": _watch(vid)}) as resp:
             assert resp.status_code == 200
             lines = [ln for ln in resp.iter_lines() if ln]
     events = [json.loads(ln) for ln in lines]
-    assert events[0]["type"] == "cached"
-    assert events[0]["payload"]["triggers"][0]["trigger_sec"] == 5.0
+    types = [e["type"] for e in events]
+    assert "cached" not in types
+    step_events = [e for e in events if e["type"] == "step"]
+    assert step_events, "stream must emit live step events"
+    assert step_events[0]["step_id"] == "transcript"
+    assert step_events[0]["status"] == "running"
+    assert all("elapsed_sec" in e and "message" in e for e in step_events)
+    assert any(e["step_id"] == "scan" and e["status"] == "done" for e in step_events)
+    assert "cached" not in events[-1]
 
 
 def test_stream_parts_events(monkeypatch):
@@ -650,11 +498,12 @@ def test_stream_parts_events(monkeypatch):
             lines = [ln for ln in resp.iter_lines() if ln]
     events = [json.loads(ln) for ln in lines]
     types = [e["type"] for e in events]
-    assert types[0] == "meta"
+    assert types[0] == "step"
+    assert "meta" in types
     assert "part_ready" in types and types[-1] == "done"
     assert "forensics_ready" in types
     assert events[-1]["total_triggers"] >= 1
-    assert events[-1]["cached"] is True
+    assert "cached" not in events[-1]
 
 
 def test_stream_long_video_five_parts(monkeypatch):
@@ -665,7 +514,7 @@ def test_stream_long_video_five_parts(monkeypatch):
     ]
     monkeypatch.setattr(
         main, "fetch_transcript_with_source",
-        lambda url, fallback_segments=None: (long_segments, "captions"),
+        lambda url, fallback_segments=None, **kwargs: (long_segments, "captions"),
     )
     vid = _uid()
     with TestClient(main.app) as client:
@@ -675,7 +524,8 @@ def test_stream_long_video_five_parts(monkeypatch):
     meta = next(e for e in events if e["type"] == "meta")
     assert meta["total_parts"] == 5
     part_events = [e for e in events if e["type"] == "part_ready"]
-    assert [e["part"] for e in part_events] == [1, 2, 3, 4, 5]
+    assert part_events[0]["part"] == 1
+    assert sorted(e["part"] for e in part_events) == [1, 2, 3, 4, 5]
 
 
 class _SimpleFakeClient:
@@ -1307,7 +1157,8 @@ def test_caption_density_severe_falls_back_to_whisper(monkeypatch):
     monkeypatch.setattr(ts, "_fetch_youtube_captions_for_language", unavailable)
     monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", unavailable)
     monkeypatch.setattr(ts, "_fetch_youtube_timedtext", unavailable)
-    monkeypatch.setattr(ts, "_transcribe_media_url", lambda url: _dense_segments())
+    monkeypatch.setattr(ts, "_fetch_ytdlp_subtitles", unavailable)
+    monkeypatch.setattr(ts, "_transcribe_media_url", lambda url, **kw: (_dense_segments(), "whisper"))
     segments, kind = ts.fetch_transcript_with_source(_watch(_uid()))
     assert kind == "whisper"
     assert ts._caption_density(segments)["words_per_min"] >= 55.0
@@ -1328,7 +1179,7 @@ def test_async_forensics_anchored_on_part1(monkeypatch):
     ]
     monkeypatch.setattr(
         main, "fetch_transcript_with_source",
-        lambda url, fallback_segments=None: (long_segments, "captions"),
+        lambda url, fallback_segments=None, **kwargs: (long_segments, "captions"),
     )
     recorded = {}
     real_result = dict(_AUTHENTIC_DEEPFAKE)
@@ -1460,3 +1311,358 @@ def test_evidence_relevance_filter_drops_junk_hits():
     assert [row["url"] for row in merged] == [
         "https://example.com/ncrb", "https://example.com/up-rate",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Browser-first transcripts, video_title, Whisper/Groq, script guard,
+# dual-provider budgets, concurrent parts (pipeline upgrade)
+# ---------------------------------------------------------------------------
+
+_ARABIC_TEXT = "هذا نص عربي لا ينبغي أن يظهر أبدا في واجهة المستخدم"
+_PERSO_ARABIC_RE = __import__("re").compile(
+    "[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
+
+
+def _dense_hint_segments(count=12):
+    return [
+        {"start": float(i * 5), "end": float(i * 5 + 4),
+         "text": f"संसद में मंत्री ने कहा कि यह दावा पूरी तरह गलत है {i}"}
+        for i in range(count)
+    ]
+
+
+def test_browser_first_hint_skips_backend_captions(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("backend caption fetch must be skipped for a healthy browser hint")
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", boom)
+    monkeypatch.setattr(ts, "_fetch_ytdlp_subtitles", boom)
+    hint = _dense_hint_segments(12)
+    segments, kind = ts.fetch_transcript_with_source(_watch(_uid()), fallback_segments=hint)
+    assert kind == "extension_hint"
+    assert len(segments) == 12
+
+
+def test_small_hint_is_not_browser_first(monkeypatch):
+    seg = {"start": 0.0, "end": 2.0, "text": "hello world from captions"}
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", lambda vid: [seg])
+    segments, kind = ts.fetch_transcript_with_source(
+        _watch(_uid()), fallback_segments=_dense_hint_segments(3)
+    )
+    assert kind == "captions"
+    assert segments == [seg]
+
+
+def test_video_title_in_extraction_and_verdict_prompts():
+    captured = {}
+
+    class CapturingClient:
+        def create(self, **kwargs):
+            captured.setdefault("calls", []).append(kwargs.get("messages") or [])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content=json.dumps({"claims": [{
+                    "chunk_id": 1, "claim": "He promised jobs for all.",
+                    "assertion": "He promised jobs for all.",
+                    "search_query": "jobs promise", "importance": 5,
+                }]})
+            ))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=CapturingClient()))
+    config = fs.LLMConfig(api_key="k", base_url=None, model="m", timeout=30.0)
+    chunks = fs.group_transcript([
+        {"start": 0.0, "end": 2.0, "text": "He promised jobs for all."}
+    ])
+    claims = fs.extract_claims(chunks, client, config, video_title="Rally Speech Live")
+    assert len(claims) == 1
+    assert claims[0].video_title == "Rally Speech Live"
+    user_text = captured["calls"][0][1]["content"]
+    assert "Video Title: Rally Speech Live" in user_text
+    block = fs._claim_verdict_block(
+        claims[0], [{"title": "T", "url": "https://example.com", "snippet": "s"}]
+    )
+    assert "Video Title: Rally Speech Live" in block
+    # No title -> no title line anywhere.
+    captured["calls"].clear()
+    fs.extract_claims(chunks, client, config)
+    assert "Video Title:" not in captured["calls"][0][1]["content"]
+
+
+def test_unconditional_script_guard_all_ui_fields():
+    claim = fs.ExtractedClaim(
+        claim=_ARABIC_TEXT, search_query="holy book claim", importance=8.0,
+        trigger_sec=10.0, chunk_id=1, context=_ARABIC_TEXT,
+        assertion="Speaker said the book is holy.",
+        source_arabic_dominant=True,  # must NOT exempt any field
+    )
+    results = [{"title": "T", "url": "https://example.com/x", "snippet": "s"}]
+    data = {
+        "evidence_sufficient": True, "verdict": "FALSE", "confidence": 0.9,
+        "headline": _ARABIC_TEXT, "explanation": _ARABIC_TEXT,
+        "voice_script": _ARABIC_TEXT, "counterevidence_assessment": "none",
+        "source_indexes": [1],
+    }
+    trigger = fs._trigger_from_verdict_data(claim, results, data)
+    assert trigger is not None
+    for field in ("claim", "headline", "explanation", "voice_script"):
+        assert not _PERSO_ARABIC_RE.search(trigger[field]), field
+    assert trigger["claim"] == "Speaker said the book is holy."
+
+    # Unrecoverable claim (assertion and context also Arabic) -> skipped.
+    hopeless = fs.ExtractedClaim(
+        claim=_ARABIC_TEXT, search_query="q", importance=8.0, trigger_sec=10.0,
+        chunk_id=1, context=_ARABIC_TEXT, assertion=_ARABIC_TEXT,
+        source_arabic_dominant=True,
+    )
+    assert fs._trigger_from_verdict_data(hopeless, results, data) is None
+
+
+def test_local_whisper_always_translates(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeModel:
+        def transcribe(self, path, **kwargs):
+            captured.update(kwargs)
+            return iter([SimpleNamespace(text="hello world", start=0.0, end=1.0)]), None
+
+    monkeypatch.delenv("WHISPER_TASK", raising=False)
+    monkeypatch.setattr(ts, "_get_whisper_model_locked", lambda: FakeModel())
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake-audio")
+    segments = ts._transcribe_audio(str(audio))
+    assert segments[0]["text"] == "hello world"
+    assert captured["task"] == "translate"
+    assert captured["beam_size"] == 1
+    assert captured["vad_filter"] is True
+    assert "language" not in captured
+
+
+def test_whisper_transcribe_mode_pinned_to_hindi(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeModel:
+        def transcribe(self, path, **kwargs):
+            captured.update(kwargs)
+            return iter([]), None
+
+    monkeypatch.setenv("WHISPER_TASK", "transcribe")
+    monkeypatch.setattr(ts, "_get_whisper_model_locked", lambda: FakeModel())
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake-audio")
+    ts._transcribe_audio(str(audio))
+    assert captured["task"] == "transcribe"
+    assert captured["language"] == "hi"
+    assert "नमस्ते" in captured["initial_prompt"]
+
+
+def test_groq_translations_endpoint_contract(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_transcode(audio_path, tmp_dir):
+        out = tmp_path / "compact.mp3"
+        out.write_bytes(b"compact-audio")
+        return str(out)
+
+    class FakeResponse:
+        def read(self):
+            return json.dumps({"segments": [
+                {"start": 0.0, "end": 1.5, "text": "Vaccines do not rewrite DNA."}
+            ]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        captured["url"] = request.full_url
+        captured["body"] = request.data
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setattr(ts, "_transcode_audio_for_groq", fake_transcode)
+    monkeypatch.setattr(ts.urllib.request, "urlopen", fake_urlopen)
+    segments = ts._transcribe_groq(str(tmp_path / "orig.mp3"), str(tmp_path))
+    assert segments[0]["text"] == "Vaccines do not rewrite DNA."
+    assert captured["url"] == "https://api.groq.com/openai/v1/audio/translations"
+    body = captured["body"]
+    assert b"whisper-large-v3" in body
+    assert b"verbose_json" in body
+    assert b'name="task"' not in body  # task is not a valid audio-API field
+
+
+def test_groq_failure_falls_through_to_local(monkeypatch, tmp_path):
+    audio = tmp_path / "audio.mp3"
+    audio.write_bytes(b"fake-audio")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setattr(ts, "_download_audio", lambda url, tmp_dir: str(audio))
+
+    def failing_groq(*args, **kwargs):
+        raise ts.TranscriptUnavailableError("Groq HTTP 413: too large")
+
+    monkeypatch.setattr(ts, "_transcribe_groq", failing_groq)
+    monkeypatch.setattr(
+        ts, "_transcribe_audio",
+        lambda path: [{"start": 0.0, "end": 1.0, "text": "local result"}],
+    )
+    warns = []
+    segments, source = ts._transcribe_media_url(
+        "https://www.youtube.com/watch?v=2gtgeTAdT5c", warn_callback=warns.append
+    )
+    assert source == "whisper"
+    assert segments[0]["text"] == "local result"
+    assert warns and "Groq" in warns[0]
+
+
+def test_phase_token_budgets_reasoning_vs_lean(monkeypatch):
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("LLM_MAX_TOKENS_PHASE1", raising=False)
+    monkeypatch.delenv("LLM_MAX_TOKENS_PHASE2", raising=False)
+    fs._REASONING_EFFORT_UNSUPPORTED.discard(
+        ("https://opencode.ai/inference/go/openai/v1", "muse-ember-1.1", "minimal")
+    )
+    fs._REASONING_EFFORT_UNSUPPORTED.discard(
+        ("https://opencode.ai/inference/go/openai/v1", "muse-ember-1.1", "low")
+    )
+    go = fs.LLMConfig("k", "https://opencode.ai/inference/go/openai/v1", "muse-ember-1.1", 30)
+    groq = fs.LLMConfig("k", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", 30)
+    assert fs._phase_token_budget(go, "phase1") == 16000
+    assert fs._phase_token_budget(go, "phase2") == 12000
+    assert fs._phase_token_budget(groq, "phase1") == 3000
+    assert fs._phase_token_budget(groq, "phase2") == 2500
+    monkeypatch.setenv("LLM_MAX_TOKENS_PHASE1", "777")
+    assert fs._phase_token_budget(groq, "phase1") == 777
+    assert fs._phase_token_budget(go, "phase1") == 777
+
+
+def test_reasoning_effort_unsupported_cached_across_calls(monkeypatch):
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    base_url = "https://opencode.ai/inference/go/openai/v1"
+    key = (base_url, "muse-ember-1.1", "low")
+    fs._REASONING_EFFORT_UNSUPPORTED.discard(key)
+    calls = []
+
+    class Completions:
+        def create(self, **kwargs):
+            calls.append(dict(kwargs))
+            if "reasoning_effort" in kwargs:
+                err = Exception("reasoning_effort not supported here")
+                err.status_code = 400
+                raise err
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(
+                content='{"ok": true}'
+            ))])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    config = fs.LLMConfig("k", base_url, "muse-ember-1.1", 30)
+    first = fs._chat_json(client, config, [{"role": "user", "content": "hi"}], phase="phase2", temperature=0.0)
+    assert first == {"ok": True}
+    assert key in fs._REASONING_EFFORT_UNSUPPORTED
+    calls_before = len(calls)
+    second = fs._chat_json(client, config, [{"role": "user", "content": "hi"}], phase="phase2", temperature=0.0)
+    assert second == {"ok": True}
+    assert all("reasoning_effort" not in c for c in calls[calls_before:])
+
+
+def test_dual_provider_fast_config(monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "go-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://opencode.ai/inference/go/openai/v1")
+    monkeypatch.setenv("LLM_MODEL", "muse-ember-1.1")
+    for name in ("LLM_FAST_MODEL", "LLM_FAST_BASE_URL", "LLM_FAST_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    config = fs.get_llm_config()
+    assert fs._fast_config(config) is config  # defaults: same provider
+
+    monkeypatch.setenv("LLM_FAST_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_FAST_API_KEY", "gsk_test")
+    monkeypatch.setenv("LLM_FAST_MODEL", "llama-3.3-70b-versatile")
+    hybrid = fs.get_llm_config()
+    assert hybrid.model == "muse-ember-1.1"
+    fast = fs._fast_config(hybrid)
+    assert fast.model == "llama-3.3-70b-versatile"
+    assert fast.base_url == "https://api.groq.com/openai/v1"
+    assert fast.api_key == "gsk_test"
+
+
+def test_groq_client_headers_are_clean(monkeypatch):
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(fs, "OpenAI", FakeOpenAI)
+    groq = fs.LLMConfig("k", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", 30)
+    fs._make_client(groq)
+    assert "x-opencode-session" not in captured["default_headers"]
+
+
+def test_part_concurrency_env(monkeypatch):
+    monkeypatch.delenv("PART_CONCURRENCY", raising=False)
+    assert fs.get_part_concurrency() == 3
+    monkeypatch.setenv("PART_CONCURRENCY", "1")
+    assert fs.get_part_concurrency() == 1
+    monkeypatch.setenv("PART_CONCURRENCY", "99")
+    assert fs.get_part_concurrency() == 5
+
+
+def test_phase2_batch_size_default_five(monkeypatch):
+    monkeypatch.delenv("PHASE2_BATCH_SIZE", raising=False)
+    assert fs.get_phase2_batch_size() == 5
+
+
+def test_concurrent_parts_part1_first_and_complete(monkeypatch):
+    monkeypatch.setenv("PART_CONCURRENCY", "3")
+    segments = [
+        {"start": float(i * 90), "end": float(i * 90 + 30),
+         "text": f"Lecture sentence number {i} about public policy."}
+        for i in range(8)
+    ]
+    config = fs.LLMConfig("k", None, "fake", 30)
+    monkeypatch.setattr(fs, "get_llm_config", lambda: config)
+
+    fake_client = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(fs, "_make_client", lambda cfg: fake_client)
+
+    delays = {0.0: 0.0, 90.0: 0.30, 270.0: 0.05, 450.0: 0.15, 630.0: 0.02}
+
+    def fake_extract(chunks, client, cfg, **kwargs):
+        start = float(chunks[0].start)
+        time.sleep(delays.get(start, 0.0))
+        return [fs.ExtractedClaim(
+            claim=f"claim at {start}", search_query="policy",
+            importance=9.0, trigger_sec=float(chunks[0].end) + 1.0,
+            chunk_id=chunks[0].chunk_id, context=chunks[0].text,
+            assertion=f"claim at {start}",
+        )]
+
+    def fake_verify(selected, client, cfg, **kwargs):
+        if kwargs.get("phase_callback") is not None:
+            kwargs["phase_callback"]("search", {"claims": len(selected), "sources": 0})
+            kwargs["phase_callback"]("verify", {"claims": len(selected), "sources": 3})
+        return [{
+            "trigger_sec": c.trigger_sec, "verdict": "FALSE",
+            "sticker": "HULK_NO_CAP", "headline": "H", "claim": c.claim,
+            "explanation": "E", "voice_script": "V", "sources": [],
+        } for c in selected]
+
+    monkeypatch.setattr(fs, "extract_claims", fake_extract)
+    monkeypatch.setattr(fs, "_verify_claims_sequentially", fake_verify)
+    steps = []
+    events = list(fs.iter_part_timelines(
+        "https://www.youtube.com/watch?v=2gtgeTAdT5c", segments,
+        step_callback=lambda sid, status, msg: steps.append((sid, status, msg)),
+    ))
+    part_events = [e for e in events if e["kind"] == "part"]
+    assert [e["part"] for e in part_events][0] == 1
+    assert sorted(e["part"] for e in part_events) == [1, 2, 3, 4, 5]
+    done = events[-1]
+    assert done["kind"] == "done"
+    triggers = done["timeline"]["triggers"]
+    assert len(triggers) == 5
+    assert [t["trigger_sec"] for t in triggers] == sorted(t["trigger_sec"] for t in triggers)
+    assert len({t["id"] for t in triggers}) == 5
+    assert any(sid == "split" for sid, _, _ in steps)
+    assert any(sid.startswith("part") and status == "done" for sid, status, _ in steps)

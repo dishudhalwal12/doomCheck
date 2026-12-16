@@ -42,7 +42,11 @@ class FakeElement {
     this.classList = new FakeClassList();
     this.listeners = {};
     this.attributes = {};
-    this.textContent = "";
+    this._textContent = "";
+    Object.defineProperty(this, "textContent", {
+      get() { return this._textContent; },
+      set(value) { this._textContent = String(value); if (value === "") this.children.length = 0; }
+    });
     this.innerHTML = "";
     this.title = "";
     this.value = "";
@@ -113,7 +117,7 @@ const chromeFake = {
     onChanged: { addListener: () => {} }
   },
   tabs: {
-    query: async () => [{ id: 7, url: NAV_URL }],
+    query: async () => [{ id: 7, url: NAV_URL, title: "Big Claim Video - YouTube" }],
     sendMessage: async (tabId, message) => {
       sentToTab.push({ tabId: tabId, message: message });
       if (message.type === "DOOMFILTER_PING") return { ok: true };
@@ -139,6 +143,10 @@ const chromeFake = {
 };
 
 const streamLines = [
+  JSON.stringify({ type: "step", step_id: "transcript", status: "running", message: "Receiving browser subtitles\u2026", elapsed_sec: 0.1 }),
+  JSON.stringify({ type: "step", step_id: "transcript", status: "done", message: "\u2713 Transcript ready (42 segments \u00B7 5m 00s via browser)", elapsed_sec: 0.4 }),
+  JSON.stringify({ type: "step", step_id: "split", status: "done", message: "Splitting transcript into 2 parallel part(s)\u2026", elapsed_sec: 0.5 }),
+  JSON.stringify({ type: "step", step_id: "part1", status: "warn", message: "Groq unavailable \u2014 local fallback", elapsed_sec: 0.9 }),
   JSON.stringify({ type: "meta", total_parts: 2, duration_sec: 300, transcript_source: "captions" }),
   JSON.stringify({ type: "part_ready", part: 1, total_parts: 2, triggers: [{ id: "claim_1", trigger_sec: 20, verdict: "FALSE", headline: "First", claim: "first claim", explanation: "first explanation", sources: [{ title: "Src", url: "https://example.com/a" }] }] }),
   JSON.stringify({ type: "part_ready", part: 2, total_parts: 2, triggers: [{ id: "claim_2", trigger_sec: 120, verdict: "VERIFIED", headline: "Second", claim: "second claim" }] }),
@@ -151,7 +159,7 @@ const streamLines = [
     },
     deepfake_trigger: { id: "claim_deepfake", trigger_sec: 9, verdict: "MISLEADING", headline: "Lip-Sync Mismatch", kind: "deepfake" }
   }),
-  JSON.stringify({ type: "done", total_triggers: 3, cached: false })
+  JSON.stringify({ type: "done", total_triggers: 3 })
 ];
 const joined = streamLines.join("\n") + "\n";
 const cut = Math.floor(joined.length / 3);
@@ -240,6 +248,10 @@ async function runReattachTimerScenario(sleepFn) {
     deepfakeAnalysis: null,
     detail: "",
     startedAt: Date.now() - 65000,
+    steps: [
+      { step_id: "transcript", status: "done", message: "\u2713 Transcript ready (310 segments)", elapsed_sec: 1 },
+      { step_id: "part1", status: "running", message: "Part 1/5: Searching 4 claims\u2026", elapsed_sec: 12 }
+    ],
     updatedAt: Date.now()
   };
   const messages = [];
@@ -275,7 +287,7 @@ async function runReattachTimerScenario(sleepFn) {
       onChanged: { addListener: () => {} }
     },
     tabs: {
-      query: async () => [{ id: 7, url: NAV_URL }],
+      query: async () => [{ id: 7, url: NAV_URL, title: "Big Claim Video - YouTube" }],
       sendMessage: async () => ({ ok: true }),
       onActivated: { addListener: () => {} },
       onUpdated: { addListener: () => {} }
@@ -311,6 +323,9 @@ async function runReattachTimerScenario(sleepFn) {
   }
   const detail = byId("statusDetail").textContent;
   if (detail.includes("(0:00)")) fail("elapsed timer reset to zero on popup reopen: " + detail);
+  const reopenedLog = byId("pipelineLog");
+  if (byId("pipelineFeed").hidden !== false) fail("reopened popup hid the persisted pipeline feed");
+  if (reopenedLog.children.length !== 2) fail("reopened popup did not restore persisted steps: " + reopenedLog.children.length);
   if (!/\(1:0[5-9]\)/.test(detail)) {
     fail("elapsed timer did not anchor to persisted startedAt (~1:05): " + detail);
   }
@@ -338,6 +353,21 @@ async function runReattachTimerScenario(sleepFn) {
   if (body.transcript_source !== "youtube-timedtext") {
     fail("popup-stream hint source wrong: " + body.transcript_source);
   }
+  if (body.video_title !== "Big Claim Video") {
+    fail("popup-stream did not send cleaned video_title: " + JSON.stringify(body));
+  }
+  if ("force_refresh" in body) fail("popup-stream still sends force_refresh");
+  if ((elementById("forceBtn").listeners.click || []).length) fail("Force Rescan button still wired");
+  const pipelineLog = elementById("pipelineLog");
+  if (elementById("pipelineFeed").hidden !== false) fail("pipeline feed stayed hidden after steps");
+  if (!pipelineLog.children.length) fail("pipeline feed rendered no step rows");
+  const rowTexts = pipelineLog.children.map((row) =>
+    row.children.map((child) => child.textContent || "").join(" ")
+  );
+  if (!rowTexts.some((text) => text.includes("Transcript ready"))) fail("pipeline feed missing transcript row: " + rowTexts.join(" | "));
+  if (!rowTexts.some((text) => text.includes("Groq unavailable"))) fail("pipeline feed missing warn row: " + rowTexts.join(" | "));
+  if (!pipelineLog.children.some((row) => row.dataset.status === "warn")) fail("pipeline warn row status missing");
+  if (!rowTexts.some((text) => /\d+:\d{2}/.test(text))) fail("pipeline rows missing M:SS timestamps: " + rowTexts.join(" | "));
 
   const startScan = runtimeMessages.find((m) => m.type === "DOOMFILTER_START_SCAN");
   if (!startScan) fail("popup never attempted background START_SCAN");

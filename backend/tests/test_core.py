@@ -227,9 +227,10 @@ def test_claim_script_guard_cases():
         fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, _HINDI_SOURCE_CHUNK, _ARABIC_DRIFT_CLAIM)
         == _HINDI_SOURCE_CHUNK
     )
-    # (c) Legitimate Arabic claim (Arabic source chunk) -> untouched.
+    # (c) Arabic claim on an Arabic-dominant source -> STILL replaced:
+    # the guard is unconditional (source script never legitimises output).
     arabic_source = "هذا نص عربي يتحدث عن الكتاب المقدس"
-    assert fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, arabic_source, _ENGLISH_ASSERTION) == _ARABIC_DRIFT_CLAIM
+    assert fs._guard_claim_script(_ARABIC_DRIFT_CLAIM, arabic_source, _ENGLISH_ASSERTION) == _ENGLISH_ASSERTION
     # (d) Verbatim Devanagari / plain-English claims -> untouched.
     assert fs._guard_claim_script(_HINDI_SOURCE_CHUNK, _HINDI_SOURCE_CHUNK, _ENGLISH_ASSERTION) == _HINDI_SOURCE_CHUNK
     assert fs._guard_claim_script("Plain English claim.", _HINDI_SOURCE_CHUNK, _ENGLISH_ASSERTION) == "Plain English claim."
@@ -352,7 +353,7 @@ def test_claim_script_guard_urdu_chunk_in_hindi_transcript():
     )
     trigger = fs._trigger_from_verdict_data(flipped, results, data)
     assert trigger is not None and trigger["claim"] == _ENGLISH_ASSERTION
-    # Legit Arabic transcript: dominant flag -> Arabic claim untouched.
+    # Arabic transcript: dominant flag no longer exempts output (unconditional).
     legit = fs.ExtractedClaim(
         claim=urdu_chunk,
         search_query="q",
@@ -364,9 +365,9 @@ def test_claim_script_guard_urdu_chunk_in_hindi_transcript():
         source_arabic_dominant=True,
     )
     trigger2 = fs._trigger_from_verdict_data(legit, results, data)
-    assert trigger2 is not None and trigger2["claim"] == urdu_chunk
+    assert trigger2 is not None and trigger2["claim"] == _ENGLISH_ASSERTION
 
-    # End-to-end legit Arabic: Arabic-dominant transcript keeps Arabic claim.
+    # End-to-end Arabic transcript: claim still replaced by clean assertion.
     arabic_chunks = [fs.TranscriptChunk(1, 0.0, 2.0, urdu_chunk + " " + urdu_chunk)]
     payload2 = json.dumps(
         {
@@ -385,7 +386,7 @@ def test_claim_script_guard_urdu_chunk_in_hindi_transcript():
     )
     claims2 = fs.extract_claims(arabic_chunks, _FakeClient(payload2), config)
     assert len(claims2) == 1
-    assert claims2[0].claim == urdu_chunk
+    assert claims2[0].claim == _ENGLISH_ASSERTION
     assert claims2[0].source_arabic_dominant is True
 
 
@@ -499,11 +500,11 @@ def test_evaluate_label_normalization():
 # API smoke (offline TestClient)
 # ---------------------------------------------------------------------------
 
-def test_api_health_demo_and_cache_migration():
-    import cache_db
+def test_api_health_demo_and_no_cache(monkeypatch):
     import main
     from fastapi.testclient import TestClient
 
+    monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "0")
     with TestClient(main.app) as client:
         health = client.get("/health")
         assert health.status_code == 200
@@ -511,7 +512,7 @@ def test_api_health_demo_and_cache_migration():
             "ACTIVE_LOCAL", "ACTIVE_HF_API", "DISABLED", "DEGRADED_MISSING_DEPS",
         }
         assert "llm_configured" in health.json()
-        assert "cache_ttl_hours" in health.json()
+        assert "cache_ttl_hours" not in health.json()  # SQLite cache removed
 
         demo = client.get("/demo-timeline")
         assert demo.status_code == 200
@@ -520,21 +521,10 @@ def test_api_health_demo_and_cache_migration():
         assert body["deepfake_status"] == "COMPLETED"
         assert [t["trigger_sec"] for t in body["triggers"]] == [10.0, 25.0, 42.0]
 
-        # V1-era cached timeline (no deepfake_analysis) migrates instead of erroring.
-        old_url = "https://youtu.be/pytestold01"
-        cache_db.save_timeline(old_url, {
-            "url": old_url,
-            "deepfake_status": "PENDING_V2",
-            "triggers": [{
-                "id": "claim_1", "trigger_sec": 5.0, "verdict": "FALSE",
-                "sticker": "HULK_NO_CAP", "headline": "Old", "claim": "Old claim.",
-                "explanation": "Old.", "voice_script": "Old.", "sources": [],
-            }],
-        })
-        migrated = client.post("/analyze", json={"url": old_url})
-        assert migrated.status_code == 200
-        assert migrated.json()["deepfake_analysis"]["status"] == "SKIPPED"
-        assert migrated.json()["deepfake_status"] == "SKIPPED"
+        # No cache to serve: an unsupported URL fails validation live (400),
+        # never a stale cached timeline.
+        bad = client.post("/analyze", json={"url": "https://example.com/not-a-video"})
+        assert bad.status_code == 400
 
 
 def test_analyze_text_endpoint(monkeypatch):

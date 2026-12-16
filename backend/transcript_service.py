@@ -19,6 +19,8 @@ import logging
 import math
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import urllib.error
@@ -216,10 +218,30 @@ def _fetch_youtube_captions_for_language(video_id: str, language: str) -> list[T
     return _ytt_snippets_to_segments(segments)
 
 
+def _healthy_browser_hint(
+    fallback_segments: Sequence[dict[str, Any]] | None,
+) -> list[TranscriptSegment] | None:
+    """Sanitized browser hint when it qualifies as the instant first choice:
+    at least 10 segments with healthy speech density. Below that it stays a
+    last-resort rescue only (see main.py live-captions handling)."""
+    hint = sanitize_transcript_segments(fallback_segments)
+    if len(hint) < 10:
+        return None
+    metrics = _caption_density(hint)
+    if float(metrics.get("words") or 0.0) < 20:
+        return None
+    duration = float(metrics.get("duration_sec") or 0.0)
+    if duration > 0 and float(metrics.get("words_per_min") or 0.0) < 15.0:
+        return None
+    return hint
+
+
 def _transcript_hint_or_whisper(
     url: str,
     caption_error: TranscriptUnavailableError | None,
     fallback_segments: Sequence[dict[str, Any]] | None,
+    *,
+    warn_callback: Any | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Extension-supplied trusted hint, else yt-dlp + faster-whisper."""
     trusted_fallback = sanitize_transcript_segments(fallback_segments)
@@ -233,9 +255,9 @@ def _transcript_hint_or_whisper(
         return trusted_fallback, "extension_hint"
 
     try:
-        segments = _transcribe_media_url(url)
-        _log_caption_density(url, "whisper", _caption_density(segments))
-        return segments, "whisper"
+        segments, whisper_source = _transcribe_media_url(url, warn_callback=warn_callback)
+        _log_caption_density(url, whisper_source, _caption_density(segments))
+        return segments, whisper_source
     except TranscriptUnavailableError as exc:
         if caption_error is not None:
             raise TranscriptUnavailableError(
@@ -249,8 +271,23 @@ def _fetch_youtube_transcript_fallbacks(
     video_id: str,
     caption_error: TranscriptUnavailableError | None,
     fallback_segments: Sequence[dict[str, Any]] | None,
+    *,
+    warn_callback: Any | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
-    """Signed timedtext track, then trusted hint, then Whisper."""
+    """yt-dlp subtitles, then signed timedtext, trusted hint, then Whisper."""
+    try:
+        segments = _fetch_ytdlp_subtitles(url)
+        _log_caption_density(url, "yt_dlp_subtitles", _caption_density(segments))
+        return segments, "yt_dlp_subtitles"
+    except TranscriptUnavailableError as exc:
+        logger.info(
+            "yt-dlp subtitle fetch unavailable for %s (%s); trying signed timedtext fallback.",
+            video_id,
+            exc,
+        )
+        caption_error = TranscriptUnavailableError(
+            f"{caption_error}; yt-dlp subtitles also failed: {exc}"
+        )
     try:
         segments = _fetch_youtube_timedtext(video_id)
         _log_caption_density(url, "timedtext", _caption_density(segments))
@@ -264,11 +301,16 @@ def _fetch_youtube_transcript_fallbacks(
         caption_error = TranscriptUnavailableError(
             f"{caption_error}; timedtext fallback also failed: {exc}"
         )
-    return _transcript_hint_or_whisper(url, caption_error, fallback_segments)
+    return _transcript_hint_or_whisper(
+        url, caption_error, fallback_segments, warn_callback=warn_callback
+    )
 
 
 def fetch_transcript_with_source(
-    url: str, fallback_segments: Sequence[dict[str, Any]] | None = None
+    url: str,
+    fallback_segments: Sequence[dict[str, Any]] | None = None,
+    *,
+    warn_callback: Any | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Like :func:`fetch_transcript`, plus which path produced the segments.
 
@@ -277,6 +319,19 @@ def fetch_transcript_with_source(
     avoid persisting client-hint-derived results into the shared cache.
     """
     platform, video_id = classify_video_url(url)
+    # Browser-first: a healthy extension-supplied transcript (>=10 segments)
+    # wins instantly, skipping every Python-side YouTube caption call (and
+    # its 403/slowness) entirely. There is no shared cache any more, so a
+    # client hint cannot poison other users' scans.
+    browser_hint = _healthy_browser_hint(fallback_segments)
+    if browser_hint is not None:
+        logger.info(
+            "Browser-first transcript for %s: %d extension segment(s), skipping backend caption fetch.",
+            url,
+            len(browser_hint),
+        )
+        _log_caption_density(url, "extension_hint", _caption_density(browser_hint))
+        return browser_hint, "extension_hint"
     caption_error: TranscriptUnavailableError | None = None
 
     if platform == "youtube" and video_id:
@@ -337,7 +392,7 @@ def fetch_transcript_with_source(
 
         if skip_any_language:
             return _fetch_youtube_transcript_fallbacks(
-                url, video_id, caption_error, fallback_segments
+                url, video_id, caption_error, fallback_segments, warn_callback=warn_callback
             )
 
         try:
@@ -355,10 +410,10 @@ def fetch_transcript_with_source(
             )
 
         return _fetch_youtube_transcript_fallbacks(
-            url, video_id, caption_error, fallback_segments
+            url, video_id, caption_error, fallback_segments, warn_callback=warn_callback
         )
 
-    return _transcript_hint_or_whisper(url, caption_error, fallback_segments)
+    return _transcript_hint_or_whisper(url, caption_error, fallback_segments, warn_callback=warn_callback)
 
 
 def _fetch_youtube_captions(video_id: str) -> list[TranscriptSegment]:
@@ -434,14 +489,25 @@ def _fetch_youtube_captions_any_language(video_id: str) -> list[TranscriptSegmen
             language_rank = 2
         elif language.startswith("hi-") or language.startswith("hi_"):
             language_rank = 3
+        elif language.startswith("ar") or language.startswith("ur"):
+            # Arabic/Urdu tracks are a last resort only: Whisper/caption
+            # script flips into Perso-Arabic must never win over a usable
+            # non-Perso-Arabic track.
+            language_rank = 9
         else:
             language_rank = 4
         generated_rank = 1 if getattr(transcript, "is_generated", False) else 0
         return (language_rank, generated_rank)
 
     transcripts.sort(key=priority)
+    preferred = [
+        t for t in transcripts
+        if not str(getattr(t, "language_code", "") or "").lower().startswith(("ar", "ur"))
+    ]
+    deferred = [t for t in transcripts if t not in preferred]
+    ordered_tracks = (preferred or deferred) + (deferred if preferred else [])
     last_error: Exception | None = None
-    for transcript in transcripts[:3]:
+    for transcript in ordered_tracks[:3]:
         try:
             fetched = transcript.fetch()
             raw_segments = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else fetched
@@ -453,6 +519,112 @@ def _fetch_youtube_captions_any_language(video_id: str) -> list[TranscriptSegmen
             return segments
     detail = _friendly_youtube_error(last_error) if last_error is not None else "caption tracks were empty"
     raise TranscriptUnavailableError(f"No usable alternate caption track could be fetched: {detail}")
+
+
+def _parse_vtt_timestamp(value: str) -> float | None:
+    parts = value.strip().replace(",", ".").split(":")
+    try:
+        if len(parts) == 3:
+            hours, minutes, seconds = int(parts[0]), int(parts[1]), float(parts[2])
+        elif len(parts) == 2:
+            hours, minutes, seconds = 0, int(parts[0]), float(parts[1])
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return hours * 3600.0 + minutes * 60.0 + seconds
+
+
+def _parse_webvtt(text: str) -> list[TranscriptSegment]:
+    """Parse a WebVTT subtitle file into timestamped transcript segments."""
+    import re as _re
+
+    segments: list[TranscriptSegment] = []
+    current_start: float | None = None
+    current_end: float | None = None
+    buffer: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_start, current_end, buffer
+        cleaned = " ".join(
+            _re.sub(r"<[^>]+>", " ", " ".join(buffer)).split()
+        )
+        cleaned = html.unescape(cleaned).strip()
+        buffer = []
+        if cleaned and current_start is not None and current_end is not None:
+            if not segments or segments[-1]["text"] != cleaned:
+                segments.append(
+                    {
+                        "start": round(max(0.0, current_start), 3),
+                        "end": round(max(current_start, current_end), 3),
+                        "text": cleaned,
+                    }
+                )
+        current_start = None
+        current_end = None
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "-->" in stripped:
+            flush()
+            start_raw, _, rest = stripped.partition("-->")
+            end_raw = rest.strip().split()[0] if rest.strip() else ""
+            current_start = _parse_vtt_timestamp(start_raw)
+            current_end = _parse_vtt_timestamp(end_raw)
+            continue
+        if not stripped:
+            flush()
+            continue
+        if stripped.startswith("WEBVTT") or stripped.isdigit():
+            continue
+        if current_start is not None:
+            buffer.append(stripped)
+    flush()
+    return segments
+
+
+def _fetch_ytdlp_subtitles(url: str) -> list[TranscriptSegment]:
+    """Fetch en/hi subtitles with yt-dlp using the web_safari/visionos
+    player clients (avoids SABR/PO-token 403s). No media download.
+    """
+    with tempfile.TemporaryDirectory(prefix="doomfilter_subs_") as tmp_dir:
+        options: dict[str, Any] = {
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["en.*", "hi.*"],
+            "subtitlesformat": "vtt/best",
+            "extractor_args": {"youtube": {"player_client": ["web_safari", "visionos"]}},
+            "outtmpl": os.path.join(tmp_dir, "subs.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "retries": 2,
+            "socket_timeout": 30,
+            "restrictfilenames": True,
+        }
+        cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+        if cookies_path:
+            cookie_file = Path(cookies_path).expanduser()
+            if cookie_file.is_file():
+                options["cookiefile"] = str(cookie_file)
+        try:
+            with YoutubeDL(options) as ydl:
+                ydl.extract_info(url, download=True)
+        except Exception as exc:  # noqa: BLE001 - caller falls through to other paths
+            raise TranscriptUnavailableError(
+                f"yt-dlp subtitle fetch failed: {_clean_error(exc, 220)}"
+            ) from exc
+        candidates = sorted(Path(tmp_dir).glob("*.vtt"))
+        for candidate in candidates:
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            segments = _parse_webvtt(text)
+            if segments:
+                return segments
+    raise TranscriptUnavailableError("yt-dlp subtitle fetch returned no usable segments.")
 
 
 def sanitize_transcript_segments(
@@ -651,6 +823,8 @@ def _choose_caption_track(tracks: Sequence[dict[str, Any]]) -> dict[str, Any] | 
             value = 70
         elif language.startswith("hi-") or language.startswith("hi_"):
             value = 62
+        elif language.startswith("ar") or language.startswith("ur"):
+            value = -50
         if _track_kind(track) != "asr":
             value += 10
         if _track_base_url(track):
@@ -912,15 +1086,171 @@ def _friendly_youtube_error(exc: Exception) -> str:
     return f"YouTube caption fetch failed: {cleaned}" if cleaned else "YouTube caption fetch failed."
 
 
-def _transcribe_media_url(url: str) -> list[TranscriptSegment]:
-    """Download low-bitrate audio with yt-dlp and transcribe it with faster-whisper."""
+_GROQ_WHISPER_MODEL = "whisper-large-v3"
+_GROQ_MAX_AUDIO_BYTES = 24 * 1024 * 1024
+
+
+def _notify_warn(warn_callback: Any | None, message: str) -> None:
+    if warn_callback is None:
+        return
+    try:
+        warn_callback(message)
+    except Exception:  # noqa: BLE001 - telemetry must never fail transcription
+        logger.debug("warn_callback failed", exc_info=True)
+
+
+def _transcode_audio_for_groq(audio_path: str, tmp_dir: str) -> str:
+    """Downsample to compact mono 16kHz / 32kbps mp3 for Groq's 25MB cap."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise TranscriptUnavailableError("ffmpeg is required for the Groq Whisper fallback.")
+    compact_path = os.path.join(tmp_dir, "groq_audio.mp3")
+    try:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-i", audio_path, "-vn",
+                "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                compact_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=600,
+        )
+    except Exception as exc:  # noqa: BLE001 - caller falls through to local Whisper
+        raise TranscriptUnavailableError(
+            f"Audio downsample for Groq failed: {_clean_error(exc, 200)}"
+        ) from exc
+    if not Path(compact_path).is_file() or Path(compact_path).stat().st_size <= 0:
+        raise TranscriptUnavailableError("Audio downsample for Groq produced no file.")
+    return compact_path
+
+
+def _transcribe_groq(audio_path: str, tmp_dir: str) -> list[TranscriptSegment]:
+    """Transcribe-and-translate via Groq's /audio/translations endpoint.
+
+    Uses whisper-large-v3 (the turbo model does not support translation)
+    with verbose_json segments. The translations endpoint always returns
+    English text, so Perso-Arabic script cannot leak from this path. No
+    ``task`` field is sent: it is not a valid field on this API.
+    """
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise TranscriptUnavailableError("GROQ_API_KEY is not set.")
+    compact_path = _transcode_audio_for_groq(audio_path, tmp_dir)
+    size = Path(compact_path).stat().st_size
+    if size > _GROQ_MAX_AUDIO_BYTES:
+        raise TranscriptUnavailableError(
+            f"Downsampled audio is still {size / (1024 * 1024):.1f}MB (Groq limit 25MB)."
+        )
+    crlf = (chr(13) + chr(10))
+    boundary = "doomfilter" + os.urandom(8).hex()
+    chunks: list[bytes] = []
+
+    def add_field(name: str, value: str) -> None:
+        chunks.append(
+            (f"--{boundary}{crlf}Content-Disposition: form-data; name=\"{name}\"{crlf}{crlf}{value}{crlf}").encode()
+        )
+
+    add_field("model", _GROQ_WHISPER_MODEL)
+    add_field("response_format", "verbose_json")
+    chunks.append(
+        (
+            f"--{boundary}{crlf}"
+            "Content-Disposition: form-data; name=\"file\"; filename=\"groq_audio.mp3\"" + crlf
+            + "Content-Type: audio/mpeg" + crlf + crlf
+        ).encode("utf-8")
+    )
+    chunks.append(Path(compact_path).read_bytes())
+    chunks.append((crlf + f"--{boundary}--" + crlf).encode("utf-8"))
+    body = b"".join(chunks)
+    request = urllib.request.Request(
+        "https://api.groq.com/openai/v1/audio/translations",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "doomfilter/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=600) as response:
+            payload = json.loads(response.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = _clean_error(exc.read().decode("utf-8", "ignore"), 240)
+        except Exception:  # noqa: BLE001 - detail is best-effort
+            detail = ""
+        raise TranscriptUnavailableError(
+            f"Groq transcription failed (HTTP {exc.code})" + (f": {detail}" if detail else "")
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - caller falls through to local Whisper
+        raise TranscriptUnavailableError(
+            f"Groq transcription failed: {_clean_error(exc, 240)}"
+        ) from exc
+    raw_segments = payload.get("segments") if isinstance(payload, dict) else None
+    result: list[TranscriptSegment] = []
+    for item in raw_segments or []:
+        if not isinstance(item, dict):
+            continue
+        text = " ".join(str(item.get("text") or "").split())
+        if not text:
+            continue
+        try:
+            start = float(item.get("start") or 0.0)
+            end = float(item.get("end") or start)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        result.append(
+            {
+                "start": round(max(0.0, start), 3),
+                "end": round(max(0.0, end), 3),
+                "text": text,
+            }
+        )
+    if not result:
+        raise TranscriptUnavailableError("Groq transcription returned no segments.")
+    result.sort(key=lambda segment: segment["start"])
+    return result
+
+
+def _transcribe_media_url(
+    url: str, *, warn_callback: Any | None = None
+) -> tuple[list[TranscriptSegment], str]:
+    """Download low-bitrate audio with yt-dlp and transcribe it.
+
+    Groq Whisper translation is tried first when ``GROQ_API_KEY`` is set;
+    any Groq failure (including audio still over the size cap after
+    downsampling) warns and falls through to local faster-whisper.
+    Returns ``(segments, "whisper-groq" | "whisper")``.
+    """
 
     tmp_base = Path(__file__).resolve().with_name("tmp_downloads")
     tmp_base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="doomfilter_audio_", dir=str(tmp_base)) as tmp_dir:
         audio_path = _download_audio(url, tmp_dir)
+        segments: list[TranscriptSegment] = []
+        source = "whisper"
         try:
-            segments = _transcribe_audio(audio_path)
+            if os.getenv("GROQ_API_KEY", "").strip():
+                try:
+                    segments = _transcribe_groq(audio_path, tmp_dir)
+                    source = "whisper-groq"
+                except Exception as exc:  # noqa: BLE001 - fall through to local Whisper
+                    logger.warning("Groq Whisper fallback failed for %s: %s", url, exc)
+                    _notify_warn(
+                        warn_callback,
+                        f"Groq Whisper unavailable ({_clean_error(exc, 160)}) — falling back to local transcription",
+                    )
+                    segments = []
+                    source = "whisper"
+            if not segments:
+                segments = _transcribe_audio(audio_path)
+                source = "whisper"
         finally:
             # yt-dlp usually leaves one audio file; remove it before the directory
             # itself is cleaned up by TemporaryDirectory even if transcription fails.
@@ -931,7 +1261,7 @@ def _transcribe_media_url(url: str) -> list[TranscriptSegment]:
 
         if not segments:
             raise TranscriptUnavailableError("Transcription finished, but no speech was detected in the audio.")
-        return segments
+        return segments, source
 
 
 def _download_audio(url: str, tmp_dir: str) -> str:
@@ -1042,7 +1372,22 @@ def _transcribe_audio(audio_path: str) -> list[TranscriptSegment]:
     with _WHISPER_LOCK:
         model = _get_whisper_model_locked()
         try:
-            segment_iter, _info = model.transcribe(audio_path, vad_filter=True)
+            # Default (and overwhelmingly common) path: translate straight
+            # to English in one pass — beam_size=1 vad_filter=True. This
+            # cannot emit Urdu/Arabic script for Hindi/Urdu speech.
+            task = os.getenv("WHISPER_TASK", "translate").strip().lower()
+            transcribe_kwargs: dict[str, Any] = {"vad_filter": True, "beam_size": 1}
+            if task == "transcribe":
+                # Explicit non-translate mode is pinned to Hindi with a
+                # Devanagari prompt so Whisper can never auto-detect Urdu.
+                transcribe_kwargs.update(
+                    task="transcribe",
+                    language="hi",
+                    initial_prompt="नमस्ते, यह हिंदी में एक समाचार और बहस का वीडियो है।",
+                )
+            else:
+                transcribe_kwargs["task"] = "translate"
+            segment_iter, _info = model.transcribe(audio_path, **transcribe_kwargs)
             result: list[TranscriptSegment] = []
             for segment in segment_iter:
                 text = " ".join(str(getattr(segment, "text", "")).split())

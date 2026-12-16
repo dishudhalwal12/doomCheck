@@ -78,11 +78,13 @@ const chromeFake = {
 };
 
 const lines = [
+  JSON.stringify({ type: "step", step_id: "transcript", status: "running", message: "Receiving browser subtitles\u2026", elapsed_sec: 0.1 }),
+  JSON.stringify({ type: "step", step_id: "transcript", status: "done", message: "\u2713 Transcript ready (310 segments \u00B7 16m 44s via browser)", elapsed_sec: 0.3 }),
   JSON.stringify({ type: "meta", total_parts: 2, duration_sec: 300, transcript_source: "captions" }),
   JSON.stringify({ type: "part_ready", part: 1, total_parts: 2, triggers: [{ id: "claim_1", trigger_sec: 10, verdict: "FALSE", headline: "First", kind: "factcheck" }] }),
   JSON.stringify({ type: "part_ready", part: 2, total_parts: 2, triggers: [{ id: "claim_2", trigger_sec: 120, verdict: "VERIFIED", headline: "Second", kind: "factcheck" }] }),
   JSON.stringify({ type: "forensics_ready", deepfake_analysis: { status: "COMPLETED", verdict: "DEEPFAKE_DETECTED", frames_analyzed: 8 }, deepfake_trigger: { id: "claim_3", trigger_sec: 119, verdict: "FALSE", headline: "Deepfake", kind: "deepfake" } }),
-  JSON.stringify({ type: "done", total_triggers: 3, cached: true })
+  JSON.stringify({ type: "done", total_triggers: 3 })
 ];
 // Split mid-line to exercise buffering in background.js.
 const joined = lines.join("\n") + "\n";
@@ -182,7 +184,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 (async function main() {
   const responses = [];
   messageListener(
-    { type: "DOOMFILTER_START_SCAN", tabId: 7, url: "https://www.youtube.com/watch?v=x", forceRefresh: false, apiKey: "k", transcript_segments: [{ start: 0, end: 2, text: "hint segment one" }, { start: 2, end: 4, text: "hint segment two" }, { start: 4, end: 6, text: "hint segment three" }], transcript_source: "youtube-timedtext" },
+    { type: "DOOMFILTER_START_SCAN", tabId: 7, url: "https://www.youtube.com/watch?v=x", video_title: "Some Video - YouTube", apiKey: "k", transcript_segments: [{ start: 0, end: 2, text: "hint segment one" }, { start: 2, end: 4, text: "hint segment two" }, { start: 4, end: 6, text: "hint segment three" }], transcript_source: "youtube-timedtext" },
     {},
     (r) => responses.push(r)
   );
@@ -194,6 +196,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     fail("background did not forward transcript hint: " + JSON.stringify(lastFetchBody));
   }
   if (lastFetchBody.transcript_source !== "youtube-timedtext") fail("background did not forward transcript source");
+  if (lastFetchBody.video_title !== "Some Video - YouTube") fail("background did not forward video_title: " + JSON.stringify(lastFetchBody));
+  if ("force_refresh" in lastFetchBody) fail("background still sends force_refresh: " + JSON.stringify(lastFetchBody));
+  const progressMsgs = sentToTab.filter((c) => c.message.type === "DOOMFILTER_SCAN_PROGRESS");
+  if (!progressMsgs.length) fail("no DOOMFILTER_SCAN_PROGRESS sent for the on-video pill");
   const appends = sentToTab.filter((c) => c.message.type === "DOOMFILTER_APPEND_TRIGGERS");
   if (appends.length < 3) fail("expected >=3 appends, got " + appends.length + ": " + JSON.stringify(sentToTab));
   if (appends[0].message.triggers[0].id !== "claim_1") fail("first append is not part 1 trigger");
@@ -203,6 +209,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const finalState = sessionStore.get("doomfilterScan");
   if (!finalState || finalState.status !== "complete") fail("session state not complete: " + JSON.stringify(finalState));
   if (finalState.totalTriggers !== 3) fail("totalTriggers=" + finalState.totalTriggers);
+  if (!Array.isArray(finalState.steps) || !finalState.steps.length) fail("steps not persisted: " + JSON.stringify(finalState.steps));
+  const transcriptStep = finalState.steps.find((step) => step.step_id === "transcript");
+  if (!transcriptStep || transcriptStep.status !== "done" || !String(transcriptStep.message).includes("310 segments")) {
+    fail("transcript step wrong in persisted state: " + JSON.stringify(finalState.steps));
+  }
+  if ("cached" in finalState) fail("persisted state still carries cached flag");
 
   const stateResponses = [];
   const keep = messageListener({ type: "DOOMFILTER_GET_SCAN_STATE", tabId: 7 }, {}, (r) => stateResponses.push(r));
@@ -293,7 +305,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // aborts A. A's "Scan cancelled." must never overwrite B's persisted state.
   const logMark = persistLog.length;
   messageListener(
-    { type: "DOOMFILTER_START_SCAN", tabId: 11, url: "https://www.youtube.com/watch?v=hang", forceRefresh: false, apiKey: "k" },
+    { type: "DOOMFILTER_START_SCAN", tabId: 11, url: "https://www.youtube.com/watch?v=hang", video_title: "Some Video - YouTube", apiKey: "k" },
     {},
     () => {}
   );
@@ -303,7 +315,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     fail("hanging scan A did not persist running state: " + JSON.stringify(runningA));
   }
   messageListener(
-    { type: "DOOMFILTER_START_SCAN", tabId: 11, url: "https://www.youtube.com/watch?v=x", forceRefresh: false, apiKey: "k" },
+    { type: "DOOMFILTER_START_SCAN", tabId: 11, url: "https://www.youtube.com/watch?v=x", video_title: "Some Video - YouTube", apiKey: "k" },
     {},
     () => {}
   );

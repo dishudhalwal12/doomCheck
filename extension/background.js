@@ -97,6 +97,7 @@
       armed: 0,
       totalTriggers: 0,
       triggers: [],
+      steps: [],
       firstTriggerSec: null,
       deepfakeAnalysis: null,
       detail: "",
@@ -104,6 +105,26 @@
       updatedAt: Date.now()
     };
     await persistScan(state, controller);
+    notifyProgress();
+
+    function notifyProgress() {
+      // Live progress for the subtle on-video scan pill (content script).
+      // Sent on every state change, even with the popup closed; persisted
+      // state remains the popup's source of truth on reopen.
+      notifyTab(tabId, {
+        type: "DOOMFILTER_SCAN_PROGRESS",
+        scan: {
+          status: state.status,
+          steps: state.steps.slice(),
+          armed: state.armed,
+          part: state.part,
+          totalParts: state.totalParts,
+          totalTriggers: state.totalTriggers,
+          startedAt: state.startedAt,
+          url: state.url
+        }
+      });
+    }
 
     function noteTrigger(trigger) {
       state.armed += 1;
@@ -118,7 +139,10 @@
       console.log("[DoomFilter] scan transport: background", url);
       var headers = { "Content-Type": "application/json" };
       if (request.apiKey) headers["X-API-Key"] = request.apiKey;
-      var streamBody = { url: url, force_refresh: Boolean(request.forceRefresh) };
+      var streamBody = { url: url };
+      if (typeof request.video_title === "string" && request.video_title.trim()) {
+        streamBody.video_title = request.video_title.trim().slice(0, 300);
+      }
       if (Array.isArray(request.transcript_segments) && request.transcript_segments.length >= 3) {
         streamBody.transcript_segments = request.transcript_segments;
       }
@@ -158,14 +182,29 @@
           if (!line) continue;
           var event;
           try { event = JSON.parse(line); } catch (error) { continue; }
-          if (event.type === "cached" && event.payload) {
-            var cachedTriggers = Array.isArray(event.payload.triggers) ? event.payload.triggers : [];
-            cachedTriggers.forEach(noteTrigger);
-            state.deepfakeAnalysis = event.payload.deepfake_analysis || null;
-            state.totalTriggers = cachedTriggers.length;
-            state.status = "complete";
-            notifyTab(tabId, { type: "DOOMFILTER_APPEND_TRIGGERS", triggers: cachedTriggers });
-            sawDone = true;
+          if (event.type === "step") {
+            var stepId = String(event.step_id || "");
+            var stepEntry = {
+              step_id: stepId,
+              status: String(event.status || "done"),
+              message: String(event.message || ""),
+              elapsed_sec: Number(event.elapsed_sec) || 0
+            };
+            var foundStep = -1;
+            for (var stepIdx = 0; stepIdx < state.steps.length; stepIdx += 1) {
+              if (String(state.steps[stepIdx].step_id || "") === stepId && stepId) {
+                foundStep = stepIdx;
+                break;
+              }
+            }
+            if (foundStep >= 0) {
+              state.steps[foundStep] = stepEntry;
+            } else {
+              state.steps.push(stepEntry);
+              if (state.steps.length > 25) {
+                state.steps.shift();
+              }
+            }
           } else if (event.type === "meta") {
             state.totalParts = Number(event.total_parts) || 0;
           } else if (event.type === "part_ready") {
@@ -187,7 +226,6 @@
             }
           } else if (event.type === "done") {
             state.totalTriggers = Number(event.total_triggers) || state.armed;
-            state.cached = Boolean(event.cached);
             state.status = "complete";
             sawDone = true;
           } else if (event.type === "error") {
@@ -195,6 +233,7 @@
             state.detail = String(event.detail || "Scan failed.");
           }
           state.updatedAt = Date.now();
+          notifyProgress();
           await persistScan(state, controller);
           if (state.status === "error") break;
         }
@@ -202,7 +241,7 @@
       }
       if (!sawDone && state.status === "running") {
         state.status = "error";
-        state.detail = "Stream ended unexpectedly. Try Force Rescan.";
+        state.detail = "Stream ended unexpectedly. Try scanning again.";
       }
     } catch (error) {
       if (error && error.name === "AbortError") {
