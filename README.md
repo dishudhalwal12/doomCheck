@@ -263,7 +263,7 @@ A fact-check trigger looks like:
 ## Contributors
 
 - **dishudhalwal12** — creator & maintainer (backend pipeline, extension, releases)
-- **Vishi (Divyanshu Saini)** — co-creator, initial commit and ongoing coding across the repo
-- **Pulkit Khowal** — deepfake pipeline, parallel execution, text/image endpoints (PR #1)
+- **Pulkit Khowal** ([@Vishi2006](https://github.com/Vishi2006)) — deepfake pipeline, parallel execution, text/image endpoints (PR #1)
+- **Divyanshu Saini** — initial commit author
 
 See [CONTRIBUTORS.md](CONTRIBUTORS.md) for details.
