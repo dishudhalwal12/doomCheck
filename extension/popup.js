@@ -1452,6 +1452,22 @@
 
         // Tier 1b: captured &pot=-signed timedtext URL (auto-mint CC if off).
         var candidates = collectPotCandidates(videoId);
+        if (!candidates.length && !tracks.length) {
+          // captionTracks often populate only AFTER the captions module
+          // loads (chicken-and-egg: minting was skipped when tracks were
+          // still empty at scan time). Load the module, then re-read.
+          try {
+            var earlyPlayer = document.getElementById("movie_player");
+            if (earlyPlayer && typeof earlyPlayer.loadModule === "function") {
+              var earlyLoad = earlyPlayer.loadModule("captions");
+              if (earlyLoad && typeof earlyLoad.then === "function") {
+                await earlyLoad;
+              }
+            }
+          } catch (earlyLoadError) { /* fall through with whatever tracks exist */ }
+          tracks = getTracks();
+          candidates = collectPotCandidates(videoId);
+        }
         if (!candidates.length && tracks.length) {
           var ccButton = null;
           try {
