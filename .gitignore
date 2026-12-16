@@ -1,0 +1,52 @@
+# Secrets & env files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python & caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Local databases & media temps
+*.db
+*.sqlite
+*.sqlite3
+doomfilter.db
+tmp/
+*.mp4
+*.m4a
+*.mp3
+*.wav
+*.webm
+*.mkv
+
+# ML model weights/caches
+.cache/
+models/
+hf_cache/
+backend/model_cache/
+*.pt
+*.onnx
+*.bin
+*.safetensors
+
+# Benchmark inputs/outputs (regenerable)
+backend/benchmark_results/
+backend/eval_data/
+
+# Node/OS/Build artifacts
+node_modules/
+dist/
+build/
+web-ext-artifacts/
+*.zip
+*.xpi
+.DS_Store
+Thumbs.db

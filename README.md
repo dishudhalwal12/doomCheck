@@ -1,0 +1,241 @@
+# DoomFilter / DoomCheck
+
+*Built for GDG on Campus NSEC Doomsnight 2026 · Tier 3: Doom's Protocol*
+
+[![CI](https://img.shields.io/github/actions/workflow/status/dishudhalwal12/doomCheck/ci.yml?branch=main&label=CI)](https://github.com/dishudhalwal12/doomCheck/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/dishudhalwal12/doomCheck?label=Latest%20Release)](https://github.com/dishudhalwal12/doomCheck/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Manifest V3](https://img.shields.io/badge/Manifest-V3-E11D48)](https://developer.chrome.com/docs/extensions/develop/concepts/architecture-overview)
+[![GHCR Package](https://img.shields.io/badge/GHCR-doomcheck--backend-E11D48?logo=docker&logoColor=white)](https://github.com/dishudhalwal12/doomCheck/pkgs/container/doomcheck-backend)
+
+Instant timestamped fact-checking for YouTube, X/Twitter, and Instagram videos. DoomFilter pulls the transcript, finds check-worthy claims, verifies them against live web results, and pauses the video at each checkpoint with a frosted-glass verdict card and voice readout.
+
+## Direct Download (Fastest Way to Try)
+
+**Extension — from the [latest release](https://github.com/dishudhalwal12/doomCheck/releases/latest):**
+
+- **Chrome / Brave / Edge:** download `doomfilter-chrome-*.zip`, unzip it, then: (1) open `chrome://extensions`, (2) enable **Developer mode**, (3) click **Load unpacked**, and select the unzipped folder.
+- **Firefox:** download `doomfilter-firefox-*.xpi`, unzip it, then: (1) open `about:debugging#/runtime/this-firefox`, (2) click **Load Temporary Add-on…**, (3) pick `manifest.json` inside the unzipped folder.
+
+**Backend — one command (Docker):**
+
+```bash
+cp backend/.env.example backend/.env   # then add your LLM key/endpoint
+
+docker run -p 8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12/doomcheck-backend:latest
+```
+
+## What it does
+
+- FastAPI backend on `http://127.0.0.1:8000` with SQLite caching (`backend/doomfilter.db`).
+- Layered timestamped transcripts for YouTube: `youtube-transcript-api` en/hi captions → any-language caption tracks → signed `timedtext` (Innertube/player tracks, JSON3 or SRV3) → extension-supplied timedtext/live-caption fallback → `yt-dlp` + `faster-whisper` (`base`, `int8`, VAD). X/Twitter and Instagram use audio transcription.
+- Two-phase analysis (patterns adapted from the `live-fact-checker` reference study, see `REFERENCE_AUDIT.md`): overlapping 90s transcript windows identify specifically anchored claims with separate assertion/counterevidence queries → 12–20s pacing filter (default 14s) → sequential verification queue with primary + counterevidence `ddgs` searches, claimed-vs-found verdict prompts, and adaptive rate-limit backoff.
+- Manifest V3 extension for Chrome and Firefox: popup URL detection, live status, auto-pausing overlay, clickable sources, speech synthesis, **Resume Video**, **Mute Voice**, and toggle persistence.
+- `GET /demo-timeline` with mock checkpoints at 10s, 25s, and 42s.
+- V2 multimodal deepfake forensics on every timeline (`deepfake_analysis`): claim-guided 4s sampling, ViT spatial classifier + FFT artifact score + MediaPipe lip-sync correlation, late fusion verdict, and an auto-injected deepfake checkpoint trigger on detection/mismatch. The popup shows a Forensics Telemetry Pill and forensics triggers show score/lip-sync badges in the overlay. (`deepfake_status` remains as a deprecated alias mirroring the analysis status.)
+
+## System Architecture
+
+```mermaid
+flowchart LR
+  A[Browser Extension popup and on-video overlay] --> B[FastAPI backend POST /analyze]
+  B --> C[Transcript layer Innertube timedtext or Whisper]
+  B --> D[Fact-check 2-phase claims plus counterevidence search]
+  B --> E[Forensics ViT plus FFT plus MediaPipe lip-sync]
+  D --> F[SQLite cache timeline and deepfake_analysis]
+  E --> F
+  F --> A
+  A --> G[Auto-pause overlay stickers plus voice readout]
+```
+
+## ML Evaluation & Benchmarks
+
+The benchmark (100 real + 100 fake, streamed from `Hemg/deepfake-and-real-images`) has not been run for final pitch numbers yet — generate them with:
+
+```bash
+cd backend
+python evaluate_benchmark.py --num-per-class 100
+# Local balanced folder alternative:
+python evaluate_benchmark.py --source local --local-data-dir ./eval_data --num-per-class 100
+```
+
+Outputs land in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). The pipeline was smoke-tested locally on a 12-sample subset; replace the placeholders below with the generated run:
+
+| Metric | Value |
+| --- | --- |
+| Accuracy | — |
+| Precision | — |
+| Recall | — |
+| F1-Score | — |
+| ROC-AUC | — |
+| Latency (mean/sample) | — |
+
+## Project structure
+
+```text
+doomCheck/
+├── .github/
+│   ├── workflows/          # ci.yml + release.yml (GH Releases + GHCR)
+│   └── ISSUE_TEMPLATE/
+├── backend/
+│   ├── main.py             # FastAPI app (/analyze, /demo-timeline, /health)
+│   ├── transcript_service.py
+│   ├── factcheck_service.py
+│   ├── deepfake_service.py
+│   ├── evaluate_benchmark.py
+│   ├── cache_db.py         # SQLite timeline cache
+│   ├── tests/              # offline pytest suite
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── .env.example
+├── extension/              # Manifest V3 (Chrome + Firefox)
+│   ├── manifest.json
+│   ├── popup.html / popup.css / popup.js
+│   ├── content.js / overlay.css
+│   └── assets/             # stickers.js (inline SVGs) + icon.svg
+├── docs/
+│   └── REFERENCE_AUDIT.md
+├── scripts/
+│   └── package_extension.sh  # deterministic .zip/.xpi + SHA256SUMS
+├── docker-compose.yml
+├── LICENSE                 # MIT
+└── README.md
+```
+
+## Local Development Setup
+
+Use Python 3.10–3.13 (3.11 or 3.12 recommended). `ffmpeg` is optional but helps yt-dlp with some streams. First transcription run downloads the faster-whisper `base` model (~150 MB) from Hugging Face.
+
+```bash
+cd backend
+python3.12 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env                 # Windows: copy .env.example .env
+# edit .env with your LLM settings
+python main.py
+```
+
+The API listens on `http://127.0.0.1:8000` (interactive docs at `/docs`). `uvicorn main:app --host 127.0.0.1 --port 8000` works too.
+
+`GET /demo-timeline` and `/health` work without an LLM key. `POST /analyze` needs one OpenAI-compatible provider configured in `backend/.env`:
+
+| Provider | `LLM_BASE_URL` | `LLM_MODEL` example |
+| --- | --- | --- |
+| OpenRouter | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` |
+| Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
+| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/` | `gemini-2.5-flash` |
+| Local (Ollama) | `http://127.0.0.1:11434/v1` | `qwen2.5:7b` (any non-empty `LLM_API_KEY`, e.g. `local`) |
+
+Important backend notes:
+
+- `yt-dlp` cannot download many X/Instagram posts without a logged-in session. Export a Netscape-format cookies file and point `YTDLP_COOKIES_FILE` at it in `.env`.
+- The cache is keyed by the exact URL submitted. Delete `backend/doomfilter.db` (and its `-wal`/`-shm` files) to clear it.
+- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, `DOOMFILTER_DB_PATH`, plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL`, `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT`, `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
+- Reference-study upgrades: the extension passively captures live captions (hybrid debounce + window) and can fetch signed timedtext in the YouTube page (MAIN world) as a fallback hint for the backend. See `docs/REFERENCE_AUDIT.md` for what was adopted, adapted, or intentionally not copied (no side panel; backend Whisper instead of browser Whisper).
+
+Quick API checks:
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/demo-timeline
+
+curl -X POST http://127.0.0.1:8000/analyze \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://www.youtube.com/watch?v=aircAruvnKk"}'
+```
+
+## Tests, lint & releasing
+
+```bash
+# from repo root, with the backend venv active (CI installs a CPU-safe subset)
+ruff check backend/
+python -m pytest backend/tests -q
+npx --yes web-ext lint --source-dir=extension --warnings-as-errors
+./scripts/package_extension.sh v1.0.0   # deterministic dist/ + SHA256SUMS.txt (gitignored)
+
+# Cut a release: GitHub Release (zip/xpi) + GHCR Docker image publish automatically
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+## 2. Load the extension
+
+**Chrome / Edge (Chromium)**
+
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select the `extension` folder (or unzip the release `.zip` and select that folder).
+3. Pin DoomFilter to the toolbar.
+
+**Firefox**
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click **Load Temporary Add-on…** and select `extension/manifest.json`.
+
+## 3. Use it
+
+1. Start the backend and open a YouTube, X/Twitter, or Instagram video.
+2. Click the DoomFilter toolbar icon. The popup shows the active tab URL and its platform.
+3. Click **Scan This Video**. The status indicator moves through `Fetching transcript...` → `Verifying claims...` → `Armed: X checkpoints ready`.
+4. Close the popup and keep watching. At each checkpoint the video pauses, the verdict card appears over the player, and the voice script is read aloud. Use **Resume Video** (or `Esc`) to continue and **Mute Voice** to stop/mute speech without resuming.
+5. **Test Demo Overlay** works without scanning. It loads `/demo-timeline`, cues playback to 1.5s before the 10s checkpoint, and runs the three demo verdicts (10s, 25s, 42s). Use a clip at least ~45s long. If autoplay is blocked, close the popup and press play; the first pause arrives about 1.5s later.
+6. The **Auto-Pause & Voice Readout** toggle persists via extension storage. Turning it off while a card is open closes the card and releases the pause.
+
+Behavior details:
+
+- The content script finds the largest visible `<video>`, including inside open shadow roots, and re-checks on DOM mutations and SPA navigation.
+- A checkpoint fires only when `video.currentTime` is between `trigger_sec` and `trigger_sec + 1.5`. Each checkpoint fires once per playback; scrubbing backward before its timestamp resets it.
+- The overlay mounts inside the fullscreen container when one exists. If the raw `<video>` itself is native-fullscreen (which cannot render DOM children), DoomFilter exits that fullscreen state so the card stays visible.
+- Scanning is enabled on individual video/post URLs; the demo works on any normal HTTP(S) page with an HTML5 video, which is handy for local testing.
+
+## Verdicts and stickers
+
+| Verdict | Meaning | Sticker |
+| --- | --- | --- |
+| `OUT_OF_CONTEXT` | Real quote/claim stripped of material context, date, speaker, or qualifier | `DOOM_CONTEXT` — “OUT OF CONTEXT” |
+| `FALSE` | Contradicted or fabricated / cap | `HULK_NO_CAP` — “NO MORE CAP” |
+| `MISLEADING` | Kernel of truth but distorted or cherry-picked | `TONY_DONT_LIE` — “DON'T LIE” |
+| `VERIFIED` | Directly supported by live sources | `VERIFIED_SHIELD` — “FACTS CHECKED” |
+
+## API response shape
+
+```json
+{
+  "url": "https://www.youtube.com/watch?v=...",
+  "deepfake_analysis": {
+    "status": "COMPLETED",
+    "verdict": "AUTHENTIC",
+    "deepfake_score": 0.18,
+    "visual_vit_prob": 0.14,
+    "fft_artifact_score": 0.22,
+    "lip_sync_correlation": 0.78,
+    "lip_sync_status": "SYNCED",
+    "sampled_window_sec": [14.0, 18.0],
+    "frames_analyzed": 8
+  },
+  "deepfake_status": "COMPLETED",
+  "triggers": [
+    {
+      "id": "claim_1",
+      "trigger_sec": 18.4,
+      "verdict": "OUT_OF_CONTEXT",
+      "sticker": "DOOM_CONTEXT",
+      "headline": "Clip Missing Context",
+      "claim": "Short quote of what was said",
+      "explanation": "Clear 1-2 sentence explanation with original date/context.",
+      "voice_script": "Short punchy spoken alert for text-to-speech.",
+      "sources": [{ "title": "Source Title", "url": "https://..." }]
+    }
+  ]
+}
+```
+
+## V2 notes
+
+- Deepfake forensics inspect one claim-guided 4s window (ending at the first flagged trigger, or 5–9s with no claims), so CPU cost stays bounded on long videos. Set `DEEPFAKE_ENABLED=false` to skip clip download/inference entirely (analysis reports `SKIPPED`).
+- If the verdict is `DEEPFAKE_DETECTED` or lip-sync is `LIP_SYNC_MISMATCH`, a high-priority deepfake checkpoint is injected into `triggers` and cached with the timeline; the popup telemetry pill shows face-integrity and lip-sync scores after every scan/demo.
+
+- Claims with insufficient live-search evidence are skipped rather than labeled without support, so a scan can arm fewer checkpoints than claims spoken.
+- The popup’s `Verifying claims...` status is a timed hint while the single `/analyze` request runs; the backend does not stream per-phase progress in V2.
+- CORS is open (`*`, no credentials) so extension origins (`chrome-extension://`, `moz-extension://`) can call the local API. The server binds only to `127.0.0.1`.
+- Sticker badges are custom inline SVGs loaded from `extension/assets/stickers.js`; the overlay never uses `innerHTML` for dynamic content.

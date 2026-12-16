@@ -1,0 +1,10 @@
+# Ruff configuration for DoomFilter backend.
+# Scope note: the backend intentionally uses broad fail-soft `except Exception`
+# boundaries around ML/network/provider calls (BLE/S rules would flag the
+# design itself), so CI enforces the E/F/I/UP families. E501 is ignored for
+# long prompt strings; UP017 is ignored to keep Python 3.10 compatibility.
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501", "UP017"]

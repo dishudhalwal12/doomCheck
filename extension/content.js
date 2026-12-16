@@ -1,0 +1,1911 @@
+/*
+ * DoomFilter content script.
+ *
+ * - Finds the largest visible HTML5 <video> on YouTube, X/Twitter, or Instagram
+ *   (including videos inside open shadow roots) and re-checks on SPA mutations.
+ * - Passively captures on-page live captions with a hybrid debounce + window
+ *   tracker (adapted from live-fact-checker) and exposes them to the popup as
+ *   a fallback transcript when backend caption paths fail.
+ * - Watches timeupdate; when playback enters a checkpoint window it pauses the
+ *   video, renders a frosted-glass verdict card over the player, and reads the
+ *   voice script with window.speechSynthesis.
+ * - Each checkpoint fires once per playback; scrubbing backward before a
+ *   checkpoint resets it so it can fire again.
+ *
+ * Uses DOM APIs only (no innerHTML) so it also works on pages with Trusted Types.
+ */
+(function () {
+  "use strict";
+
+  var root = typeof globalThis !== "undefined" ? globalThis : window;
+  if (root.__doomFilterContentLoaded) {
+    return;
+  }
+  root.__doomFilterContentLoaded = true;
+
+  var ext = root.browser || root.chrome;
+  if (!ext || !ext.runtime || !ext.runtime.onMessage) {
+    return;
+  }
+
+  var TRIGGER_WINDOW_SEC = 1.5;
+  var BACKWARD_TIMEUPDATE_EPS = 0.75;
+  var TRIGGER_TOLERANCE = 0.000001;
+  var MIN_VIDEO_EDGE_PX = 80;
+  var MIN_VIDEO_VISIBLE_PX = 48;
+  var DISCOVERY_MIN_INTERVAL_MS = 600;
+  var PERIODIC_DISCOVERY_MS = 2000;
+
+  // Live-caption capture (hybrid debounce + window, adapted from live-fact-checker).
+  var CAPTION_POLL_MS = 500;
+  var CAPTION_STABLE_POLLS = 2;
+  var CAPTION_MAX_WINDOW_WAIT_MS = 3500;
+  var CAPTION_LIVE_FLUSH_MS = 4000;
+  var CAPTION_MAX_SEGMENTS = 1000;
+  var CAPTION_HISTORY_LIMIT = 20;
+  var CAPTION_TEXT_SELECTORS = [
+    ".ytp-caption-segment",
+    ".captions-text span",
+    ".caption-visual-line span",
+    ".caption-window span",
+    ".ytp-caption-window-container span",
+    ".ytp-caption-window-rollup span",
+    ".ytp-caption-window-bottom span",
+    "#captions span"
+  ];
+  var CAPTION_CONTAINER_SELECTORS = [
+    ".ytp-caption-window-container",
+    ".caption-window",
+    ".captions-text",
+    "#captions"
+  ];
+  var CAPTION_UI_JUNK_PATTERNS = [
+    /\b(auto-generated|automatically generated|generado automáticamente)\b/i,
+    /\bclick to access.*settings\b/i,
+    /\bsubtitles?\b.*\b(settings|language|on|off)\b/i,
+    /\bcaptions?\b.*\b(settings|language|on|off)\b/i,
+    /\blanguage\b.*\b(original|audio)\b/i
+  ];
+
+  var VERDICT_LABELS = {
+    OUT_OF_CONTEXT: "OUT OF CONTEXT",
+    FALSE: "FALSE / CAP",
+    MISLEADING: "MISLEADING",
+    VERIFIED: "VERIFIED"
+  };
+
+  var VERDICT_TO_STICKER = {
+    OUT_OF_CONTEXT: "DOOM_CONTEXT",
+    FALSE: "HULK_NO_CAP",
+    MISLEADING: "TONY_DONT_LIE",
+    VERIFIED: "VERIFIED_SHIELD"
+  };
+
+  var KNOWN_STICKERS = {
+    TONY_DONT_LIE: true,
+    HULK_NO_CAP: true,
+    DOOM_CONTEXT: true,
+    VERIFIED_SHIELD: true
+  };
+
+  var STICKER_FALLBACK_LABELS = {
+    TONY_DONT_LIE: "DON'T LIE",
+    HULK_NO_CAP: "NO MORE CAP",
+    DOOM_CONTEXT: "OUT OF CONTEXT",
+    VERIFIED_SHIELD: "FACTS CHECKED"
+  };
+
+  var STOP_PROPAGATION_EVENTS = [
+    "click",
+    "dblclick",
+    "mousedown",
+    "mouseup",
+    "pointerdown",
+    "pointerup",
+    "touchstart",
+    "touchend",
+    "wheel",
+    "keydown",
+    "keyup",
+    "keypress",
+    "contextmenu"
+  ];
+
+  var state = {
+    initialized: false,
+    enabled: true,
+    voiceMuted: false,
+    timeline: null,
+    triggers: [],
+    triggeredIds: new Set(),
+    armedLocationKey: null,
+    pendingDemoCue: false,
+    video: null,
+    boundVideoHandlers: null,
+    lastTime: 0,
+    seekOrigin: null,
+    overlayHost: null,
+    overlayCard: null,
+    overlayTrigger: null,
+    overlayMuteButton: null,
+    overlayResumeButton: null,
+    overlayRafId: 0,
+    speechUtterance: null,
+    discoveryTimer: 0,
+    discoveryIntervalId: 0,
+    lastDiscoveryAt: 0,
+    navigationTimers: [],
+    captionPollTimer: 0,
+    liveCaptionSegments: [],
+    liveCaptionLocationKey: null,
+    liveCaptionWindow: null
+  };
+
+  // -------------------------------------------------------------------------
+  // Small helpers
+  // -------------------------------------------------------------------------
+
+  function createEl(tagName, className, text) {
+    var el = document.createElement(tagName);
+    if (className) {
+      el.className = className;
+    }
+    if (typeof text === "string") {
+      el.textContent = text;
+    }
+    return el;
+  }
+
+  function cleanText(value, maxLength) {
+    if (value === null || typeof value === "undefined") {
+      return "";
+    }
+    var text = String(value).replace(/\s+/g, " ").trim();
+    if (typeof maxLength === "number" && text.length > maxLength) {
+      text = text.slice(0, maxLength).trim();
+    }
+    return text;
+  }
+
+  function safeHttpUrl(value) {
+    if (typeof value !== "string") {
+      return null;
+    }
+    var raw = value.trim();
+    if (!raw) {
+      return null;
+    }
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return null;
+      }
+      return parsed.href;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function hostnameFor(url) {
+    try {
+      return new URL(url).hostname.replace(/^www\./i, "") || url;
+    } catch (error) {
+      return url;
+    }
+  }
+
+  function formatTime(seconds) {
+    var total = Math.max(0, Math.floor(Number(seconds) || 0));
+    var hours = Math.floor(total / 3600);
+    var minutes = Math.floor((total % 3600) / 60);
+    var secs = total % 60;
+    if (hours > 0) {
+      return hours + ":" + String(minutes).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
+    }
+    return minutes + ":" + String(secs).padStart(2, "0");
+  }
+
+  function currentLocationKey() {
+    try {
+      var host = (window.location.hostname || "").toLowerCase();
+      var path = (window.location.pathname || "/").replace(/\/+$/, "") || "/";
+
+      if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be" || host.endsWith(".youtu.be")) {
+        var videoId = null;
+        try {
+          videoId = new URLSearchParams(window.location.search).get("v");
+        } catch (error) {
+          videoId = null;
+        }
+        if (videoId) {
+          return "yt:" + videoId;
+        }
+        var shortMatch = path.match(/^\/(?:shorts|live|embed)\/([^/]+)/);
+        if (shortMatch) {
+          return "yt:" + shortMatch[1];
+        }
+      }
+
+      if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) {
+        var statusMatch = path.match(/\/status(?:es)?\/([^/]+)/);
+        if (statusMatch) {
+          return "x:" + statusMatch[1];
+        }
+      }
+
+      return "url:" + host + path;
+    } catch (error) {
+      return "url:unknown";
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Speech synthesis
+  // -------------------------------------------------------------------------
+
+  function stopSpeech() {
+    try {
+      if (typeof window.speechSynthesis !== "undefined" && window.speechSynthesis) {
+        window.speechSynthesis.cancel();
+      }
+    } catch (error) {
+      /* ignore */
+    }
+    state.speechUtterance = null;
+  }
+
+  function speak(text) {
+    if (!state.enabled || state.voiceMuted) {
+      return;
+    }
+    var script = cleanText(text, 700);
+    if (!script) {
+      return;
+    }
+    if (typeof window.speechSynthesis === "undefined" || typeof window.SpeechSynthesisUtterance === "undefined") {
+      return;
+    }
+
+    var synth = window.speechSynthesis;
+    try {
+      // Cancel any prior readout first.
+      synth.cancel();
+      var utterance = new window.SpeechSynthesisUtterance(script);
+      utterance.lang = /[\u0900-\u097F]/.test(script) ? "hi-IN" : "en-US";
+      utterance.rate = 1.0;
+      utterance.pitch = 1.0;
+      utterance.volume = 1.0;
+      utterance.onend = function () {
+        if (state.speechUtterance === utterance) {
+          state.speechUtterance = null;
+        }
+      };
+      utterance.onerror = function () {
+        if (state.speechUtterance === utterance) {
+          state.speechUtterance = null;
+        }
+      };
+      state.speechUtterance = utterance;
+      synth.speak(utterance);
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch (error) {
+          /* ignore */
+        }
+      }
+    } catch (error) {
+      state.speechUtterance = null;
+    }
+  }
+
+  function updateMuteButtonLabel() {
+    var button = state.overlayMuteButton;
+    if (!button) {
+      return;
+    }
+    button.textContent = state.voiceMuted ? "Unmute Voice" : "Mute Voice";
+    button.setAttribute("aria-pressed", state.voiceMuted ? "true" : "false");
+    button.title = state.voiceMuted
+      ? "Voice readout is muted for future alerts"
+      : "Stop speaking and mute future voice readouts";
+  }
+
+  function toggleVoiceMuted() {
+    state.voiceMuted = !state.voiceMuted;
+    if (state.voiceMuted) {
+      stopSpeech();
+    }
+    updateMuteButtonLabel();
+    if (ext.storage && ext.storage.local) {
+      try {
+        var result = ext.storage.local.set({ voiceMuted: state.voiceMuted });
+        if (result && typeof result.catch === "function") {
+          result.catch(function () {});
+        }
+      } catch (error) {
+        /* The overlay still works for this checkpoint even if persistence fails. */
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Sticker rendering (inline SVG imported via DOMParser, no innerHTML)
+  // -------------------------------------------------------------------------
+
+  function buildStickerNode(stickerKey) {
+    var catalog = root.DoomFilterStickers;
+    if (catalog && typeof catalog.get === "function") {
+      var svgText = "";
+      try {
+        svgText = catalog.get(stickerKey);
+      } catch (error) {
+        svgText = "";
+      }
+      if (svgText) {
+        try {
+          var parsed = new DOMParser().parseFromString(svgText, "image/svg+xml");
+          var svgRoot = parsed && parsed.documentElement;
+          if (
+            svgRoot &&
+            svgRoot.nodeName.toLowerCase() !== "parsererror" &&
+            parsed.getElementsByTagName("parsererror").length === 0
+          ) {
+            var imported = document.importNode(svgRoot, true);
+            imported.classList.add("doomfilter-sticker");
+            imported.setAttribute("focusable", "false");
+            return imported;
+          }
+        } catch (error) {
+          /* Fall through to the text fallback below. */
+        }
+      }
+    }
+
+    var fallback = document.createElement("div");
+    fallback.className = "doomfilter-sticker-fallback";
+    fallback.textContent = STICKER_FALLBACK_LABELS[stickerKey] || "DOOMFILTER";
+    return fallback;
+  }
+
+  // -------------------------------------------------------------------------
+  // Overlay positioning + lifecycle
+  // -------------------------------------------------------------------------
+
+  function getFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function getNormalMount() {
+    return document.body || document.documentElement;
+  }
+
+  function exitFullscreenSafely() {
+    var exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (typeof exit !== "function") {
+      return;
+    }
+    try {
+      var result = exit.call(document);
+      if (result && typeof result.catch === "function") {
+        result.catch(function () {});
+      }
+    } catch (error) {
+      /* ignore */
+    }
+  }
+
+  function enforceFullscreenMountable() {
+    // A raw <video> in fullscreen lives alone in the top layer and cannot render
+    // child overlays. Leave native video-fullscreen so the verdict card is visible;
+    // container fullscreen (YouTube/X/Instagram) is supported without leaving it.
+    var fs = getFullscreenElement();
+    if (fs && state.video && fs === state.video) {
+      exitFullscreenSafely();
+    }
+  }
+
+  function handleFullscreenChange() {
+    if (!state.overlayHost) {
+      return;
+    }
+    var fs = getFullscreenElement();
+    if (fs && fs === state.video) {
+      exitFullscreenSafely();
+      return;
+    }
+    updateOverlayPosition();
+  }
+
+  function updateOverlayPosition() {
+    var host = state.overlayHost;
+    if (!host) {
+      return;
+    }
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      closeOverlay({ resume: false, stopSpeech: true });
+      return;
+    }
+
+    var fs = getFullscreenElement();
+    var fsIsMount = Boolean(fs && fs !== video && fs.nodeType === 1 && typeof fs.appendChild === "function");
+    var mount = fsIsMount ? fs : getNormalMount();
+    if (!mount) {
+      return;
+    }
+    if (host.parentNode !== mount) {
+      try {
+        mount.appendChild(host);
+      } catch (error) {
+        return;
+      }
+    }
+
+    var rect = video.getBoundingClientRect();
+    var width = 0;
+    var height = 0;
+
+    if (fsIsMount) {
+      // Inside a fullscreen container, absolute coordinates follow the container's
+      // own coordinate system even if it is transformed. Fixed children of a
+      // transformed fullscreen element would otherwise be offset.
+      var mountRect = fs.getBoundingClientRect();
+      var fx1 = Math.max(rect.left, mountRect.left);
+      var fy1 = Math.max(rect.top, mountRect.top);
+      var fx2 = Math.min(rect.right, mountRect.right);
+      var fy2 = Math.min(rect.bottom, mountRect.bottom);
+      width = Math.max(0, fx2 - fx1);
+      height = Math.max(0, fy2 - fy1);
+      if (width < 2 || height < 2) {
+        host.style.visibility = "hidden";
+        return;
+      }
+      host.style.setProperty("position", "absolute", "important");
+      host.style.setProperty("left", (fx1 - mountRect.left) + "px", "important");
+      host.style.setProperty("top", (fy1 - mountRect.top) + "px", "important");
+      host.style.setProperty("width", width + "px", "important");
+      host.style.setProperty("height", height + "px", "important");
+      host.style.visibility = "visible";
+    } else {
+      var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+      var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+      var x1 = Math.max(0, rect.left);
+      var y1 = Math.max(0, rect.top);
+      var x2 = Math.min(viewportWidth, rect.right);
+      var y2 = Math.min(viewportHeight, rect.bottom);
+      width = Math.max(0, x2 - x1);
+      height = Math.max(0, y2 - y1);
+      if (width < 2 || height < 2) {
+        host.style.visibility = "hidden";
+        return;
+      }
+      host.style.setProperty("position", "fixed", "important");
+      host.style.setProperty("left", x1 + "px", "important");
+      host.style.setProperty("top", y1 + "px", "important");
+      host.style.setProperty("width", width + "px", "important");
+      host.style.setProperty("height", height + "px", "important");
+      host.style.visibility = "visible";
+    }
+
+    host.classList.toggle("doomfilter-compact", width < 640 || height < 500);
+    host.classList.toggle("doomfilter-narrow", width < 520);
+  }
+
+  function startOverlayLoop() {
+    if (state.overlayRafId) {
+      try {
+        cancelAnimationFrame(state.overlayRafId);
+      } catch (error) {
+        /* ignore */
+      }
+      state.overlayRafId = 0;
+    }
+    var tick = function () {
+      state.overlayRafId = 0;
+      if (!state.overlayHost) {
+        return;
+      }
+      updateOverlayPosition();
+      if (!state.overlayHost) {
+        return;
+      }
+      state.overlayRafId = window.requestAnimationFrame(tick);
+    };
+    state.overlayRafId = window.requestAnimationFrame(tick);
+  }
+
+  function closeOverlay(options) {
+    var opts = options || {};
+    var wasActive = Boolean(state.overlayTrigger);
+    state.overlayTrigger = null;
+
+    if (state.overlayRafId) {
+      try {
+        cancelAnimationFrame(state.overlayRafId);
+      } catch (error) {
+        /* ignore */
+      }
+      state.overlayRafId = 0;
+    }
+    if (state.overlayHost) {
+      try {
+        state.overlayHost.remove();
+      } catch (error) {
+        /* ignore */
+      }
+    }
+    state.overlayHost = null;
+    state.overlayCard = null;
+    state.overlayResumeButton = null;
+    state.overlayMuteButton = null;
+
+    if (opts.stopSpeech !== false) {
+      stopSpeech();
+    }
+
+    if (opts.resume && wasActive) {
+      var video = state.video;
+      if (video && video.isConnected) {
+        try {
+          var result = video.play();
+          if (result && typeof result.catch === "function") {
+            result.catch(function () {});
+          }
+        } catch (error) {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  function resumeFromOverlay() {
+    closeOverlay({ resume: true, stopSpeech: true });
+  }
+
+  function showOverlay(trigger) {
+    if (state.overlayHost) {
+      if (state.overlayRafId) {
+        cancelAnimationFrame(state.overlayRafId);
+        state.overlayRafId = 0;
+      }
+      state.overlayHost.remove();
+      state.overlayHost = null;
+      state.overlayCard = null;
+      state.overlayResumeButton = null;
+      state.overlayMuteButton = null;
+    }
+
+    var host = document.createElement("div");
+    host.className = "doomfilter-overlay-host";
+    host.setAttribute("data-doomfilter", "overlay");
+    host.setAttribute("role", "presentation");
+
+    var theme = trigger.verdict === "VERIFIED" ? "verified" : "danger";
+    var card = document.createElement("div");
+    card.className = "doomfilter-card doomfilter-theme-" + theme;
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "false");
+    card.setAttribute(
+      "aria-label",
+      "DoomFilter fact check: " + (VERDICT_LABELS[trigger.verdict] || trigger.verdict)
+    );
+    card.tabIndex = -1;
+
+    // Header: sticker badge + verdict pill + checkpoint timestamp.
+    var top = createEl("div", "doomfilter-top");
+    var stickerWrap = createEl("div", "doomfilter-sticker-wrap");
+    stickerWrap.appendChild(buildStickerNode(trigger.sticker));
+    top.appendChild(stickerWrap);
+
+    var verdictCol = createEl("div", "doomfilter-verdict-col");
+    verdictCol.appendChild(
+      createEl("span", "doomfilter-verdict-pill", VERDICT_LABELS[trigger.verdict] || trigger.verdict)
+    );
+    verdictCol.appendChild(createEl("span", "doomfilter-checkpoint", "CHECKPOINT " + formatTime(trigger.trigger_sec)));
+    top.appendChild(verdictCol);
+    card.appendChild(top);
+
+    // Headline.
+    card.appendChild(createEl("h2", "doomfilter-headline", trigger.headline || "Fact Check"));
+
+    // Claim quote.
+    if (trigger.claim) {
+      var claimBox = createEl("div", "doomfilter-claim-box");
+      claimBox.appendChild(createEl("span", "doomfilter-label", "THE CLAIM"));
+      claimBox.appendChild(createEl("p", "doomfilter-claim", "\u201C" + trigger.claim + "\u201D"));
+      card.appendChild(claimBox);
+    }
+
+    // Explanation.
+    if (trigger.explanation) {
+      card.appendChild(createEl("p", "doomfilter-explanation", trigger.explanation));
+    }
+
+    // Clickable live sources.
+    if (trigger.sources && trigger.sources.length) {
+      var sourcesSection = createEl("div", "doomfilter-sources");
+      sourcesSection.appendChild(createEl("span", "doomfilter-label", "SOURCES"));
+      var list = document.createElement("ul");
+      list.className = "doomfilter-source-list";
+      trigger.sources.forEach(function (source) {
+        var url = safeHttpUrl(source && source.url);
+        if (!url) {
+          return;
+        }
+        var item = document.createElement("li");
+        item.className = "doomfilter-source-item";
+
+        var link = document.createElement("a");
+        link.className = "doomfilter-source";
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.title = url;
+        link.appendChild(createEl("span", "doomfilter-source-title", cleanText(source.title, 140) || hostnameFor(url)));
+
+        var arrow = createEl("span", "doomfilter-source-arrow", "\u2197");
+        arrow.setAttribute("aria-hidden", "true");
+        link.appendChild(arrow);
+
+        item.appendChild(link);
+        list.appendChild(item);
+      });
+      if (list.childNodes.length > 0) {
+        sourcesSection.appendChild(list);
+        card.appendChild(sourcesSection);
+      }
+    }
+
+    // Deepfake / lip-sync forensics badge (only on forensics triggers).
+    var hasDeepfakeTelemetry =
+      trigger.kind === "deepfake" ||
+      (trigger.deepfake_score !== null && typeof trigger.deepfake_score !== "undefined") ||
+      Boolean(trigger.lip_sync_status);
+    if (hasDeepfakeTelemetry) {
+      var telemetry = createEl("div", "doomfilter-telemetry");
+      var rawScore = trigger.deepfake_score;
+      var scoreValue = rawScore === null || typeof rawScore === "undefined" ? NaN : Number(rawScore);
+      var faceRisk = trigger.kind === "deepfake" || (Number.isFinite(scoreValue) && scoreValue >= 0.45);
+      var faceText;
+      if (Number.isFinite(scoreValue)) {
+        var clampedScore = Math.max(0, Math.min(1, scoreValue));
+        faceText = "FACE INTEGRITY " + String(Math.round(clampedScore * 100)) + "% \u2022 " + (faceRisk ? "DEEPFAKE RISK" : "REAL");
+      } else {
+        faceText = faceRisk ? "FACE INTEGRITY \u2022 DEEPFAKE RISK" : "FACE INTEGRITY \u2022 \u2014";
+      }
+      telemetry.appendChild(
+        createEl("span", "doomfilter-telemetry-pill " + (faceRisk ? "doomfilter-telemetry-risk" : "doomfilter-telemetry-ok"), faceText)
+      );
+
+      var rawCorr = trigger.lip_sync_correlation;
+      var corrText =
+        rawCorr !== null && typeof rawCorr !== "undefined" && Number.isFinite(Number(rawCorr))
+          ? " \u2022 " + Number(rawCorr).toFixed(2)
+          : "";
+      var lipText;
+      var lipClass = "doomfilter-telemetry-neutral";
+      if (trigger.lip_sync_status === "LIP_SYNC_MISMATCH") {
+        lipText = "LIP-SYNC MISMATCH" + corrText;
+        lipClass = "doomfilter-telemetry-risk";
+      } else if (trigger.lip_sync_status === "SYNCED") {
+        lipText = "LIP-SYNC SYNCED" + corrText;
+        lipClass = "doomfilter-telemetry-ok";
+      } else if (trigger.lip_sync_status === "NO_SPEECH") {
+        lipText = "LIP-SYNC NO SPEECH";
+      } else if (trigger.kind === "deepfake") {
+        lipText = "LIP-SYNC UNKNOWN";
+      }
+      if (lipText) {
+        telemetry.appendChild(createEl("span", "doomfilter-telemetry-pill " + lipClass, lipText));
+      }
+      card.appendChild(telemetry);
+    }
+
+    // Actions: Resume Video + Mute Voice.
+    var actions = createEl("div", "doomfilter-actions");
+
+    var resumeButton = document.createElement("button");
+    resumeButton.type = "button";
+    resumeButton.className = "doomfilter-btn doomfilter-btn-resume";
+    resumeButton.textContent = "Resume Video";
+    resumeButton.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      resumeFromOverlay();
+    });
+
+    var muteButton = document.createElement("button");
+    muteButton.type = "button";
+    muteButton.className = "doomfilter-btn doomfilter-btn-ghost";
+    muteButton.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleVoiceMuted();
+    });
+
+    actions.appendChild(resumeButton);
+    actions.appendChild(muteButton);
+    card.appendChild(actions);
+    host.appendChild(card);
+
+    // Stop page-level hotkeys/click handlers from seeing events inside the overlay,
+    // without preventDefault (links, focus and button activation must still work).
+    STOP_PROPAGATION_EVENTS.forEach(function (eventName) {
+      host.addEventListener(eventName, function (event) {
+        if (eventName === "keydown" && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          resumeFromOverlay();
+          return;
+        }
+        event.stopPropagation();
+      });
+    });
+
+    state.overlayHost = host;
+    state.overlayCard = card;
+    state.overlayResumeButton = resumeButton;
+    state.overlayMuteButton = muteButton;
+    updateMuteButtonLabel();
+
+    updateOverlayPosition();
+    if (!state.overlayHost) {
+      return;
+    }
+    startOverlayLoop();
+
+    try {
+      card.focus({ preventScroll: true });
+    } catch (error) {
+      try {
+        card.focus();
+      } catch (error2) {
+        /* ignore */
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Live caption capture (hybrid debounce + window)
+  //
+  // Adapted from live-fact-checker: poll the caption DOM, require stability
+  // for pre-recorded captions, but flush the longest accumulated text in a
+  // window when live captions keep changing. Captured segments are only a
+  // fallback transcript for the popup/backend; backend captions win first.
+  // -------------------------------------------------------------------------
+
+  function createLiveCaptionWindow() {
+    return {
+      lastRawText: "",
+      stableCount: 0,
+      longestText: "",
+      startVideoTime: null,
+      lastSeenVideoTime: null,
+      startWallTime: 0,
+      lastChangeWallTime: 0,
+      flushed: false,
+      lastSentText: "",
+      sentHistory: []
+    };
+  }
+
+  function ensureLiveCaptionWindow() {
+    if (!state.liveCaptionWindow) {
+      state.liveCaptionWindow = createLiveCaptionWindow();
+    }
+    return state.liveCaptionWindow;
+  }
+
+  function resetLiveCaptions(locationKey) {
+    state.liveCaptionSegments = [];
+    state.liveCaptionLocationKey = locationKey || currentLocationKey();
+    state.liveCaptionWindow = createLiveCaptionWindow();
+  }
+
+  function resetLiveCaptionAccumulation(keepRawText) {
+    var previous = ensureLiveCaptionWindow();
+    var fresh = createLiveCaptionWindow();
+    fresh.lastSentText = previous.lastSentText;
+    fresh.sentHistory = previous.sentHistory;
+    fresh.lastRawText = typeof keepRawText === "string" ? keepRawText : "";
+    state.liveCaptionWindow = fresh;
+    return fresh;
+  }
+
+  function isCaptionUiJunk(text) {
+    for (var i = 0; i < CAPTION_UI_JUNK_PATTERNS.length; i += 1) {
+      if (CAPTION_UI_JUNK_PATTERNS[i].test(text)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function readLiveCaptionText() {
+    var selectorIndex;
+    var elements;
+    var parts;
+    var seen;
+    var text;
+    var i;
+    var el;
+    var t;
+
+    for (selectorIndex = 0; selectorIndex < CAPTION_TEXT_SELECTORS.length; selectorIndex += 1) {
+      try {
+        elements = document.querySelectorAll(CAPTION_TEXT_SELECTORS[selectorIndex]);
+      } catch (error) {
+        continue;
+      }
+      if (!elements || !elements.length) {
+        continue;
+      }
+      seen = new Set();
+      parts = [];
+      for (i = 0; i < elements.length; i += 1) {
+        el = elements[i];
+        if (el.closest && el.closest(".ytp-panel, .ytp-settings-menu, .ytp-menuitem, .ytp-popup")) {
+          continue;
+        }
+        t = cleanText(el.textContent || "", 500);
+        if (t && !seen.has(t) && !isCaptionUiJunk(t)) {
+          seen.add(t);
+          parts.push(t);
+        }
+      }
+      text = parts.join(" ").trim();
+      if (text && !isCaptionUiJunk(text)) {
+        return text;
+      }
+    }
+
+    for (selectorIndex = 0; selectorIndex < CAPTION_CONTAINER_SELECTORS.length; selectorIndex += 1) {
+      var container = null;
+      try {
+        container = document.querySelector(CAPTION_CONTAINER_SELECTORS[selectorIndex]);
+      } catch (error) {
+        continue;
+      }
+      if (container) {
+        text = cleanText(container.textContent || "", 1000);
+        if (text && !isCaptionUiJunk(text)) {
+          return text;
+        }
+      }
+    }
+    return "";
+  }
+
+  function normalizeCaptionForCompare(text) {
+    return cleanText(text)
+      .toLowerCase()
+      .replace(/[^\w\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function extractNewCaptionText(settledText) {
+    var win = ensureLiveCaptionWindow();
+    var text = cleanText(settledText, 1000);
+    if (!text) {
+      return "";
+    }
+    if (!win.lastSentText) {
+      return text;
+    }
+    if (text.indexOf(win.lastSentText) === 0) {
+      return text.slice(win.lastSentText.length).trim();
+    }
+
+    var words = text.split(/\s+/).filter(Boolean);
+    var oldWords = win.lastSentText.split(/\s+/).filter(Boolean);
+    var overlap;
+    var i;
+    for (i = Math.min(words.length, oldWords.length); i >= 1; i -= 1) {
+      if (oldWords.slice(-i).join(" ") === words.slice(0, i).join(" ")) {
+        overlap = i;
+        break;
+      }
+    }
+    if (overlap) {
+      return words.slice(overlap).join(" ");
+    }
+
+    var normNew = normalizeCaptionForCompare(text);
+    for (i = 0; i < win.sentHistory.length; i += 1) {
+      var prevWords = win.sentHistory[i].split(/\s+/).filter(Boolean);
+      var found = 0;
+      var j;
+      for (j = Math.min(words.length, prevWords.length); j >= 2; j -= 1) {
+        if (prevWords.slice(-j).join(" ") === words.slice(0, j).join(" ")) {
+          found = j;
+          break;
+        }
+      }
+      if (found) {
+        return words.slice(found).join(" ");
+      }
+      if (normNew && normalizeCaptionForCompare(win.sentHistory[i]).indexOf(normNew) !== -1) {
+        return "";
+      }
+    }
+    return text;
+  }
+
+  function appendLiveCaptionSegment(text, start, end) {
+    var cleaned = cleanText(text, 1000);
+    if (cleaned.length < 2) {
+      return;
+    }
+    var startValue = Number(start);
+    var endValue = Number(end);
+    if (!Number.isFinite(startValue)) {
+      startValue = 0;
+    }
+    if (!Number.isFinite(endValue) || endValue <= startValue) {
+      endValue = startValue + 1;
+    }
+    state.liveCaptionSegments.push({
+      start: Math.round(Math.max(0, startValue) * 1000) / 1000,
+      end: Math.round(endValue * 1000) / 1000,
+      text: cleaned
+    });
+    while (state.liveCaptionSegments.length > CAPTION_MAX_SEGMENTS) {
+      state.liveCaptionSegments.shift();
+    }
+  }
+
+  function flushLiveCaptionWindow(endVideoTime) {
+    var win = ensureLiveCaptionWindow();
+    if (!win.longestText || win.flushed) {
+      return false;
+    }
+    var newText = extractNewCaptionText(win.longestText);
+    win.flushed = true;
+    if (newText) {
+      appendLiveCaptionSegment(
+        newText,
+        win.startVideoTime,
+        endVideoTime === null || typeof endVideoTime === "undefined" ? win.lastSeenVideoTime : endVideoTime
+      );
+    }
+    win.lastSentText = win.longestText;
+    win.sentHistory.push(win.longestText);
+    while (win.sentHistory.length > CAPTION_HISTORY_LIMIT) {
+      win.sentHistory.shift();
+    }
+    return true;
+  }
+
+  function beginLiveCaptionWindow(rawText, videoTime, wallTime) {
+    var win = ensureLiveCaptionWindow();
+    win.longestText = rawText;
+    win.startVideoTime = videoTime;
+    win.lastSeenVideoTime = videoTime;
+    win.startWallTime = wallTime;
+    win.lastChangeWallTime = wallTime;
+    win.flushed = false;
+    win.stableCount = 0;
+    win.lastRawText = rawText;
+    return win;
+  }
+
+  function captureLiveCaption() {
+    try {
+      var locationKey = currentLocationKey();
+      if (locationKey !== state.liveCaptionLocationKey) {
+        resetLiveCaptions(locationKey);
+      }
+
+      var raw = readLiveCaptionText();
+      var wallTime = Date.now();
+      var win = ensureLiveCaptionWindow();
+
+      if (!raw) {
+        if (win.longestText && !win.flushed) {
+          flushLiveCaptionWindow(win.lastSeenVideoTime);
+        }
+        resetLiveCaptionAccumulation("");
+        return;
+      }
+
+      var video = state.video;
+      if (!video || !video.isConnected) {
+        video = findBestVideo();
+        if (video && video !== state.video) {
+          setActiveVideo(video);
+        }
+      }
+      if (!video || !video.isConnected) {
+        return;
+      }
+
+      var nowVideoTime = Number(video.currentTime);
+      if (!Number.isFinite(nowVideoTime)) {
+        nowVideoTime = Number(state.lastTime) || 0;
+      }
+
+      if (win.startVideoTime === null) {
+        beginLiveCaptionWindow(raw, nowVideoTime, wallTime);
+        return;
+      }
+
+      if (raw.length > win.longestText.length) {
+        win.longestText = raw;
+      }
+      win.lastSeenVideoTime = nowVideoTime;
+
+      if (raw === win.lastRawText) {
+        win.stableCount += 1;
+        if (win.stableCount >= CAPTION_STABLE_POLLS && !win.flushed) {
+          flushLiveCaptionWindow(nowVideoTime);
+          var flushedRaw = raw;
+          resetLiveCaptionAccumulation(flushedRaw);
+          ensureLiveCaptionWindow().flushed = true;
+        }
+        return;
+      }
+
+      win.stableCount = 0;
+      win.lastRawText = raw;
+      win.lastChangeWallTime = wallTime;
+
+      if (!win.flushed && win.startWallTime && wallTime - win.startWallTime > CAPTION_MAX_WINDOW_WAIT_MS) {
+        flushLiveCaptionWindow(nowVideoTime);
+        resetLiveCaptionAccumulation(raw);
+        beginLiveCaptionWindow(raw, nowVideoTime, wallTime);
+      } else if (win.flushed && win.startWallTime && wallTime - win.startWallTime > CAPTION_LIVE_FLUSH_MS) {
+        resetLiveCaptionAccumulation(raw);
+        beginLiveCaptionWindow(raw, nowVideoTime, wallTime);
+      }
+    } catch (error) {
+      /* Passive caption capture must never break playback or the overlay. */
+    }
+  }
+
+  function getLiveCaptionSegments() {
+    var locationKey = currentLocationKey();
+    if (locationKey !== state.liveCaptionLocationKey) {
+      resetLiveCaptions(locationKey);
+    } else {
+      captureLiveCaption();
+    }
+
+    var segments = state.liveCaptionSegments.slice();
+    var win = ensureLiveCaptionWindow();
+    if (win.longestText && !win.flushed) {
+      var newText = extractNewCaptionText(win.longestText);
+      if (newText && newText.length >= 2) {
+        var startValue = win.startVideoTime === null ? 0 : Number(win.startVideoTime);
+        var endValue = Number(win.lastSeenVideoTime);
+        if (!Number.isFinite(endValue) || endValue <= startValue) {
+          endValue = startValue + 1;
+        }
+        segments.push({ start: startValue, end: endValue, text: newText });
+      }
+    }
+    return segments.map(function (segment) {
+      return {
+        start: Number(segment.start),
+        end: Number(segment.end),
+        text: cleanText(segment.text, 1000)
+      };
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Video discovery
+  // -------------------------------------------------------------------------
+
+  function collectVideos(scanRoot, found, depth) {
+    if (!scanRoot || depth > 8) {
+      return;
+    }
+    var all;
+    try {
+      all = scanRoot.querySelectorAll("*");
+    } catch (error) {
+      return;
+    }
+    for (var i = 0; i < all.length; i += 1) {
+      var el = all[i];
+      if (el.tagName === "VIDEO") {
+        found.add(el);
+      }
+      if (el.shadowRoot) {
+        collectVideos(el.shadowRoot, found, depth + 1);
+      }
+    }
+  }
+
+  function visibleAreaOf(video) {
+    if (!video || !video.isConnected) {
+      return 0;
+    }
+    var rect;
+    try {
+      rect = video.getBoundingClientRect();
+    } catch (error) {
+      return 0;
+    }
+    if (rect.width < MIN_VIDEO_EDGE_PX || rect.height < MIN_VIDEO_EDGE_PX) {
+      return 0;
+    }
+
+    try {
+      var style = window.getComputedStyle(video);
+      if (style) {
+        if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") {
+          return 0;
+        }
+        var opacity = parseFloat(style.opacity);
+        if (Number.isFinite(opacity) && opacity <= 0.01) {
+          return 0;
+        }
+      }
+    } catch (error) {
+      /* getComputedStyle can fail on detached/transitional nodes; rely on rect. */
+    }
+
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+      return 0;
+    }
+
+    var x1 = Math.max(0, rect.left);
+    var y1 = Math.max(0, rect.top);
+    var x2 = Math.min(viewportWidth, rect.right);
+    var y2 = Math.min(viewportHeight, rect.bottom);
+    var width = x2 - x1;
+    var height = y2 - y1;
+    if (width < MIN_VIDEO_VISIBLE_PX || height < MIN_VIDEO_VISIBLE_PX) {
+      return 0;
+    }
+    return width * height;
+  }
+
+  function findBestVideo() {
+    var found = new Set();
+    collectVideos(document, found, 0);
+
+    var best = null;
+    var bestScore = 0;
+    found.forEach(function (video) {
+      var area = visibleAreaOf(video);
+      if (area <= 0) {
+        return;
+      }
+      var score = area;
+      // Largest visible wins; a currently playing video gets a nudge, and the
+      // attached video gets slight hysteresis so minor layout shifts do not swap it.
+      if (!video.paused && !video.ended && video.readyState >= 2) {
+        score *= 1.3;
+      }
+      if (video === state.video) {
+        score *= 1.04;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = video;
+      }
+    });
+    return best;
+  }
+
+  // -------------------------------------------------------------------------
+  // Checkpoint triggers + seek handling
+  // -------------------------------------------------------------------------
+
+  function handleBackwardJump(now) {
+    // Reset every trigger at or after the new playback position so it can fire again.
+    for (var i = 0; i < state.triggers.length; i += 1) {
+      var trigger = state.triggers[i];
+      if (trigger.trigger_sec > now) {
+        state.triggeredIds.delete(trigger.id);
+      }
+    }
+
+    // If the open card belongs to a checkpoint that is now ahead of playback,
+    // dismiss it without resuming; the user rewound on purpose.
+    var active = state.overlayTrigger;
+    if (active && active.trigger_sec > now) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    }
+  }
+
+  function finishSeek() {
+    var video = state.video;
+    if (!video) {
+      state.seekOrigin = null;
+      return;
+    }
+    var origin = state.seekOrigin;
+    state.seekOrigin = null;
+    var now = Number(video.currentTime);
+    if (!Number.isFinite(now)) {
+      return;
+    }
+    if (origin !== null && Number.isFinite(origin) && now < origin - 0.05) {
+      handleBackwardJump(now);
+    }
+    state.lastTime = now;
+  }
+
+  function handleVideoSeeking() {
+    var video = state.video;
+    if (!video) {
+      return;
+    }
+    if (state.seekOrigin === null) {
+      var origin = Number.isFinite(state.lastTime) ? state.lastTime : Number(video.currentTime);
+      state.seekOrigin = Number.isFinite(origin) ? origin : 0;
+    }
+  }
+
+  function handleVideoSeeked() {
+    if (!state.video) {
+      return;
+    }
+    finishSeek();
+  }
+
+  function handleEmptied() {
+    state.seekOrigin = null;
+    var video = state.video;
+    var current = video ? Number(video.currentTime) : 0;
+    state.lastTime = Number.isFinite(current) ? current : 0;
+  }
+
+  function handleVideoTimeUpdate() {
+    var video = state.video;
+    if (!video) {
+      return;
+    }
+    var now = Number(video.currentTime);
+    if (!Number.isFinite(now)) {
+      return;
+    }
+
+    if (state.seekOrigin !== null) {
+      if (video.seeking) {
+        return;
+      }
+      finishSeek();
+      return;
+    }
+
+    var previous = state.lastTime;
+    if (Number.isFinite(previous) && now < previous - BACKWARD_TIMEUPDATE_EPS) {
+      handleBackwardJump(now);
+    }
+    state.lastTime = now;
+    maybeTrigger(now, video);
+  }
+
+  function handlePlayWhileOverlay() {
+    // Keep playback paused while a verdict card is open. Resume Video clears
+    // overlayTrigger before calling video.play(), so it is not blocked here.
+    if (state.overlayTrigger && state.video) {
+      try {
+        state.video.pause();
+      } catch (error) {
+        /* ignore */
+      }
+    }
+  }
+
+  function maybeTrigger(now, video) {
+    if (!state.enabled || state.overlayTrigger || !video || video.seeking) {
+      return;
+    }
+    if (!state.triggers.length) {
+      return;
+    }
+    for (var i = 0; i < state.triggers.length; i += 1) {
+      var trigger = state.triggers[i];
+      if (state.triggeredIds.has(trigger.id)) {
+        continue;
+      }
+      if (now + TRIGGER_TOLERANCE < trigger.trigger_sec) {
+        break;
+      }
+      if (now <= trigger.trigger_sec + TRIGGER_WINDOW_SEC + TRIGGER_TOLERANCE) {
+        fireTrigger(trigger, video);
+        return;
+      }
+      // Playback is already past this trigger's 1.5s window (for example after a
+      // forward seek); leave it untriggered so rewinding before it still works.
+    }
+  }
+
+  function fireTrigger(trigger, video) {
+    if (!state.enabled || state.overlayTrigger || !video) {
+      return;
+    }
+    state.triggeredIds.add(trigger.id);
+    // Same-instant checkpoints (e.g. a fact-check trigger plus the injected
+    // deepfake trigger for the same sampled window) pause once per cluster;
+    // scrubbing backward before them resets the whole cluster as usual.
+    state.triggers.forEach(function (other) {
+      if (other !== trigger && Math.abs(other.trigger_sec - trigger.trigger_sec) <= TRIGGER_WINDOW_SEC) {
+        state.triggeredIds.add(other.id);
+      }
+    });
+
+    // 1. Pause immediately.
+    try {
+      video.pause();
+    } catch (error) {
+      /* ignore */
+    }
+
+    // 2. Render the frosted-glass verdict card over the player.
+    state.overlayTrigger = trigger;
+    try {
+      showOverlay(trigger);
+    } catch (error) {
+      if (root.console && typeof root.console.warn === "function") {
+        root.console.warn("[DoomFilter] Could not render the overlay:", error);
+      }
+      closeOverlay({ resume: true, stopSpeech: true });
+      return;
+    }
+
+    if (!state.overlayHost) {
+      return;
+    }
+
+    // 3. Cancel prior speech and read the verdict aloud.
+    speak(trigger.voice_script);
+
+    // Native <video> fullscreen cannot host DOM children; make sure we are not stuck there.
+    enforceFullscreenMountable();
+  }
+
+  // -------------------------------------------------------------------------
+  // Video attachment + demo cueing
+  // -------------------------------------------------------------------------
+
+  function getVideoHandlers() {
+    if (!state.boundVideoHandlers) {
+      state.boundVideoHandlers = {
+        timeupdate: handleVideoTimeUpdate,
+        seeking: handleVideoSeeking,
+        seeked: handleVideoSeeked,
+        emptied: handleEmptied,
+        play: handlePlayWhileOverlay
+      };
+    }
+    return state.boundVideoHandlers;
+  }
+
+  function attachVideo(video) {
+    var handlers = getVideoHandlers();
+    video.addEventListener("timeupdate", handlers.timeupdate);
+    video.addEventListener("seeking", handlers.seeking);
+    video.addEventListener("seeked", handlers.seeked);
+    video.addEventListener("emptied", handlers.emptied);
+    video.addEventListener("play", handlers.play);
+  }
+
+  function detachVideo(video) {
+    if (!video || !state.boundVideoHandlers) {
+      return;
+    }
+    var handlers = state.boundVideoHandlers;
+    video.removeEventListener("timeupdate", handlers.timeupdate);
+    video.removeEventListener("seeking", handlers.seeking);
+    video.removeEventListener("seeked", handlers.seeked);
+    video.removeEventListener("emptied", handlers.emptied);
+    video.removeEventListener("play", handlers.play);
+  }
+
+  function cueDemoPlayback(video) {
+    if (!video || !video.isConnected || !state.triggers.length) {
+      return;
+    }
+    // Cue 1.5s before the first demo checkpoint (10s -> 8.5s) so closing the
+    // popup gives an almost immediate auto-pause + voice demo.
+    var cueTime = Math.max(0, state.triggers[0].trigger_sec - 1.5);
+    var cued = false;
+
+    var applyCue = function () {
+      if (cued) {
+        return true;
+      }
+      if (state.video !== video || !video.isConnected) {
+        return false;
+      }
+      try {
+        video.currentTime = cueTime;
+        state.lastTime = cueTime;
+        state.seekOrigin = null;
+        cued = true;
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+
+    var startPlayback = function () {
+      if (state.video !== video || !video.isConnected || state.overlayTrigger) {
+        return;
+      }
+      try {
+        var result = video.play();
+        if (result && typeof result.catch === "function") {
+          result.catch(function () {});
+        }
+      } catch (error) {
+        /* Autoplay blocked: the cue is still set, so pressing play fires shortly. */
+      }
+    };
+
+    if (applyCue()) {
+      startPlayback();
+      return;
+    }
+
+    var onMeta = function () {
+      video.removeEventListener("loadedmetadata", onMeta);
+      if (state.video !== video) {
+        return;
+      }
+      if (applyCue()) {
+        startPlayback();
+      }
+    };
+    try {
+      video.addEventListener("loadedmetadata", onMeta);
+    } catch (error) {
+      /* ignore */
+    }
+
+    // Some players have metadata ready but reject the first seek during a source swap.
+    window.setTimeout(function () {
+      if (state.video !== video || !video.isConnected || state.overlayTrigger) {
+        return;
+      }
+      if (Number(video.readyState) >= 1) {
+        video.removeEventListener("loadedmetadata", onMeta);
+        if (applyCue()) {
+          startPlayback();
+        }
+      }
+    }, 400);
+  }
+
+  function consumePendingDemoCue(video) {
+    if (!state.pendingDemoCue) {
+      return;
+    }
+    state.pendingDemoCue = false;
+    cueDemoPlayback(video);
+  }
+
+  function setActiveVideo(video) {
+    var next = video || null;
+    if (state.video === next) {
+      return;
+    }
+
+    detachVideo(state.video);
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    }
+
+    state.video = next;
+    state.seekOrigin = null;
+
+    if (next) {
+      attachVideo(next);
+      var current = Number(next.currentTime);
+      state.lastTime = Number.isFinite(current) ? current : 0;
+      if (state.pendingDemoCue) {
+        consumePendingDemoCue(next);
+      }
+    } else {
+      state.lastTime = 0;
+    }
+  }
+
+  function disarmForNavigation() {
+    state.timeline = null;
+    state.triggers = [];
+    state.triggeredIds.clear();
+    state.pendingDemoCue = false;
+    state.armedLocationKey = null;
+    state.seekOrigin = null;
+    resetLiveCaptions(currentLocationKey());
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    }
+  }
+
+  function checkArmedLocationStillValid() {
+    if (!state.timeline || !state.armedLocationKey) {
+      return;
+    }
+    if (currentLocationKey() !== state.armedLocationKey) {
+      // SPA navigation moved to another video; old checkpoints must never fire on it.
+      disarmForNavigation();
+    }
+  }
+
+  function discoverVideo() {
+    state.lastDiscoveryAt = Date.now();
+    checkArmedLocationStillValid();
+
+    // Never swap videos out from under a visible verdict card unless it detached.
+    if (state.overlayTrigger && state.video && state.video.isConnected) {
+      return state.video;
+    }
+
+    var best = findBestVideo();
+    if (best !== state.video) {
+      setActiveVideo(best);
+    }
+    return state.video;
+  }
+
+  function scheduleDiscovery(delayMs) {
+    if (state.discoveryTimer) {
+      return;
+    }
+    var wait = Math.max(0, Number(delayMs) || 0);
+    var sinceLast = Date.now() - state.lastDiscoveryAt;
+    if (sinceLast < DISCOVERY_MIN_INTERVAL_MS) {
+      wait = Math.max(wait, DISCOVERY_MIN_INTERVAL_MS - sinceLast);
+    }
+    state.discoveryTimer = window.setTimeout(function () {
+      state.discoveryTimer = 0;
+      discoverVideo();
+    }, wait);
+  }
+
+  function handleNavigationSignal() {
+    checkArmedLocationStillValid();
+    state.navigationTimers.forEach(function (timer) {
+      clearTimeout(timer);
+    });
+    state.navigationTimers = [];
+    state.navigationTimers.push(
+      window.setTimeout(function () {
+        discoverVideo();
+      }, 90)
+    );
+    state.navigationTimers.push(
+      window.setTimeout(function () {
+        discoverVideo();
+      }, 550)
+    );
+  }
+
+  function handlePageHide() {
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    } else {
+      stopSpeech();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Timeline sanitisation + arming
+  // -------------------------------------------------------------------------
+
+  function sanitizeTimeline(raw) {
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.triggers)) {
+      throw new Error("Timeline is missing a triggers array.");
+    }
+
+    var triggers = [];
+    var seenIds = Object.create(null);
+
+    raw.triggers.forEach(function (item, index) {
+      if (!item || typeof item !== "object") {
+        return;
+      }
+      var sec = Number(item.trigger_sec);
+      if (!Number.isFinite(sec) || sec < 0) {
+        return;
+      }
+
+      var verdict = typeof item.verdict === "string" ? item.verdict.toUpperCase() : "";
+      if (!Object.prototype.hasOwnProperty.call(VERDICT_LABELS, verdict)) {
+        verdict = "MISLEADING";
+      }
+
+      var sticker = typeof item.sticker === "string" && KNOWN_STICKERS[item.sticker]
+        ? item.sticker
+        : VERDICT_TO_STICKER[verdict];
+
+      var id = typeof item.id === "string" && item.id.trim() ? item.id.trim() : "trigger_" + (index + 1);
+      var baseId = id;
+      var suffix = 1;
+      while (seenIds[id]) {
+        suffix += 1;
+        id = baseId + "_" + suffix;
+      }
+      seenIds[id] = true;
+
+      var sources = [];
+      if (Array.isArray(item.sources)) {
+        item.sources.forEach(function (source) {
+          if (!source || typeof source !== "object" || sources.length >= 4) {
+            return;
+          }
+          var url = safeHttpUrl(source.url);
+          if (!url) {
+            return;
+          }
+          sources.push({
+            title: cleanText(source.title, 140) || hostnameFor(url),
+            url: url
+          });
+        });
+      }
+
+      var kind = item.kind === "deepfake" ? "deepfake" : "factcheck";
+      var rawDeepfakeScore = item.deepfake_score;
+      var deepfakeScore =
+        rawDeepfakeScore !== null && typeof rawDeepfakeScore !== "undefined" && Number.isFinite(Number(rawDeepfakeScore))
+          ? Math.max(0, Math.min(1, Number(rawDeepfakeScore)))
+          : null;
+      var rawLipCorr = item.lip_sync_correlation;
+      var lipSyncCorrelation =
+        rawLipCorr !== null && typeof rawLipCorr !== "undefined" && Number.isFinite(Number(rawLipCorr))
+          ? Math.max(-1, Math.min(1, Number(rawLipCorr)))
+          : null;
+      var rawLipStatus = cleanText(item.lip_sync_status, 40).toUpperCase();
+      var lipSyncStatus = ["SYNCED", "LIP_SYNC_MISMATCH", "NO_SPEECH", "UNKNOWN", "NO_FACE_DETECTED"].indexOf(rawLipStatus) !== -1 ? rawLipStatus : null;
+
+      triggers.push({
+        id: id,
+        trigger_sec: sec,
+        verdict: verdict,
+        sticker: sticker,
+        headline: cleanText(item.headline, 90) || "Fact Check",
+        claim: cleanText(item.claim, 500),
+        explanation: cleanText(item.explanation, 1000),
+        voice_script: cleanText(item.voice_script, 600),
+        sources: sources,
+        kind: kind,
+        deepfake_score: deepfakeScore,
+        lip_sync_status: lipSyncStatus,
+        lip_sync_correlation: lipSyncCorrelation
+      });
+    });
+
+    triggers.sort(function (left, right) {
+      var diff = left.trigger_sec - right.trigger_sec;
+      if (Math.abs(diff) > 0.000001) {
+        return diff;
+      }
+      var leftRank = left.kind === "deepfake" ? 0 : 1;
+      var rightRank = right.kind === "deepfake" ? 0 : 1;
+      return leftRank - rightRank;
+    });
+
+    return {
+      url: typeof raw.url === "string" ? raw.url : "",
+      deepfake_status: typeof raw.deepfake_status === "string" ? raw.deepfake_status : "SKIPPED",
+      deepfake_analysis: raw.deepfake_analysis && typeof raw.deepfake_analysis === "object" ? raw.deepfake_analysis : null,
+      triggers: triggers
+    };
+  }
+
+  function armTimeline(raw, options) {
+    var demo = Boolean(options && options.demo);
+    var clean = sanitizeTimeline(raw);
+
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: true, stopSpeech: true });
+    } else {
+      stopSpeech();
+    }
+
+    state.timeline = clean;
+    state.triggers = clean.triggers;
+    state.triggeredIds.clear();
+    state.seekOrigin = null;
+    state.armedLocationKey = currentLocationKey();
+    state.pendingDemoCue = demo && clean.triggers.length > 0;
+
+    var best = findBestVideo();
+    if (best !== state.video) {
+      // setActiveVideo consumes pendingDemoCue when a video is available.
+      setActiveVideo(best);
+    } else if (best) {
+      var current = Number(best.currentTime);
+      state.lastTime = Number.isFinite(current) ? current : 0;
+      if (state.pendingDemoCue) {
+        consumePendingDemoCue(best);
+      }
+    } else if (state.video) {
+      setActiveVideo(null);
+    }
+
+    return {
+      armed: true,
+      checkpoints: clean.triggers.length,
+      videoFound: Boolean(state.video && state.video.isConnected),
+      firstTriggerSec: clean.triggers.length ? clean.triggers[0].trigger_sec : null,
+      demo: demo
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Settings + messaging
+  // -------------------------------------------------------------------------
+
+  function applyEnabledState(enabled) {
+    state.enabled = Boolean(enabled);
+    if (!state.enabled) {
+      if (state.overlayTrigger) {
+        // Toggle turned off while a verdict card is open: release the pause.
+        resumeFromOverlay();
+      }
+      return;
+    }
+    var video = state.video;
+    if (video && !video.paused && !video.seeking) {
+      maybeTrigger(Number(video.currentTime), video);
+    }
+  }
+
+  function loadSettings() {
+    if (!ext.storage || !ext.storage.local) {
+      return Promise.resolve();
+    }
+    try {
+      return ext.storage.local
+        .get({ autoPauseVoice: true, voiceMuted: false })
+        .then(function (stored) {
+          state.enabled = !stored || stored.autoPauseVoice !== false;
+          state.voiceMuted = Boolean(stored && stored.voiceMuted === true);
+          if (!state.enabled && state.overlayTrigger) {
+            resumeFromOverlay();
+          }
+          updateMuteButtonLabel();
+        })
+        .catch(function () {
+          /* Keep defaults (ON, unmuted). */
+        });
+    } catch (error) {
+      return Promise.resolve();
+    }
+  }
+
+  function bindStorageListener() {
+    if (!ext.storage || !ext.storage.onChanged) {
+      return;
+    }
+    ext.storage.onChanged.addListener(function (changes, areaName) {
+      if (areaName !== "local" || !changes) {
+        return;
+      }
+      if (Object.prototype.hasOwnProperty.call(changes, "autoPauseVoice")) {
+        applyEnabledState(changes.autoPauseVoice.newValue !== false);
+      }
+      if (Object.prototype.hasOwnProperty.call(changes, "voiceMuted")) {
+        state.voiceMuted = changes.voiceMuted.newValue === true;
+        if (state.voiceMuted) {
+          stopSpeech();
+        }
+        updateMuteButtonLabel();
+      }
+    });
+  }
+
+  function registerMessageListener() {
+    ext.runtime.onMessage.addListener(function (message, sender, sendResponse) {
+      if (!message || typeof message !== "object") {
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_PING") {
+        sendResponse({
+          ok: true,
+          armed: Boolean(state.timeline),
+          checkpoints: state.triggers.length,
+          videoFound: Boolean(state.video && state.video.isConnected)
+        });
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_ARM") {
+        try {
+          var result = armTimeline(message.timeline, { demo: Boolean(message.demo) });
+          sendResponse(Object.assign({ ok: true }, result));
+        } catch (error) {
+          sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+        }
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_GET_LIVE_CAPTIONS") {
+        try {
+          sendResponse({ ok: true, segments: getLiveCaptionSegments() });
+        } catch (error) {
+          sendResponse({ ok: false, segments: [], error: error && error.message ? error.message : String(error) });
+        }
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_GET_STATE") {
+        sendResponse({
+          ok: true,
+          armed: Boolean(state.timeline),
+          checkpoints: state.triggers.length,
+          videoFound: Boolean(state.video && state.video.isConnected),
+          enabled: state.enabled,
+          voiceMuted: state.voiceMuted
+        });
+        return false;
+      }
+
+      return false;
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+
+  function bindGlobalEvents() {
+    var observerTarget = document.documentElement || document;
+    if (observerTarget && typeof MutationObserver !== "undefined") {
+      var observer = new MutationObserver(function () {
+        scheduleDiscovery(120);
+      });
+      try {
+        observer.observe(observerTarget, { childList: true, subtree: true });
+      } catch (error) {
+        /* ignore */
+      }
+    }
+
+    window.addEventListener("popstate", handleNavigationSignal);
+    window.addEventListener("hashchange", handleNavigationSignal);
+    window.addEventListener("yt-navigate-finish", handleNavigationSignal, true);
+    document.addEventListener("yt-navigate-finish", handleNavigationSignal, true);
+    document.addEventListener("yt-page-data-updated", handleNavigationSignal, true);
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) {
+        scheduleDiscovery(0);
+      }
+    });
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("beforeunload", handlePageHide);
+  }
+
+  function init() {
+    if (state.initialized) {
+      return;
+    }
+    state.initialized = true;
+
+    registerMessageListener();
+    bindStorageListener();
+    bindGlobalEvents();
+    loadSettings();
+    discoverVideo();
+
+    state.discoveryIntervalId = window.setInterval(function () {
+      discoverVideo();
+    }, PERIODIC_DISCOVERY_MS);
+
+    // Hybrid live-caption polling (500ms, as in live-fact-checker). The reader
+    // is a no-op on pages without a caption surface.
+    resetLiveCaptions(currentLocationKey());
+    window.setTimeout(captureLiveCaption, 300);
+    window.setTimeout(captureLiveCaption, 800);
+    state.captionPollTimer = window.setInterval(captureLiveCaption, CAPTION_POLL_MS);
+  }
+
+  init();
+})();

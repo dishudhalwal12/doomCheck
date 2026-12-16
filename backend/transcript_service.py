@@ -1,0 +1,939 @@
+"""Timestamped transcript extraction for YouTube, X/Twitter, and Instagram.
+
+YouTube prefers real captions through ``youtube-transcript-api`` (v1.x), then a
+signed ``timedtext`` track fetch modelled on live-fact-checker's MAIN-world
+extraction: read the freshest player-response caption tracks, preserve the
+signed ``baseUrl`` exactly, append ``fmt=json3`` only when missing, and parse
+JSON3 (or XML). An extension-supplied trusted timedtext fallback (fetched in
+the page context, where YouTube signatures are valid) is tried next. Otherwise
+- and for every X/Twitter or Instagram link - yt-dlp downloads the smallest
+audio-only stream into a temp folder and faster-whisper produces timestamped
+segments. The temp folder is always removed.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import logging
+import math
+import os
+import re
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any, TypedDict
+from urllib.parse import parse_qs, urlencode, urlparse
+
+from youtube_transcript_api import YouTubeTranscriptApi
+from yt_dlp import YoutubeDL
+
+logger = logging.getLogger(__name__)
+
+YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODEL: Any | None = None
+_YOUTUBE_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+MAX_FALLBACK_SEGMENTS = 8000
+
+
+class TranscriptError(RuntimeError):
+    """Base error for transcript extraction."""
+
+
+class UnsupportedUrlError(TranscriptError):
+    """The URL is not a supported single-video link."""
+
+
+class TranscriptUnavailableError(TranscriptError):
+    """No transcript could be obtained for a supported link."""
+
+
+class TranscriptSegment(TypedDict):
+    start: float
+    end: float
+    text: str
+
+
+def classify_video_url(url: str) -> tuple[str, str | None]:
+    """Validate ``url`` and return ``(platform, youtube_video_id)``.
+
+    Raises ``UnsupportedUrlError`` with a user-facing reason when the link is not
+    a YouTube video, an X/Twitter status, or an Instagram reel/post/TV link.
+    """
+
+    raw = (url or "").strip()
+    if not raw:
+        raise UnsupportedUrlError("No video URL was provided.")
+
+    parsed = urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise UnsupportedUrlError("The video URL must start with http:// or https://.")
+
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path or "/"
+    parts = [part for part in path.split("/") if part]
+
+    if host in {"youtu.be", "www.youtu.be", "m.youtu.be"}:
+        candidate = parts[0] if parts else ""
+        if not YOUTUBE_ID_RE.fullmatch(candidate):
+            raise UnsupportedUrlError("Could not find a valid YouTube video ID in that youtu.be link.")
+        return "youtube", candidate
+
+    if (
+        host == "youtube.com"
+        or host.endswith(".youtube.com")
+        or host == "youtube-nocookie.com"
+        or host.endswith(".youtube-nocookie.com")
+    ):
+        candidate = ""
+        if path == "/watch" or path.startswith("/watch/"):
+            candidate = (parse_qs(parsed.query).get("v") or [""])[0]
+        elif parts and parts[0] in {"shorts", "live", "embed", "v"} and len(parts) >= 2:
+            candidate = parts[1]
+        if not YOUTUBE_ID_RE.fullmatch(candidate):
+            raise UnsupportedUrlError(
+                "That YouTube link does not point to a single video "
+                "(use a watch, Shorts, live, or youtu.be link)."
+            )
+        return "youtube", candidate
+
+    if host == "x.com" or host.endswith(".x.com") or host == "twitter.com" or host.endswith(".twitter.com"):
+        if not re.search(r"/(?:status|statuses)/[^/]+", path, flags=re.IGNORECASE):
+            raise UnsupportedUrlError(
+                "That X/Twitter link does not point to an individual video post (expected /status/...)."
+            )
+        return "x", None
+
+    if (
+        host == "instagram.com"
+        or host.endswith(".instagram.com")
+        or host == "instagr.am"
+        or host.endswith(".instagr.am")
+    ):
+        if not re.match(r"^/(?:reel|reels|p|tv)/[^/]+", path, flags=re.IGNORECASE):
+            raise UnsupportedUrlError(
+                "That Instagram link does not point to a reel, video post, or IGTV link "
+                "(expected /reel/..., /p/..., or /tv/...)."
+            )
+        return "instagram", None
+
+    raise UnsupportedUrlError(
+        "Unsupported URL. DoomFilter V1 supports YouTube, X/Twitter, and Instagram video links."
+    )
+
+
+def fetch_transcript(
+    url: str, fallback_segments: Sequence[dict[str, Any]] | None = None
+) -> list[TranscriptSegment]:
+    """Return timestamped transcript segments for a supported video URL.
+
+    ``fallback_segments`` is an optional *trusted* extension-supplied transcript
+    (for example signed timedtext segments fetched in the YouTube page
+    context). It is used only after the backend's own caption paths fail and
+    before the slower yt-dlp + Whisper download/transcription path.
+    """
+
+    platform, video_id = classify_video_url(url)
+    caption_error: TranscriptUnavailableError | None = None
+
+    if platform == "youtube" and video_id:
+        try:
+            return _fetch_youtube_captions(video_id)
+        except TranscriptUnavailableError as exc:
+            caption_error = exc
+            logger.info(
+                "YouTube caption API unavailable for %s (%s); trying other caption tracks.",
+                video_id,
+                exc,
+            )
+
+        try:
+            return _fetch_youtube_captions_any_language(video_id)
+        except TranscriptUnavailableError as exc:
+            logger.info(
+                "No usable alternate-language caption track for %s (%s); trying signed timedtext fallback.",
+                video_id,
+                exc,
+            )
+            caption_error = TranscriptUnavailableError(
+                f"{caption_error}; alternate caption tracks also failed: {exc}"
+            )
+
+        try:
+            return _fetch_youtube_timedtext(video_id)
+        except TranscriptUnavailableError as exc:
+            timedtext_error = exc
+            logger.info(
+                "YouTube timedtext fallback unavailable for %s (%s); checking extension-supplied transcript.",
+                video_id,
+                exc,
+            )
+            caption_error = TranscriptUnavailableError(
+                f"{caption_error}; timedtext fallback also failed: {timedtext_error}"
+            )
+
+    trusted_fallback = sanitize_transcript_segments(fallback_segments)
+    if trusted_fallback:
+        logger.info(
+            "Using %d extension-supplied transcript segment(s) for %s before Whisper fallback.",
+            len(trusted_fallback),
+            url,
+        )
+        return trusted_fallback
+
+    try:
+        return _transcribe_media_url(url)
+    except TranscriptUnavailableError as exc:
+        if caption_error is not None:
+            raise TranscriptUnavailableError(
+                f"{exc} YouTube captions were also unavailable: {caption_error}"
+            ) from exc
+        raise
+
+
+def _fetch_youtube_captions(video_id: str) -> list[TranscriptSegment]:
+    try:
+        # youtube-transcript-api v1.x API.
+        ytt_api = YouTubeTranscriptApi()
+        segments = ytt_api.fetch(video_id, languages=["en", "hi"]).to_raw_data()
+    except Exception as exc:  # The library has several version-specific exception types.
+        raise TranscriptUnavailableError(_friendly_youtube_error(exc)) from exc
+
+    return _ytt_snippets_to_segments(segments)
+
+
+def _ytt_snippets_to_segments(segments: Any) -> list[TranscriptSegment]:
+    normalized: list[TranscriptSegment] = []
+    for item in segments or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            start = float(item.get("start", 0.0))
+            duration = float(item.get("duration", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        text = " ".join(str(item.get("text", "")).split())
+        if not text or not math.isfinite(start) or not math.isfinite(duration):
+            continue
+        start = max(0.0, start)
+        duration = max(0.0, duration)
+        normalized.append(
+            {
+                "start": round(start, 3),
+                "end": round(start + duration, 3),
+                "text": text,
+            }
+        )
+
+    normalized.sort(key=lambda segment: segment["start"])
+    if not normalized:
+        raise TranscriptUnavailableError("YouTube returned an empty caption track.")
+    return normalized
+
+
+def _fetch_youtube_captions_any_language(video_id: str) -> list[TranscriptSegment]:
+    """Fetch any available caption track via youtube-transcript-api's listing.
+
+    Used only after the preferred en/hi fetch fails (for example a video whose
+    captions exist only in another language). Unlike raw signed timedtext
+    URLs fetched outside the browser, these tracks come from YouTube's
+    Innertube player response through the library's own session handling.
+    """
+    try:
+        ytt_api = YouTubeTranscriptApi()
+        list_method = getattr(ytt_api, "list", None) or getattr(ytt_api, "list_transcripts", None)
+        if list_method is None:
+            raise TranscriptUnavailableError("youtube-transcript-api has no transcript listing method.")
+        transcript_list = list_method(video_id)
+        transcripts = list(transcript_list)
+    except TranscriptUnavailableError:
+        raise
+    except Exception as exc:
+        raise TranscriptUnavailableError(_friendly_youtube_error(exc)) from exc
+
+    if not transcripts:
+        raise TranscriptUnavailableError("YouTube returned no caption tracks.")
+
+    def priority(transcript: Any) -> tuple[int, int]:
+        language = str(getattr(transcript, "language_code", "") or "").lower()
+        if language == "en":
+            language_rank = 0
+        elif language.startswith("en-") or language.startswith("en_"):
+            language_rank = 1
+        elif language == "hi":
+            language_rank = 2
+        elif language.startswith("hi-") or language.startswith("hi_"):
+            language_rank = 3
+        else:
+            language_rank = 4
+        generated_rank = 1 if getattr(transcript, "is_generated", False) else 0
+        return (language_rank, generated_rank)
+
+    transcripts.sort(key=priority)
+    last_error: Exception | None = None
+    for transcript in transcripts[:3]:
+        try:
+            fetched = transcript.fetch()
+            raw_segments = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else fetched
+            segments = _ytt_snippets_to_segments(raw_segments)
+        except Exception as exc:  # Try the next track (e.g. PoToken-required).
+            last_error = exc
+            continue
+        if segments:
+            return segments
+    detail = _friendly_youtube_error(last_error) if last_error is not None else "caption tracks were empty"
+    raise TranscriptUnavailableError(f"No usable alternate caption track could be fetched: {detail}")
+
+
+def sanitize_transcript_segments(
+    raw_segments: Sequence[dict[str, Any]] | None,
+) -> list[TranscriptSegment]:
+    """Validate/normalise extension-supplied transcript segments.
+
+    Accepts the canonical ``{start, end, text}`` shape (seconds) plus common
+    millisecond aliases, drops invalid/duplicate rows, and caps the payload so
+    a misbehaving client cannot send an unbounded transcript.
+    """
+
+    if not raw_segments:
+        return []
+
+    cleaned: list[TranscriptSegment] = []
+    seen: set[tuple[float, float, str]] = set()
+    for item in list(raw_segments)[:MAX_FALLBACK_SEGMENTS]:
+        if not isinstance(item, dict):
+            continue
+        raw_start = item.get("start", item.get("startMs", item.get("start_ms", 0)))
+        raw_end = item.get("end", item.get("endMs", item.get("end_ms")))
+        start_divisor = 1000.0 if "start" not in item and ("startMs" in item or "start_ms" in item) else 1.0
+        end_divisor = 1000.0 if "end" not in item and ("endMs" in item or "end_ms" in item) else 1.0
+        if raw_end is None and "durationMs" in item:
+            raw_end = item.get("startMs", 0) + item.get("durationMs", 0)  # type: ignore[operator]
+            end_divisor = 1000.0
+        try:
+            start = float(raw_start) / start_divisor
+            end = float(raw_end) / end_divisor if raw_end is not None else start
+        except (TypeError, ValueError):
+            continue
+        text = " ".join(html.unescape(str(item.get("text", ""))).split())
+        if len(text) > 2000:
+            text = text[:2000].rstrip()
+        if not text or not math.isfinite(start) or not math.isfinite(end):
+            continue
+        start = max(0.0, start)
+        end = max(start, end)
+        if end <= start:
+            end = start + 1.0
+        key = (round(start, 3), round(end, 3), text.casefold())
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({"start": round(start, 3), "end": round(end, 3), "text": text})
+
+    cleaned.sort(key=lambda segment: (segment["start"], segment["end"]))
+    return cleaned[:MAX_FALLBACK_SEGMENTS]
+
+
+def _make_timedtext_segment(
+    segments: list[TranscriptSegment], start: Any, end: Any, text: Any
+) -> None:
+    cleaned_text = " ".join(html.unescape(str(text or "")).split())
+    if not cleaned_text:
+        return
+    try:
+        start_value = float(start)
+        end_value = float(end)
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(start_value) or not math.isfinite(end_value):
+        return
+    start_value = max(0.0, start_value)
+    end_value = max(start_value, end_value)
+    if end_value <= start_value:
+        end_value = start_value + 1.0
+    segments.append(
+        {
+            "start": round(start_value, 3),
+            "end": round(end_value, 3),
+            "text": cleaned_text,
+        }
+    )
+
+
+def _timedtext_rows_to_segments(
+    rows: Sequence[tuple[float, float | None, str]],
+) -> list[TranscriptSegment]:
+    segments: list[TranscriptSegment] = []
+    for index, (start, end, text) in enumerate(rows):
+        if end is None or end <= start:
+            next_start = rows[index + 1][0] if index + 1 < len(rows) else None
+            end = next_start if next_start is not None and next_start > start else start + 2.0
+        _make_timedtext_segment(segments, start, end, text)
+    segments.sort(key=lambda segment: (segment["start"], segment["end"]))
+    return segments
+
+
+def _timedtext_seconds(value: Any) -> float:
+    """Convert a timedtext timestamp/duration to seconds.
+
+    SRV3-style integer values are milliseconds; values written with a decimal
+    point (srv1-style) are already seconds.
+    """
+
+    if value is None:
+        return 0.0
+    raw = str(value).strip()
+    try:
+        number = float(raw)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    return number if "." in raw else number / 1000.0
+
+
+def _parse_timedtext_json3(body: str) -> list[TranscriptSegment]:
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise TranscriptUnavailableError("YouTube timedtext JSON could not be parsed.") from exc
+    events = data.get("events") if isinstance(data, dict) else None
+    if not isinstance(events, list):
+        return []
+
+    rows: list[tuple[float, float | None, str]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        segs = event.get("segs")
+        if not isinstance(segs, list):
+            continue
+        text = "".join(
+            str(seg.get("utf8") or seg.get("text") or "") for seg in segs if isinstance(seg, dict)
+        )
+        text = " ".join(html.unescape(text).split())
+        if not text:
+            continue
+        start_ms = event.get("tStartMs", event.get("tStart", 0))
+        duration_ms = event.get("dDurationMs", event.get("dDuration", 0))
+        try:
+            start = float(start_ms) / 1000.0
+            duration = float(duration_ms) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(start):
+            continue
+        end = start + duration if math.isfinite(duration) and duration > 0 else None
+        rows.append((max(0.0, start), end, text))
+    return _timedtext_rows_to_segments(rows)
+
+
+def _parse_timedtext_xml(body: str) -> list[TranscriptSegment]:
+    try:
+        root = ET.fromstring(body.encode("utf-8"))
+    except (ET.ParseError, ValueError) as exc:
+        raise TranscriptUnavailableError("YouTube timedtext XML could not be parsed.") from exc
+
+    rows: list[tuple[float, float | None, str]] = []
+    for element in root.iter():
+        local_name = str(element.tag).rsplit("}", 1)[-1].lower()
+        if local_name not in {"p", "text"}:
+            continue
+        text = " ".join(html.unescape("".join(element.itertext())).split())
+        if not text:
+            continue
+        start = _timedtext_seconds(element.get("t", element.get("start", "0")))
+        duration = _timedtext_seconds(element.get("d", element.get("dur")))
+        end = start + duration if duration > 0 else None
+        rows.append((start, end, text))
+    return _timedtext_rows_to_segments(rows)
+
+
+def _track_language(track: dict[str, Any]) -> str:
+    return str(track.get("languageCode") or track.get("lang_code") or track.get("lang") or "").lower()
+
+
+def _track_kind(track: dict[str, Any]) -> str:
+    kind = str(track.get("kind") or "").lower()
+    if kind:
+        return kind
+    name = str(track.get("name") or "").lower()
+    return "asr" if "auto" in name else ""
+
+
+def _track_base_url(track: dict[str, Any]) -> str:
+    return str(track.get("baseUrl") or track.get("base_url") or track.get("url") or "")
+
+
+def _choose_caption_track(tracks: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    candidates = [track for track in tracks if isinstance(track, dict)]
+    if not candidates:
+        return None
+
+    def score(track: dict[str, Any]) -> int:
+        language = _track_language(track)
+        value = 0
+        if language == "en":
+            value = 100
+        elif language.startswith("en-") or language.startswith("en_"):
+            value = 92
+        elif language == "hi":
+            value = 70
+        elif language.startswith("hi-") or language.startswith("hi_"):
+            value = 62
+        if _track_kind(track) != "asr":
+            value += 10
+        if _track_base_url(track):
+            value += 1
+        return value
+
+    return max(candidates, key=score)
+
+
+def _http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 8_000_000) -> str:
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _YOUTUBE_USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://www.youtube.com/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(max_bytes + 1)
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+        raise TranscriptUnavailableError(
+            f"HTTP fetch failed: {_clean_error(exc, 180)}"
+        ) from exc
+    if len(raw) > max_bytes:
+        raw = raw[:max_bytes]
+    return raw.decode("utf-8", "ignore")
+
+
+def _fetch_innertube_caption_tracks(video_id: str) -> list[dict[str, Any]]:
+    """Fetch caption tracks via YouTube's Innertube player API (ANDROID client).
+
+    The WEB watch-page tracks are currently served with ``exp=xpe``
+    (PoToken-required) signatures that return empty bodies when fetched
+    directly. The ANDROID Innertube context used by youtube-transcript-api
+    returns usable signed tracks; this mirrors that proven path with stdlib
+    HTTP only.
+    """
+    page = _http_get_text(
+        f"https://www.youtube.com/watch?v={video_id}&hl=en", timeout=15.0, max_bytes=8_000_000
+    )
+    match = re.search(r'"INNERTUBE_API_KEY":\s*"([A-Za-z0-9_-]+)"', page)
+    if not match:
+        raise TranscriptUnavailableError("YouTube Innertube API key was not found.")
+    api_key = match.group(1)
+    payload = json.dumps(
+        {
+            "context": {"client": {"clientName": "ANDROID", "clientVersion": "20.10.38"}},
+            "videoId": video_id,
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        f"https://www.youtube.com/youtubei/v1/player?key={api_key}",
+        data=payload,
+        method="POST",
+        headers={
+            "User-Agent": _YOUTUBE_USER_AGENT,
+            "Content-Type": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": f"https://www.youtube.com/watch?v={video_id}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20.0) as response:
+            raw = response.read(8_000_001)
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+        raise TranscriptUnavailableError(
+            f"Innertube player request failed: {_clean_error(exc, 180)}"
+        ) from exc
+    try:
+        data = json.loads(raw.decode("utf-8", "ignore"))
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise TranscriptUnavailableError("Innertube player response was not valid JSON.") from exc
+    if not isinstance(data, dict):
+        return []
+    captions = data.get("captions")
+    if not isinstance(captions, dict):
+        return []
+    renderer = captions.get("playerCaptionsTracklistRenderer")
+    if not isinstance(renderer, dict):
+        return []
+    tracks = renderer.get("captionTracks")
+    if not isinstance(tracks, list):
+        return []
+    return [track for track in tracks if isinstance(track, dict)]
+
+
+def _timedtext_url_variants(video_id: str, track: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    def add(url: str) -> None:
+        if url and url not in urls:
+            urls.append(url)
+    add(_caption_track_url(video_id, track))
+    base_url = _track_base_url(track)
+    if base_url:
+        if "fmt=srv3" in base_url:
+            add(base_url.replace("fmt=srv3", "fmt=json3"))
+        elif re.search(r"[?&]fmt=", base_url):
+            add(re.sub(r"([?&]fmt=)[^&]+", r"\1json3", base_url, count=1))
+        else:
+            add(base_url + ("&" if "?" in base_url else "?") + "fmt=json3")
+    return urls
+
+
+def _fetch_player_caption_tracks(video_id: str) -> list[dict[str, Any]]:
+    body = _http_get_text(
+        f"https://www.youtube.com/watch?v={video_id}&hl=en", timeout=15.0, max_bytes=8_000_000
+    )
+    marker = body.find("ytInitialPlayerResponse")
+    if marker == -1:
+        raise TranscriptUnavailableError("YouTube player response was not found in the watch page.")
+    start = body.find("{", marker)
+    if start == -1:
+        raise TranscriptUnavailableError("YouTube player response JSON was not found.")
+    try:
+        data, _end = json.JSONDecoder().raw_decode(body[start:])
+    except json.JSONDecodeError as exc:
+        raise TranscriptUnavailableError("YouTube player response JSON could not be parsed.") from exc
+    if not isinstance(data, dict):
+        return []
+    captions = data.get("captions")
+    if not isinstance(captions, dict):
+        return []
+    renderer = captions.get("playerCaptionsTracklistRenderer")
+    if not isinstance(renderer, dict):
+        return []
+    tracks = renderer.get("captionTracks")
+    if not isinstance(tracks, list):
+        return []
+    return [track for track in tracks if isinstance(track, dict)]
+
+
+def _fetch_timedtext_track_list(video_id: str) -> list[dict[str, Any]]:
+    query = urlencode({"v": video_id, "type": "list", "hl": "en"})
+    body = _http_get_text(
+        f"https://www.youtube.com/api/timedtext?{query}", timeout=15.0, max_bytes=2_000_000
+    )
+    if not body.strip():
+        return []
+    try:
+        root = ET.fromstring(body.encode("utf-8"))
+    except (ET.ParseError, ValueError):
+        return []
+    tracks: list[dict[str, Any]] = []
+    for element in root.iter():
+        if str(element.tag).rsplit("}", 1)[-1].lower() != "track":
+            continue
+        attrs = dict(element.attrib)
+        tracks.append(
+            {
+                "id": attrs.get("id", ""),
+                "name": attrs.get("name", ""),
+                "languageCode": attrs.get("lang_code") or attrs.get("lang") or "",
+                "lang_code": attrs.get("lang_code") or attrs.get("lang") or "",
+                "kind": attrs.get("kind", ""),
+            }
+        )
+    return tracks
+
+
+def _caption_track_url(video_id: str, track: dict[str, Any]) -> str:
+    base_url = _track_base_url(track)
+    if base_url:
+        # Preserve the signed URL exactly; only append fmt when it is absent.
+        if re.search(r"[?&]fmt=", base_url):
+            return base_url
+        return base_url + ("&" if "?" in base_url else "?") + "fmt=json3"
+    params: dict[str, str] = {
+        "v": video_id,
+        "lang": _track_language(track) or "en",
+        "fmt": "json3",
+    }
+    name = str(track.get("name") or "")
+    if name:
+        params["name"] = name
+    kind = _track_kind(track)
+    if kind:
+        params["kind"] = kind
+    return "https://www.youtube.com/api/timedtext?" + urlencode(params)
+
+
+def _fetch_youtube_timedtext(video_id: str) -> list[TranscriptSegment]:
+    """Fetch a signed YouTube timedtext track (player response or track list).
+
+    This mirrors live-fact-checker's ``GET_FULL_TRANSCRIPT`` approach:
+    use the freshest available caption track list, never rewrite the signed
+    ``baseUrl`` (only append ``fmt=json3`` when missing), and parse JSON3 or
+    XML segments with millisecond timings.
+    """
+
+    attempts: list[str] = []
+    sources = (
+        ("innertube player", _fetch_innertube_caption_tracks),
+        ("player response", _fetch_player_caption_tracks),
+        ("timedtext list", _fetch_timedtext_track_list),
+    )
+    for source_name, getter in sources:
+        try:
+            tracks = getter(video_id)
+            track = _choose_caption_track(tracks)
+        except TranscriptUnavailableError as exc:
+            attempts.append(f"{source_name}: {exc}")
+            continue
+        except Exception as exc:  # Defensive: track getters should already wrap errors.
+            attempts.append(f"{source_name}: {_clean_error(exc, 160)}")
+            continue
+        if track is None:
+            attempts.append(f"{source_name}: no caption tracks")
+            continue
+
+        source_attempts: list[str] = []
+        for track_url in _timedtext_url_variants(video_id, track):
+            try:
+                body = _http_get_text(track_url, timeout=20.0, max_bytes=10_000_000)
+            except TranscriptUnavailableError as exc:
+                source_attempts.append(str(exc))
+                continue
+            trimmed = body.lstrip()
+            if len(trimmed) < 2:
+                source_attempts.append("empty timedtext response")
+                continue
+            try:
+                segments = (
+                    _parse_timedtext_json3(body)
+                    if trimmed[0] == "{"
+                    else _parse_timedtext_xml(body)
+                    if trimmed[0] == "<"
+                    else []
+                )
+            except TranscriptUnavailableError as exc:
+                source_attempts.append(str(exc))
+                continue
+            if segments:
+                return segments
+            source_attempts.append("timedtext contained no segments")
+        attempts.append(f"{source_name}: {'; '.join(source_attempts) or 'no segments'}")
+
+    details = "; ".join(attempts) if attempts else "no caption tracks found"
+    raise TranscriptUnavailableError(f"YouTube timedtext fallback failed ({details}).")
+
+
+def _friendly_youtube_error(exc: Exception) -> str:
+    name = type(exc).__name__
+    if name == "TranscriptsDisabled":
+        return "Captions are disabled for this YouTube video."
+    if name == "NoTranscriptFound":
+        return "No English or Hindi captions were found for this YouTube video."
+    if name == "VideoUnavailable":
+        return "This YouTube video is unavailable."
+    if name in {"IpBlocked", "RequestBlocked"}:
+        return "YouTube blocked the caption request from this network."
+    cleaned = _clean_error(exc, 220)
+    return f"YouTube caption fetch failed: {cleaned}" if cleaned else "YouTube caption fetch failed."
+
+
+def _transcribe_media_url(url: str) -> list[TranscriptSegment]:
+    """Download low-bitrate audio with yt-dlp and transcribe it with faster-whisper."""
+
+    with tempfile.TemporaryDirectory(prefix="doomfilter_audio_") as tmp_dir:
+        audio_path = _download_audio(url, tmp_dir)
+        try:
+            segments = _transcribe_audio(audio_path)
+        finally:
+            # yt-dlp usually leaves one audio file; remove it before the directory
+            # itself is cleaned up by TemporaryDirectory even if transcription fails.
+            try:
+                Path(audio_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if not segments:
+            raise TranscriptUnavailableError("Transcription finished, but no speech was detected in the audio.")
+        return segments
+
+
+def _download_audio(url: str, tmp_dir: str) -> str:
+    options: dict[str, Any] = {
+        # Prefer the smallest audio-only m4a/mp3 stream; fall back to any low-bitrate audio.
+        "format": "worstaudio[ext=m4a]/worstaudio[ext=mp3]/worstaudio/bestaudio",
+        "outtmpl": os.path.join(tmp_dir, "audio.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "retries": 2,
+        "fragment_retries": 2,
+        "socket_timeout": 30,
+        "restrictfilenames": True,
+        "overwrites": True,
+    }
+
+    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_path:
+        cookie_file = Path(cookies_path).expanduser()
+        if not cookie_file.is_file():
+            raise TranscriptUnavailableError(
+                "YTDLP_COOKIES_FILE points to a file that does not exist. Check backend/.env."
+            )
+        options["cookiefile"] = str(cookie_file)
+
+    try:
+        with YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Exception as exc:
+        cleaned = _clean_error(exc, 600)
+        logger.warning("yt-dlp failed for %s: %s", url, cleaned)
+        lowered = cleaned.lower()
+        if any(term in lowered for term in ("login", "log in", "sign in", "cookies", "authentication", "private")):
+            hint = (
+                "This post needs a logged-in session. Export browser cookies to a Netscape "
+                "cookie file and set YTDLP_COOKIES_FILE in backend/.env, or try a public video."
+            )
+        elif "unsupported url" in lowered:
+            hint = "yt-dlp does not support that link."
+        elif any(term in lowered for term in ("video unavailable", "not available", "has been removed", "no video")):
+            hint = "The video is unavailable, removed, or blocked in this region."
+        elif "ffmpeg" in lowered:
+            hint = "yt-dlp needs ffmpeg for this link. Install ffmpeg and try again."
+        else:
+            detail = _clean_error(exc, 240)
+            hint = f"Audio download failed: {detail}" if detail else "Audio download failed."
+        raise TranscriptUnavailableError(hint) from exc
+
+    audio_path = _locate_downloaded_audio(tmp_dir, info)
+    if not audio_path:
+        raise TranscriptUnavailableError("yt-dlp finished without producing an audio file.")
+    return audio_path
+
+
+def _locate_downloaded_audio(tmp_dir: str, info: Any) -> str | None:
+    """Find the actual downloaded audio file regardless of yt-dlp's chosen extension."""
+
+    for candidate in _iter_download_paths(info):
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if not path.is_absolute():
+            path = Path(tmp_dir) / path
+        if path.is_file() and path.stat().st_size > 0:
+            return str(path)
+
+    # Some extractors do not populate requested_downloads consistently; scan instead.
+    ignored_suffixes = {".part", ".ytdl", ".temp", ".json", ".txt", ".jpg", ".jpeg", ".png", ".webp"}
+    files = [
+        path
+        for path in Path(tmp_dir).rglob("*")
+        if path.is_file() and path.suffix.lower() not in ignored_suffixes and not path.name.endswith(".part")
+    ]
+    if not files:
+        return None
+    files.sort(key=lambda path: path.stat().st_size, reverse=True)
+    return str(files[0])
+
+
+def _iter_download_paths(info: Any) -> Iterator[str | None]:
+    if not isinstance(info, dict):
+        return
+    for download in info.get("requested_downloads") or []:
+        if isinstance(download, dict):
+            yield download.get("filepath")
+            yield download.get("_filename")
+            yield download.get("filename")
+    yield info.get("filepath")
+    yield info.get("_filename")
+    entries = info.get("entries")
+    if entries:
+        for entry in entries:
+            yield from _iter_download_paths(entry)
+
+
+def _transcribe_audio(audio_path: str) -> list[TranscriptSegment]:
+    try:
+        size = Path(audio_path).stat().st_size
+    except OSError as exc:
+        raise TranscriptUnavailableError("The downloaded audio file could not be read.") from exc
+    if size <= 0:
+        raise TranscriptUnavailableError("The downloaded audio file is empty.")
+
+    # Serialise Whisper work: the base int8 model is CPU-heavy and one cached
+    # instance is shared across FastAPI's worker threads.
+    with _WHISPER_LOCK:
+        model = _get_whisper_model_locked()
+        try:
+            segment_iter, _info = model.transcribe(audio_path, vad_filter=True)
+            result: list[TranscriptSegment] = []
+            for segment in segment_iter:
+                text = " ".join(str(getattr(segment, "text", "")).split())
+                if not text:
+                    continue
+                start = float(segment.start)
+                end = float(segment.end)
+                if not math.isfinite(start) or not math.isfinite(end):
+                    continue
+                if end < start:
+                    start, end = end, start
+                result.append(
+                    {
+                        "start": round(max(0.0, start), 3),
+                        "end": round(max(0.0, end), 3),
+                        "text": text,
+                    }
+                )
+        except TranscriptUnavailableError:
+            raise
+        except Exception as exc:
+            cleaned = _clean_error(exc, 260)
+            raise TranscriptUnavailableError(
+                f"Audio transcription failed: {cleaned}" if cleaned else "Audio transcription failed."
+            ) from exc
+
+    result.sort(key=lambda segment: segment["start"])
+    return result
+
+
+def _get_whisper_model_locked() -> Any:
+    """Load the cached faster-whisper model. Caller must hold ``_WHISPER_LOCK``."""
+
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is not None:
+        return _WHISPER_MODEL
+
+    try:
+        from faster_whisper import WhisperModel
+    except Exception as exc:
+        raise TranscriptUnavailableError(
+            "faster-whisper is not available. Install backend requirements and retry."
+        ) from exc
+
+    model_name = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+    try:
+        _WHISPER_MODEL = WhisperModel(model_name, device="cpu", compute_type="int8")
+    except Exception as exc:
+        cleaned = _clean_error(exc, 220)
+        raise TranscriptUnavailableError(
+            f"Could not load the faster-whisper '{model_name}' model: {cleaned}"
+        ) from exc
+    return _WHISPER_MODEL
+
+
+def _clean_error(value: Any, limit: int = 300) -> str:
+    text = _ANSI_RE.sub("", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^ERROR:\s*", "", text, flags=re.IGNORECASE)
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text

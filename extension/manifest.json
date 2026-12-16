@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "DoomFilter — Instant Video Fact-Checker",
+  "short_name": "DoomFilter",
+  "version": "1.0.0",
+  "description": "Instant timestamped fact checks for YouTube, X, and Instagram — with an auto-pausing overlay and voice readout.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "DoomFilter — Scan this video",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "doomfilter@doomfilter.local",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://music.youtube.com/*",
+        "https://www.x.com/*",
+        "https://x.com/*",
+        "https://mobile.x.com/*",
+        "https://www.twitter.com/*",
+        "https://twitter.com/*",
+        "https://mobile.twitter.com/*",
+        "https://www.instagram.com/*",
+        "https://instagram.com/*",
+        "https://m.instagram.com/*"
+      ],
+      "js": [
+        "assets/stickers.js",
+        "content.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

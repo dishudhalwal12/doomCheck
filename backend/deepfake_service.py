@@ -1,0 +1,1260 @@
+"""Multimodal deepfake & lip-sync forensics (DoomFilter V2).
+
+Claim-Guided Adaptive Sampling: instead of scanning a whole long video, the
+service inspects one targeted 4-second window — the 4s ending at the first
+flagged fact-check trigger, or [5s, 9s] when no claim was flagged. Only that
+short clip is downloaded (yt-dlp ranged download, <=480p) and analyzed on CPU:
+
+1. Spatial ViT deepfake classifier on face crops (local `transformers`, or the
+   Hugging Face Inference API when `HF_TOKEN` is set).
+2. Frequency-domain FFT high-energy ratio on 128x128 grayscale face crops
+   (GAN/diffusion upsampling grid artifacts).
+3. Audio-visual lip-sync: MediaPipe FaceLandmarker mouth aspect ratio (MAR)
+   vs. frame-aligned RMS speech energy (Pearson correlation + lag).
+
+Heavy dependencies (cv2/numpy/scipy/torch/mediapipe) are imported lazily so
+`GET /demo-timeline`, the fact-check pipeline, and unit tests stay light when
+optional V2 dependencies are not installed. Every public entry point fails
+soft: missing deps/models/faces degrade the relevant signal to ``None``
+(UNKNOWN) instead of breaking `/analyze`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_VIT_MODEL = "prithivMLmods/Deep-Fake-Detector-v2-Model"
+DEFAULT_VIT_FALLBACK_MODEL = "Wvolf/ViT_Deepfake_Detection"
+DEFAULT_DETECTION_THRESHOLD = 0.5
+DEFAULT_WINDOW_SEC = 4.0
+DEFAULT_NO_CLAIM_WINDOW = (5.0, 9.0)
+DEFAULT_FRAMES = 8
+TARGET_FACE_SIZE = 128
+
+_YOUTUBE_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel MacOS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+_FACELANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+    "face_landmarker/float16/1/face_landmarker.task"
+)
+
+_VIT_LOCK = threading.Lock()
+_VIT_PIPELINES: dict[str, Any] = {}
+_VIT_FAILED_MODELS: set[str] = set()
+_FACE_CASCADE: Any | None = None
+_FACE_CASCADE_TRIED = False
+_YUNET_DETECTORS: dict[str, Any] = {}
+
+# MediaPipe FaceMesh inner-lip indices (468-topology, also present in 478 output).
+_MOUTH_LEFT = 61
+_MOUTH_RIGHT = 291
+_MOUTH_TOP = 13
+_MOUTH_BOTTOM = 14
+
+
+# ---------------------------------------------------------------------------
+# Config helpers
+# ---------------------------------------------------------------------------
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, raw, default)
+        return float(default)
+    return value if math.isfinite(value) else float(default)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return int(default)
+    try:
+        return int(float(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; using %s", name, raw, default)
+        return int(default)
+
+
+def deepfake_enabled() -> bool:
+    raw = os.getenv("DEEPFAKE_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", ""}
+
+
+def get_window_seconds() -> float:
+    return max(2.0, min(10.0, _env_float("DEEPFAKE_WINDOW_SEC", DEFAULT_WINDOW_SEC)))
+
+
+def get_frame_count() -> int:
+    return max(4, min(16, _env_int("DEEPFAKE_FRAMES", DEFAULT_FRAMES)))
+
+
+def get_target_height() -> int:
+    return max(144, min(720, _env_int("DEEPFAKE_TARGET_HEIGHT", 480)))
+
+
+def get_detection_threshold() -> float:
+    return max(0.0, min(1.0, _env_float("DEEPFAKE_THRESHOLD", DEFAULT_DETECTION_THRESHOLD)))
+
+
+def get_lip_rms_threshold() -> float:
+    return max(0.0, min(0.5, _env_float("DEEPFAKE_LIP_RMS_THRESHOLD", 0.02)))
+
+
+def get_vit_models() -> list[str]:
+    primary = os.getenv("DEEPFAKE_VIT_MODEL", DEFAULT_VIT_MODEL).strip() or DEFAULT_VIT_MODEL
+    fallback = (
+        os.getenv("DEEPFAKE_FALLBACK_MODEL", DEFAULT_VIT_FALLBACK_MODEL).strip()
+        or DEFAULT_VIT_FALLBACK_MODEL
+    )
+    return [primary] if primary == fallback else [primary, fallback]
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+# ---------------------------------------------------------------------------
+# Sampling window selection
+# ---------------------------------------------------------------------------
+
+def choose_sampling_window(
+    triggers: Sequence[dict[str, Any]] | None = None,
+    window_sec: float | None = None,
+) -> list[float]:
+    """Pick the 4s window to inspect: ending at the first flagged trigger.
+
+    Falls back to [5s, 9s] (scaled by the configured window length) when no
+    usable trigger timestamp exists.
+    """
+    duration = get_window_seconds() if window_sec is None else max(0.5, float(window_sec))
+    target: float | None = None
+    for trigger in triggers or []:
+        if not isinstance(trigger, dict):
+            continue
+        try:
+            value = float(trigger.get("trigger_sec"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value >= 0:
+            target = value if target is None else min(target, value)
+    if target is None:
+        start = DEFAULT_NO_CLAIM_WINDOW[0]
+        return [round(start, 3), round(start + duration, 3)]
+    start = max(0.0, target - duration)
+    return [round(start, 3), round(start + duration, 3)]
+
+
+def _base_analysis(
+    status: str,
+    verdict: str,
+    window: Sequence[float],
+    *,
+    score: float = 0.0,
+    visual: float | None = None,
+    fft: float | None = None,
+    corr: float | None = None,
+    lip_status: str = "UNKNOWN",
+    lag_ms: float | None = None,
+    frames: int = 0,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "verdict": verdict,
+        "deepfake_score": round(_clamp01(score), 4),
+        "visual_vit_prob": round(_clamp01(visual), 4) if visual is not None else None,
+        "fft_artifact_score": round(_clamp01(fft), 4) if fft is not None else None,
+        "lip_sync_correlation": round(max(-1.0, min(1.0, float(corr))), 4) if corr is not None else None,
+        "lip_sync_status": lip_status,
+        "lip_sync_lag_ms": round(float(lag_ms), 1) if lag_ms is not None and math.isfinite(float(lag_ms)) else None,
+        "sampled_window_sec": [round(float(window[0]), 3), round(float(window[1]), 3)],
+        "frames_analyzed": int(frames),
+    }
+
+
+def skipped_analysis(
+    triggers: Sequence[dict[str, Any]] | None = None,
+    window_sec: float | None = None,
+) -> dict[str, Any]:
+    """Analysis placeholder used when forensics are disabled/not yet run."""
+    return _base_analysis("SKIPPED", "UNKNOWN", choose_sampling_window(triggers, window_sec))
+
+
+def failed_analysis(
+    window: Sequence[float],
+    triggers: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return _base_analysis("FAILED", "UNKNOWN", window)
+
+
+# ---------------------------------------------------------------------------
+# Signal 2 - FFT spectral artifact score (pure numpy, unit-testable)
+# ---------------------------------------------------------------------------
+
+def compute_fft_artifact_score(face_gray: Any) -> float:
+    """High-frequency energy ratio of a grayscale face crop, mapped to 0..1.
+
+    GAN/diffusion upsampling leaves periodic grid energy at high spatial
+    frequencies. We FFT the (Hann-windowed) 128x128 crop and measure the
+    fraction of spectral energy outside 35% of the normalized radius, then
+    linearly map the natural-face band (~0.06) to synthetic-heavy band (~0.34).
+    """
+    import numpy as np
+
+    arr = np.asarray(face_gray)
+    if arr.size == 0:
+        return 0.0
+    if arr.ndim == 3:
+        arr = arr.mean(axis=2)
+    arr = arr.astype(np.float32)
+    if arr.shape != (TARGET_FACE_SIZE, TARGET_FACE_SIZE):
+        # Nearest-neighbour resize without cv2 to keep this pure-numpy path.
+        rows = (np.linspace(0, arr.shape[0] - 1, TARGET_FACE_SIZE)).astype(int)
+        cols = (np.linspace(0, arr.shape[1] - 1, TARGET_FACE_SIZE)).astype(int)
+        arr = arr[np.ix_(rows, cols)]
+    arr = arr - float(arr.mean())
+    window_1d = np.hanning(TARGET_FACE_SIZE).astype(np.float32)
+    window = np.outer(window_1d, window_1d)
+    spectrum = np.fft.fftshift(np.fft.fft2(arr * window))
+    power = (spectrum.real ** 2 + spectrum.imag ** 2).astype(np.float64)
+    total = float(power.sum())
+    if total <= 0 or not math.isfinite(total):
+        return 0.0
+    yy, xx = np.indices((TARGET_FACE_SIZE, TARGET_FACE_SIZE), dtype=np.float64)
+    center = (TARGET_FACE_SIZE - 1) / 2.0
+    dist = np.sqrt((yy - center) ** 2 + (xx - center) ** 2) / (center * math.sqrt(2.0))
+    ratio = float(power[dist > 0.35].sum()) / total
+    return _clamp01((ratio - 0.06) / 0.28)
+
+
+# ---------------------------------------------------------------------------
+# Signal 3 helpers - MAR, Pearson correlation, lag (pure, unit-testable)
+# ---------------------------------------------------------------------------
+
+def compute_mouth_aspect_ratio(
+    landmarks: Sequence[Any], width: float, height: float
+) -> float | None:
+    """Mouth Aspect Ratio from normalized landmarks: |13-14| / |61-291|."""
+    needed = (_MOUTH_LEFT, _MOUTH_RIGHT, _MOUTH_TOP, _MOUTH_BOTTOM)
+    if landmarks is None or len(landmarks) <= max(needed):
+        return None
+
+    def point(index: int) -> tuple[float, float] | None:
+        item = landmarks[index]
+        try:
+            if isinstance(item, dict):
+                x, y = float(item.get("x", 0.0)), float(item.get("y", 0.0))
+            else:
+                x, y = float(item.x), float(item.y)  # MediaPipe NormalizedLandmark
+        except (AttributeError, TypeError, ValueError):
+            try:
+                x, y = float(item[0]), float(item[1])
+            except Exception:
+                return None
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        return (x * float(width), y * float(height))
+
+    left = point(_MOUTH_LEFT)
+    right = point(_MOUTH_RIGHT)
+    top = point(_MOUTH_TOP)
+    bottom = point(_MOUTH_BOTTOM)
+    if None in (left, right, top, bottom):
+        return None
+    assert left and right and top and bottom
+    width_px = math.hypot(left[0] - right[0], left[1] - right[1])
+    height_px = math.hypot(top[0] - bottom[0], top[1] - bottom[1])
+    if width_px <= 1e-9:
+        return None
+    return height_px / width_px
+
+
+def _pearson_correlation(a: Sequence[float], b: Sequence[float]) -> float | None:
+    import numpy as np
+
+    left = np.asarray(a, dtype=np.float64)
+    right = np.asarray(b, dtype=np.float64)
+    if left.size < 3 or left.size != right.size:
+        return None
+    if float(np.std(left)) <= 1e-12 or float(np.std(right)) <= 1e-12:
+        return None
+    try:
+        from scipy.stats import pearsonr
+
+        value, _pvalue = pearsonr(left, right)
+        result = float(value)
+    except Exception:
+        matrix = np.corrcoef(left, right)
+        result = float(matrix[0, 1]) if matrix.shape == (2, 2) else float("nan")
+    if not math.isfinite(result):
+        return None
+    return max(-1.0, min(1.0, result))
+
+
+def _cross_correlation_lag_ms(
+    lip_signal: Sequence[float],
+    energy: Sequence[float],
+    sample_times_sec: Sequence[float],
+) -> float | None:
+    import numpy as np
+
+    lip = np.asarray(lip_signal, dtype=np.float64)
+    power = np.asarray(energy, dtype=np.float64)
+    if lip.size < 3 or lip.size != power.size:
+        return None
+    if float(np.std(lip)) <= 1e-12 or float(np.std(power)) <= 1e-12:
+        return None
+    lip_demeaned = lip - float(lip.mean())
+    power_demeaned = power - float(power.mean())
+    correlation = np.correlate(lip_demeaned, power_demeaned, mode="full")
+    lag_samples = int(np.argmax(correlation)) - (lip.size - 1)
+    times = [float(t) for t in sample_times_sec]
+    diffs = [times[i + 1] - times[i] for i in range(len(times) - 1) if times[i + 1] > times[i]]
+    interval = float(np.median(diffs)) if diffs else 0.25
+    return float(lag_samples) * interval * 1000.0
+
+
+def _lip_sync_metrics(
+    mar_values: Sequence[float],
+    energy_values: Sequence[float],
+    sample_times_sec: Sequence[float],
+    speech_active: bool,
+) -> tuple[float | None, float | None, str]:
+    """Return (correlation, lag_ms, lip_sync_status) for aligned series."""
+    if len(mar_values) < 3 or len(mar_values) != len(energy_values):
+        return None, None, "UNKNOWN"
+    corr = _pearson_correlation(mar_values, energy_values)
+    lag_ms = _cross_correlation_lag_ms(mar_values, energy_values, sample_times_sec)
+    if corr is None:
+        return None, lag_ms, "UNKNOWN"
+    if not speech_active:
+        return corr, lag_ms, "NO_SPEECH"
+    if corr < 0.25 or (lag_ms is not None and abs(lag_ms) > 180.0):
+        return corr, lag_ms, "LIP_SYNC_MISMATCH"
+    return corr, lag_ms, "SYNCED"
+
+
+# ---------------------------------------------------------------------------
+# Late fusion
+# ---------------------------------------------------------------------------
+
+def fuse_deepfake_scores(
+    visual_prob: float | None,
+    fft_score: float | None,
+    lip_correlation: float | None,
+    lip_status: str,
+    frames_with_face: int,
+) -> tuple[str, float]:
+    """Combine ViT / FFT / lip-sync risk into (verdict, deepfake_score)."""
+    if frames_with_face <= 0:
+        return "NO_FACE_DETECTED", 0.0
+
+    components: list[tuple[float, float]] = []
+    if visual_prob is not None and math.isfinite(float(visual_prob)):
+        components.append((0.65, _clamp01(float(visual_prob))))
+    if fft_score is not None and math.isfinite(float(fft_score)):
+        components.append((0.25, _clamp01(float(fft_score))))
+
+    lip_risk: float | None = None
+    if lip_status == "LIP_SYNC_MISMATCH":
+        lip_risk = 1.0
+    elif lip_status == "SYNCED":
+        lip_risk = 0.0
+    elif lip_correlation is not None and math.isfinite(float(lip_correlation)):
+        lip_risk = _clamp01((0.6 - float(lip_correlation)) / 0.6)
+    if lip_risk is not None:
+        components.append((0.10, lip_risk))
+
+    if not components:
+        return "UNKNOWN", 0.0
+    total_weight = sum(weight for weight, _value in components)
+    score = _clamp01(sum(weight * value for weight, value in components) / total_weight)
+
+    visual_strong = visual_prob is not None and float(visual_prob) >= 0.80
+    if score >= 0.65 or visual_strong:
+        return "DEEPFAKE_DETECTED", score
+    if score >= 0.45 or lip_status == "LIP_SYNC_MISMATCH":
+        return "SUSPICIOUS_MANIPULATION", score
+    return "AUTHENTIC", score
+
+
+def build_deepfake_trigger(
+    analysis: dict[str, Any], existing_trigger_count: int
+) -> dict[str, Any] | None:
+    """Build the high-priority overlay trigger for a deepfake/lip-sync hit."""
+    verdict = str(analysis.get("verdict") or "")
+    lip_status = str(analysis.get("lip_sync_status") or "")
+    is_deepfake = verdict == "DEEPFAKE_DETECTED"
+    is_lip_mismatch = lip_status == "LIP_SYNC_MISMATCH"
+    if not is_deepfake and not is_lip_mismatch:
+        return None
+
+    window = analysis.get("sampled_window_sec") or choose_sampling_window()
+    try:
+        trigger_sec = float(window[1])
+    except (TypeError, ValueError, IndexError):
+        trigger_sec = 9.0
+    score = analysis.get("deepfake_score")
+    visual = analysis.get("visual_vit_prob")
+    fft = analysis.get("fft_artifact_score")
+    corr = analysis.get("lip_sync_correlation")
+    lag = analysis.get("lip_sync_lag_ms")
+
+    def fmt(value: Any, digits: int = 2) -> str:
+        return f"{float(value):.{digits}f}" if value is not None else "n/a"
+
+    if is_deepfake:
+        headline = "Deepfake Detected"
+        sticker = "HULK_NO_CAP"
+        trigger_verdict = "FALSE"
+        claim = "Synthetic face artifacts detected in this clip."
+        voice_script = (
+            "Hold up! Visual and lip-sync forensics detected synthetic face "
+            "artifacts in this clip."
+        )
+    else:
+        headline = "Lip-Sync Mismatch"
+        sticker = "TONY_DONT_LIE"
+        trigger_verdict = "MISLEADING"
+        claim = "Speech and lip movement are out of sync in this clip."
+        voice_script = (
+            "Hold up! Lip-sync forensics detected speech that does not match "
+            "the speaker's mouth movement in this clip."
+        )
+
+    explanation = (
+        f"Forensics sampled {float(window[0]):.1f}-{float(window[1]):.1f}s: "
+        f"deepfake score {fmt(score)}, ViT {fmt(visual)}, FFT {fmt(fft)}, "
+        f"lip-sync {lip_status} (corr {fmt(corr)}, lag {fmt(lag, 0)}ms)."
+    )
+    return {
+        "id": f"claim_{int(existing_trigger_count) + 1}",
+        "trigger_sec": round(trigger_sec, 3),
+        "verdict": trigger_verdict,
+        "sticker": sticker,
+        "headline": headline,
+        "claim": claim,
+        "explanation": explanation,
+        "voice_script": voice_script,
+        "sources": [],
+        "kind": "deepfake",
+        "deepfake_score": score,
+        "lip_sync_status": lip_status,
+        "lip_sync_correlation": corr,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Face detection (OpenCV Haar default; optional YuNet DNN via env path)
+# ---------------------------------------------------------------------------
+
+def _get_face_cascade() -> Any | None:
+    global _FACE_CASCADE, _FACE_CASCADE_TRIED
+    if _FACE_CASCADE_TRIED:
+        return _FACE_CASCADE
+    _FACE_CASCADE_TRIED = True
+    try:
+        import cv2
+
+        path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+        cascade = cv2.CascadeClassifier(str(path))
+        if not cascade.empty():
+            _FACE_CASCADE = cascade
+    except Exception as exc:
+        logger.debug("Haar cascade unavailable: %s", exc)
+        _FACE_CASCADE = None
+    return _FACE_CASCADE
+
+
+def _detect_face_box(frame_bgr: Any) -> tuple[int, int, int, int] | None:
+    """Return the largest face box (x, y, w, h), or None."""
+    try:
+        import cv2
+    except Exception:
+        return None
+    if frame_bgr is None:
+        return None
+
+    # Optional OpenCV-DNN YuNet detector when a model path is configured.
+    yunet_path = os.getenv("DEEPFAKE_YUNET_MODEL_PATH", "").strip()
+    if yunet_path and Path(yunet_path).expanduser().is_file():
+        try:
+            detector = _YUNET_DETECTORS.get(yunet_path)
+            if detector is None and hasattr(cv2, "FaceDetectorYN"):
+                detector = cv2.FaceDetectorYN.create(yunet_path, (320, 320), 0.7, 0.3, 5000)
+                _YUNET_DETECTORS[yunet_path] = detector
+            if detector is not None:
+                _retval, faces = detector.detect(frame_bgr)
+                if faces is not None and len(faces):
+                    best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
+                    return (int(best[0]), int(best[1]), int(best[2]), int(best[3]))
+        except Exception as exc:
+            logger.debug("YuNet detection failed, falling back to Haar: %s", exc)
+
+    cascade = _get_face_cascade()
+    if cascade is None:
+        return None
+    try:
+        gray = frame_bgr if len(getattr(frame_bgr, "shape", [])) == 2 else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(48, 48))
+    except Exception:
+        return None
+    if faces is None or len(faces) == 0:
+        return None
+    best = max(faces, key=lambda f: int(f[2]) * int(f[3]))
+    return (int(best[0]), int(best[1]), int(best[2]), int(best[3]))
+
+
+def _crop_face(frame_bgr: Any, box: tuple[int, int, int, int]) -> Any:
+
+    height, width = frame_bgr.shape[:2]
+    x, y, w, h = box
+    pad_x, pad_y = int(w * 0.20), int(h * 0.20)
+    x1, y1 = max(0, x - pad_x), max(0, y - pad_y)
+    x2, y2 = min(width, x + w + pad_x), min(height, y + h + pad_y)
+    crop = frame_bgr[y1:y2, x1:x2]
+    if crop.size == 0:
+        return frame_bgr[y:y + h, x:x + w]
+    return crop
+
+
+# ---------------------------------------------------------------------------
+# Signal 1 - ViT deepfake classifier (HF Inference API or local transformers)
+# ---------------------------------------------------------------------------
+
+def _fake_prob_from_label_scores(items: Any) -> float | None:
+    """Extract a fake probability from HF label/score output of any shape."""
+    flat: list[dict[str, Any]] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            if "label" in value or "score" in value:
+                flat.append(value)
+            else:
+                for nested in value.values():
+                    collect(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                collect(nested)
+
+    collect(items)
+    fake_score: float | None = None
+    real_score: float | None = None
+    for item in flat:
+        label = str(item.get("label") or "").lower()
+        try:
+            score = float(item.get("score", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(score):
+            continue
+        if score > 1.0 and score <= 100.0:
+            score /= 100.0
+        score = _clamp01(score)
+        if any(token in label for token in ("fake", "deepfake", "synthetic", "artificial", "spoof", "manipulat", "generated")):
+            fake_score = score if fake_score is None else max(fake_score, score)
+        elif any(token in label for token in ("real", "authentic", "genuine", "original", "human")):
+            real_score = score if real_score is None else max(real_score, score)
+    if fake_score is not None and real_score is not None and (fake_score + real_score) > 0:
+        return _clamp01(fake_score / (fake_score + real_score))
+    if fake_score is not None:
+        return fake_score
+    if real_score is not None:
+        return _clamp01(1.0 - real_score)
+    return None
+
+
+def _hf_inference_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | None:
+    """Run crops through the HF Inference API. Returns None if unavailable."""
+    token = (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not token:
+        return None
+    try:
+        import cv2
+    except Exception:
+        return None
+
+    for model in get_vit_models():
+        results: list[float | None] = []
+        failed = False
+        for crop in crops_bgr:
+            try:
+                ok, encoded = cv2.imencode(".jpg", crop)
+                if not ok:
+                    results.append(None)
+                    continue
+                request = urllib.request.Request(
+                    f"https://router.hf.co/hf-inference/models/{model}",
+                    data=encoded.tobytes(),
+                    method="POST",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "image/jpeg",
+                        "X-Wait-For-Model": "true",
+                    },
+                )
+                with urllib.request.urlopen(request, timeout=60.0) as response:
+                    payload = json.loads(response.read().decode("utf-8", "ignore"))
+                prob = _fake_prob_from_label_scores(payload)
+                if prob is None and isinstance(payload, dict) and payload.get("error"):
+                    failed = True
+                    break
+                results.append(prob)
+            except Exception as exc:
+                logger.debug("HF Inference API failed for %s: %s", model, exc)
+                failed = True
+                break
+        if not failed and any(value is not None for value in results):
+            return results
+    return None
+
+
+def _local_vit_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | None:
+    """Run crops through a locally cached transformers pipeline (CPU)."""
+    try:
+        from PIL import Image
+        from transformers import pipeline as hf_pipeline
+    except Exception as exc:
+        logger.debug("transformers/Pillow unavailable for ViT scoring: %s", exc)
+        return None
+    try:
+        import cv2
+    except Exception:
+        return None
+
+    images = []
+    for crop in crops_bgr:
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        images.append(Image.fromarray(rgb))
+
+    for model in get_vit_models():
+        with _VIT_LOCK:
+            if model in _VIT_FAILED_MODELS:
+                continue
+            classifier = _VIT_PIPELINES.get(model)
+            if classifier is None:
+                try:
+                    classifier = hf_pipeline("image-classification", model=model, device=-1)
+                    _VIT_PIPELINES[model] = classifier
+                except Exception as exc:
+                    logger.warning("Could not load ViT model %s: %s", model, exc)
+                    _VIT_FAILED_MODELS.add(model)
+                    continue
+            try:
+                raw = classifier(images)
+            except Exception as exc:
+                logger.warning("ViT model %s inference failed: %s", model, exc)
+                _VIT_FAILED_MODELS.add(model)
+                continue
+        if isinstance(raw, dict):
+            raw = [raw]
+        results = [_fake_prob_from_label_scores(item) for item in raw]
+        if len(results) == len(images) and any(value is not None for value in results):
+            return results
+    return None
+
+
+def _vit_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
+    """Mean per-crop fake probabilities; None entries when a signal is absent."""
+    if not crops_bgr:
+        return []
+    token = (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    results = _hf_inference_probabilities(crops_bgr) if token else None
+    if results is None and token:
+        # Token configured => API mode chosen to save local RAM; do not load torch.
+        return [None] * len(crops_bgr)
+    if results is None:
+        results = _local_vit_probabilities(crops_bgr)
+    if results is None:
+        return [None] * len(crops_bgr)
+    if len(results) < len(crops_bgr):
+        results = list(results) + [None] * (len(crops_bgr) - len(results))
+    return results[: len(crops_bgr)]
+
+
+def score_face_image(image_bgr: Any) -> dict[str, Any]:
+    """Score one face/image with the ViT + FFT duo (used by the benchmark).
+
+    Returns ``visual_fake_prob``, ``fft_artifact_score``, fused
+    ``deepfake_score`` (thresholded by the benchmark at 0.5), and whether a
+    face was detected (whole image is scored when no face is found, which is
+    the norm for pre-cropped benchmark face datasets).
+    """
+    import numpy as np
+
+    arr = np.asarray(image_bgr)
+    if arr.size == 0:
+        return {"visual_fake_prob": None, "fft_artifact_score": 0.0, "deepfake_score": 0.0, "face_detected": False}
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr * 255.0 if float(arr.max()) <= 1.0 else arr, 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        import cv2
+
+        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+
+    box = _detect_face_box(arr)
+    try:
+        crop = _crop_face(arr, box) if box is not None else arr
+    except Exception:
+        crop = arr
+    fft_score = compute_fft_artifact_score(crop)
+    probs = _vit_fake_probabilities([crop])
+    visual = probs[0] if probs else None
+    if visual is not None:
+        score = _clamp01(0.65 * float(visual) + 0.35 * float(fft_score))
+    else:
+        score = float(fft_score)
+    return {
+        "visual_fake_prob": round(float(visual), 4) if visual is not None else None,
+        "fft_artifact_score": round(float(fft_score), 4),
+        "deepfake_score": round(_clamp01(score), 4),
+        "face_detected": box is not None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# MediaPipe lip-landmark tracking (FaceLandmarker tasks, legacy fallback)
+# ---------------------------------------------------------------------------
+
+def _ensure_landmarker_model() -> Path | None:
+    configured = os.getenv("DEEPFAKE_FACELANDMARKER_MODEL_PATH", "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        return path if path.is_file() else None
+    cache_dir = Path(
+        os.getenv("DEEPFAKE_MODEL_CACHE_DIR", "").strip()
+        or str(Path(__file__).resolve().parent / "model_cache")
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    model_path = cache_dir / "face_landmarker.task"
+    if model_path.is_file() and model_path.stat().st_size > 100_000:
+        return model_path
+    try:
+        request = urllib.request.Request(_FACELANDMARKER_URL, headers={"User-Agent": _YOUTUBE_USER_AGENT})
+        with urllib.request.urlopen(request, timeout=60.0) as response:
+            data = response.read()
+        if len(data) <= 100_000:
+            return None
+        model_path.write_bytes(data)
+        return model_path
+    except Exception as exc:
+        logger.debug("FaceLandmarker model download failed: %s", exc)
+        return None
+
+
+def _landmark_bbox(landmarks: Sequence[Any], width: float, height: float) -> tuple[int, int, int, int] | None:
+    """Bounding box (x, y, w, h) from normalized face landmarks."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for item in landmarks or []:
+        try:
+            if isinstance(item, dict):
+                x, y = float(item.get("x", 0.0)), float(item.get("y", 0.0))
+            else:
+                x, y = float(item.x), float(item.y)
+        except Exception:
+            try:
+                x, y = float(item[0]), float(item[1])
+            except Exception:
+                continue
+        if math.isfinite(x) and math.isfinite(y):
+            xs.append(x)
+            ys.append(y)
+    if len(xs) < 10 or not width or not height:
+        return None
+    x1 = max(0, int(min(xs) * float(width)))
+    y1 = max(0, int(min(ys) * float(height)))
+    x2 = min(int(float(width)), int(math.ceil(max(xs) * float(width))))
+    y2 = min(int(float(height)), int(math.ceil(max(ys) * float(height))))
+    if x2 - x1 < 20 or y2 - y1 < 20:
+        return None
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+class _LipLandmarkTracker:
+    """Per-video MediaPipe landmark tracker (tasks VIDEO mode, FaceMesh fallback)."""
+
+    def __init__(self) -> None:
+        self._mode: str | None = None
+        self._landmarker: Any | None = None
+        self._mesh: Any | None = None
+        self._mp: Any | None = None
+        self._last_timestamp_ms = -1
+        self._init_tasks()
+        if self._mode is None:
+            self._init_mesh()
+
+    def _init_tasks(self) -> None:
+        try:
+            import mediapipe as mp
+            from mediapipe.tasks.python import vision
+        except Exception as exc:
+            logger.debug("MediaPipe tasks unavailable: %s", exc)
+            return
+        model_path = _ensure_landmarker_model()
+        if model_path is None:
+            return
+        try:
+            try:
+                from mediapipe.tasks.python import BaseOptions
+            except Exception:
+                BaseOptions = vision.BaseOptions  # older mediapipe layouts
+            options = vision.FaceLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=str(model_path)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_faces=1,
+            )
+            self._landmarker = vision.FaceLandmarker.create_from_options(options)
+            self._mp = mp
+            self._mode = "tasks"
+        except Exception as exc:
+            logger.debug("FaceLandmarker init failed: %s", exc)
+            self._landmarker = None
+
+    def _init_mesh(self) -> None:
+        try:
+            import mediapipe as mp
+
+            self._mesh = mp.solutions.face_mesh.FaceMesh(
+                static_image_mode=True, max_num_faces=1, refine_landmarks=True
+            )
+            self._mp = mp
+            self._mode = "mesh"
+        except Exception as exc:
+            logger.debug("MediaPipe FaceMesh unavailable: %s", exc)
+            self._mesh = None
+
+    @property
+    def available(self) -> bool:
+        return self._mode is not None
+
+    def landmarks(self, frame_bgr: Any, timestamp_sec: float) -> list[Any] | None:
+        if self._mode == "tasks" and self._landmarker is not None:
+            try:
+                import cv2
+
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+                timestamp_ms = max(int(float(timestamp_sec) * 1000), self._last_timestamp_ms + 1)
+                self._last_timestamp_ms = timestamp_ms
+                result = self._landmarker.detect_for_video(image, timestamp_ms)
+                faces = getattr(result, "face_landmarks", None)
+                if faces:
+                    return list(faces[0])
+            except Exception as exc:
+                logger.debug("FaceLandmarker detect failed: %s", exc)
+            return None
+        if self._mode == "mesh" and self._mesh is not None:
+            try:
+                import cv2
+
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                result = self._mesh.process(rgb)
+                faces = getattr(result, "multi_face_landmarks", None)
+                if faces:
+                    return list(faces[0].landmark)
+            except Exception as exc:
+                logger.debug("FaceMesh detect failed: %s", exc)
+        return None
+
+    def close(self) -> None:
+        for resource in (self._landmarker, self._mesh):
+            try:
+                if resource is not None and hasattr(resource, "close"):
+                    resource.close()
+            except Exception:
+                pass
+        self._landmarker = None
+        self._mesh = None
+
+
+# ---------------------------------------------------------------------------
+# Clip acquisition (yt-dlp ranged download + ffmpeg exact extraction)
+# ---------------------------------------------------------------------------
+
+def _locate_downloaded_file(tmp_dir: str) -> Path | None:
+    ignored = {".part", ".ytdl", ".json", ".txt", ".jpg", ".jpeg", ".png", ".webp"}
+    files = [
+        path
+        for path in Path(tmp_dir).rglob("*")
+        if path.is_file() and path.suffix.lower() not in ignored and not path.name.endswith(".part")
+    ]
+    if not files:
+        return None
+    files.sort(key=lambda path: path.stat().st_size, reverse=True)
+    return files[0]
+
+
+def _download_clip(url: str, window: Sequence[float], tmp_dir: str) -> tuple[Path, float]:
+    """Download only the sampled window (<=480p). Returns (path, clip_offset_sec).
+
+    ``clip_offset_sec`` is 0.0 when ffmpeg extracted an exact 4s clip, or the
+    window start when the ranged download itself is used as-is.
+    """
+    from yt_dlp import YoutubeDL
+
+    start, end = float(window[0]), float(window[1])
+    target_height = get_target_height()
+    options: dict[str, Any] = {
+        "format": f"bv*[height<={target_height}]+ba/best[height<={target_height}]/worst",
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(tmp_dir, "source.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "retries": 2,
+        "socket_timeout": 30,
+        "restrictfilenames": True,
+        "overwrites": True,
+        "download_ranges": lambda _info, _ydl: [{"start_time": start, "end_time": end}],
+        "force_keyframes_at_cuts": True,
+    }
+    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_path:
+        cookie_file = Path(cookies_path).expanduser()
+        if not cookie_file.is_file():
+            raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.")
+        options["cookiefile"] = str(cookie_file)
+
+    with YoutubeDL(options) as ydl:
+        ydl.extract_info(url, download=True)
+
+    source = _locate_downloaded_file(tmp_dir)
+    if source is None:
+        raise RuntimeError("yt-dlp produced no media file for the sampled window.")
+
+    # yt-dlp ranged downloads often already contain ONLY the sampled window
+    # (timestamps rebased to 0). Seeking into them again at `start` would
+    # produce an empty clip, so detect that case by probing the duration.
+    window_duration = max(0.5, end - start)
+    source_duration = _probe_duration_seconds(source)
+    already_window = source_duration is not None and source_duration <= window_duration + 1.5
+    if already_window:
+        return source, 0.0
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        clip_path = Path(tmp_dir) / "clip.mp4"
+        duration = max(0.5, end - start)
+        command = [
+            ffmpeg, "-y",
+            "-ss", f"{start:.3f}", "-i", str(source),
+            "-t", f"{duration:.3f}",
+            "-vf", f"scale=-2:{target_height}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "64k",
+            "-movflags", "+faststart",
+            str(clip_path),
+        ]
+        try:
+            completed = subprocess.run(command, capture_output=True, timeout=90, check=False)
+            if completed.returncode == 0 and clip_path.is_file() and clip_path.stat().st_size > 10_000:
+                return clip_path, 0.0
+            logger.debug("ffmpeg clip extraction failed (rc=%s); using ranged download as-is.", completed.returncode)
+        except Exception as exc:
+            logger.debug("ffmpeg clip extraction error: %s", exc)
+    return source, start
+
+
+def _probe_duration_seconds(path: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            completed = subprocess.run(
+                [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
+                capture_output=True, timeout=20, check=False,
+            )
+            if completed.returncode == 0:
+                data = json.loads(completed.stdout.decode("utf-8", "ignore") or "{}")
+                value = float((data.get("format") or {}).get("duration"))
+                if math.isfinite(value) and value > 0:
+                    return value
+        except Exception:
+            pass
+    try:
+        import cv2
+
+        capture = cv2.VideoCapture(str(path))
+        try:
+            fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+            frames = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+            if fps > 0 and frames > 0:
+                return frames / fps
+        finally:
+            capture.release()
+    except Exception:
+        pass
+    return None
+
+
+def _extract_frames(
+    clip_path: Path, clip_offset: float, window: Sequence[float], frame_count: int
+) -> list[tuple[float, Any]]:
+    """Sample evenly spaced frames. Returns [(clip_relative_sec, frame_bgr)]."""
+    import cv2
+
+    capture = cv2.VideoCapture(str(clip_path))
+    if not capture.isOpened():
+        return []
+    try:
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_total = float(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        if fps > 0 and frame_total > 0:
+            clip_duration = frame_total / fps
+        elif float(clip_offset) == 0.0:
+            clip_duration = max(0.5, float(window[1]) - float(window[0]))
+        else:
+            clip_duration = max(0.5, float(window[1]) - float(window[0]))
+        margin = min(0.25, clip_duration * 0.05)
+        relative_times = [
+            margin + (clip_duration - 2 * margin) * (i / max(1, frame_count - 1))
+            for i in range(frame_count)
+        ] if frame_count > 1 else [clip_duration / 2.0]
+
+        sampled: list[tuple[float, Any]] = []
+        for rel_time in relative_times:
+            absolute_ms = (clip_offset + rel_time) * 1000.0
+            capture.set(cv2.CAP_PROP_POS_MSEC, absolute_ms)
+            ok, frame = capture.read()
+            if ok and frame is not None:
+                sampled.append((float(rel_time), frame))
+        if len(sampled) >= max(2, frame_count // 2):
+            return sampled
+
+        # Sequential fallback: decode once and pick nearest target frames.
+        capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        targets = sorted(
+            int(round((clip_offset + t) * fps)) if fps > 0 else int(t * 25)
+            for t in relative_times
+        )
+        sampled = []
+        target_pos = 0
+        frame_index = 0
+        while target_pos < len(targets):
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                break
+            if frame_index >= targets[target_pos]:
+                rel = relative_times[target_pos]
+                sampled.append((float(rel), frame.copy()))
+                target_pos += 1
+            frame_index += 1
+        return sampled
+    finally:
+        capture.release()
+
+
+def _extract_audio_envelope(
+    clip_path: Path,
+    clip_offset: float,
+    window: Sequence[float],
+    frame_rel_times: Sequence[float],
+    tmp_dir: str,
+) -> list[float] | None:
+    """Frame-aligned RMS energy envelope from the clip's 16kHz mono audio."""
+    import numpy as np
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not frame_rel_times:
+        return None
+    wav_path = Path(tmp_dir) / "window_audio.wav"
+    duration = max(0.5, float(window[1]) - float(window[0]))
+    command = [
+        ffmpeg, "-y",
+        "-ss", f"{float(clip_offset):.3f}", "-i", str(clip_path),
+        "-t", f"{duration:.3f}",
+        "-vn", "-ac", "1", "-ar", "16000", "-f", "wav",
+        str(wav_path),
+    ]
+    try:
+        completed = subprocess.run(command, capture_output=True, timeout=60, check=False)
+        if completed.returncode != 0 or not wav_path.is_file() or wav_path.stat().st_size == 0:
+            return None
+    except Exception:
+        return None
+
+    try:
+        import wave
+
+        with wave.open(str(wav_path), "rb") as wav:
+            channels = wav.getnchannels()
+            sampwidth = wav.getsampwidth()
+            sample_rate = wav.getframerate()
+            raw = wav.readframes(wav.getnframes())
+        if sampwidth == 2:
+            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sampwidth == 1:
+            samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sampwidth == 4:
+            samples = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            return None
+        if channels > 1:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        if sample_rate <= 0 or samples.size == 0:
+            return None
+    except Exception as exc:
+        logger.debug("WAV decode failed: %s", exc)
+        return None
+
+    times = [float(t) for t in frame_rel_times]
+    diffs = [times[i + 1] - times[i] for i in range(len(times) - 1) if times[i + 1] > times[i]]
+    half_window = min(0.25, (float(np.median(diffs)) / 2.0) if diffs else 0.125)
+    envelope: list[float] = []
+    for rel_time in times:
+        center = int(rel_time * sample_rate)
+        half = max(1, int(half_window * sample_rate))
+        segment = samples[max(0, center - half): center + half]
+        envelope.append(float(np.sqrt(np.mean(segment ** 2))) if segment.size else 0.0)
+    return envelope
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+def analyze_video(
+    url: str,
+    triggers: Sequence[dict[str, Any]] | None = None,
+    window_sec: float | None = None,
+) -> dict[str, Any]:
+    """Run claim-guided multimodal forensics and return the analysis object.
+
+    Never raises for expected failures (missing deps, no face, download
+    errors): those degrade to FAILED/UNKNOWN signals so `/analyze` timelines
+    are never broken by the forensics stage.
+    """
+    window = choose_sampling_window(triggers, window_sec)
+    if not deepfake_enabled():
+        logger.info("Deepfake forensics disabled via DEEPFAKE_ENABLED; returning SKIPPED analysis.")
+        return _base_analysis("SKIPPED", "UNKNOWN", window)
+
+    tracker: _LipLandmarkTracker | None = None
+    try:
+        import cv2  # noqa: F401  (fail soft below if unavailable)
+        import numpy as np
+    except Exception as exc:
+        logger.warning("Deepfake forensics unavailable (missing cv2/numpy): %s", exc)
+        return _base_analysis("FAILED", "UNKNOWN", window)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="doomfilter_deepfake_") as tmp_dir:
+            clip_path, clip_offset = _download_clip(url, window, tmp_dir)
+            frames = _extract_frames(clip_path, clip_offset, window, get_frame_count())
+            if not frames:
+                logger.info("Deepfake forensics: no frames decoded from sampled clip %s", window)
+                return _base_analysis("COMPLETED", "NO_FACE_DETECTED", window)
+
+            # One pass over frames: prefer MediaPipe landmark faces (accurate
+            # bbox + MAR from the same detection); fall back to OpenCV
+            # YuNet/Haar boxes when landmarks are unavailable.
+            tracker = _LipLandmarkTracker()
+            crops: list[Any] = []
+            frame_times: list[float] = []
+            mar_values: list[float] = []
+            mar_times: list[float] = []
+            for rel_time, frame in frames:
+                landmarks = tracker.landmarks(frame, rel_time) if tracker.available else None
+                crop = None
+                if landmarks:
+                    height_px, width_px = frame.shape[:2]
+                    mar = compute_mouth_aspect_ratio(landmarks, width_px, height_px)
+                    if mar is not None and math.isfinite(mar):
+                        mar_values.append(float(mar))
+                        mar_times.append(float(rel_time))
+                    landmark_box = _landmark_bbox(landmarks, width_px, height_px)
+                    if landmark_box is not None:
+                        try:
+                            crop = _crop_face(frame, landmark_box)
+                        except Exception:
+                            crop = None
+                if crop is None:
+                    box = _detect_face_box(frame)
+                    if box is None:
+                        continue
+                    try:
+                        crop = _crop_face(frame, box)
+                    except Exception:
+                        continue
+                if crop is not None and getattr(crop, "size", 0):
+                    crops.append(crop)
+                    frame_times.append(float(rel_time))
+
+            if not crops:
+                return _base_analysis("COMPLETED", "NO_FACE_DETECTED", window)
+
+            visual_probs = _vit_fake_probabilities(crops)
+            visual_values = [float(v) for v in visual_probs if v is not None and math.isfinite(float(v))]
+            visual_mean = sum(visual_values) / len(visual_values) if visual_values else None
+            fft_values = [compute_fft_artifact_score(crop) for crop in crops]
+            fft_mean = sum(fft_values) / len(fft_values) if fft_values else None
+
+            # Lip-sync MAR series was collected in the same pass above.
+            # MAR velocity (movement magnitude) - computed for diagnostics and
+            # static-mouth detection; correlation itself uses aperture (MAR).
+            if len(mar_values) >= 3:
+                import numpy as np
+
+                mar_velocity = np.abs(np.gradient(np.asarray(mar_values, dtype=np.float64)))
+                if float(np.max(mar_velocity)) <= 1e-6:
+                    mar_values = []
+
+            envelope = None
+            if mar_values:
+                envelope = _extract_audio_envelope(
+                    clip_path, clip_offset, window, mar_times, tmp_dir
+                )
+            speech_active = False
+            if envelope:
+                threshold = get_lip_rms_threshold()
+                speech_active = max(envelope) > threshold if envelope else False
+            if mar_values and envelope and len(envelope) == len(mar_values):
+                corr, lag_ms, lip_status = _lip_sync_metrics(
+                    mar_values, envelope, mar_times, speech_active
+                )
+            else:
+                corr, lag_ms, lip_status = None, None, "UNKNOWN"
+                if envelope and not speech_active:
+                    lip_status = "NO_SPEECH"
+
+            verdict, score = fuse_deepfake_scores(
+                visual_mean, fft_mean, corr, lip_status, len(crops)
+            )
+            return _base_analysis(
+                "COMPLETED",
+                verdict,
+                window,
+                score=score,
+                visual=visual_mean,
+                fft=fft_mean,
+                corr=corr,
+                lip_status=lip_status,
+                lag_ms=lag_ms,
+                frames=len(crops),
+            )
+    except Exception as exc:
+        logger.warning("Deepfake forensics failed for %s window %s: %s", url, window, exc)
+        return _base_analysis("FAILED", "UNKNOWN", window)
+    finally:
+        if tracker is not None:
+            tracker.close()
