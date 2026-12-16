@@ -1304,3 +1304,37 @@ def test_extract_claims_hindi_no_digit_claim_accepted():
     claims = fs.extract_claims(chunks, _SimpleFakeClient(payload), config)
     assert len(claims) == 1
     assert claims[0].claim.startswith("वो शपथ")
+
+
+def test_evidence_relevance_filter_drops_junk_hits():
+    claim = fs.ExtractedClaim(
+        "उत्तर प्रदेश में 180.2 है। नेशनल एवरेज 252.3 है।",
+        "q", 5, 375.0, 1, "उत्तर प्रदेश में 180.2 है।",
+        assertion="NCRB Uttar Pradesh 180.2 national average 252.3",
+        specific_detail="NCRB Uttar Pradesh 180.2 252.3",
+        primary_query_en="NCRB Uttar Pradesh 180.2 national 252.3",
+        counterevidence_query_en="NCRB UP 180.2 correct figure fact check",
+    )
+    monkeypatch_queries = [
+        {"title": "NCRB report UP crime rate", "url": "https://example.com/ncrb",
+         "snippet": "Uttar Pradesh crime rate 180.2 against national average 252.3 per NCRB."},
+        {"title": "Witch hunt", "url": "https://en.wikipedia.org/wiki/Witch_hunt",
+         "snippet": "A witch hunt is a search for people believed to be witches in early modern Europe."},
+        {"title": "Caste system in India", "url": "https://en.wikipedia.org/wiki/Caste",
+         "snippet": "Social classification based on caste has its origin in ancient times."},
+    ]
+    monkeypatch_queries.append({
+        "title": "UP crime rate below national average",
+        "url": "https://example.com/up-rate",
+        "snippet": "NCRB data shows Uttar Pradesh at 180.2 versus the national average of 252.3.",
+    })
+    merged = fs._merge_search_results(
+        monkeypatch_queries[:2], monkeypatch_queries[2:], limit=6,
+        relevance_texts=[
+            claim.primary_query_en, claim.counterevidence_query_en,
+            claim.assertion, claim.specific_detail, claim.claim,
+        ],
+    )
+    assert [row["url"] for row in merged] == [
+        "https://example.com/ncrb", "https://example.com/up-rate",
+    ]

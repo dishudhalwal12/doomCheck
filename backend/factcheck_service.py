@@ -1434,7 +1434,7 @@ def _format_search_results(results: Sequence[dict[str, str]]) -> str:
         angle_label = f" ({angle})" if angle else ""
         formatted_parts.append(
             f"[{index}]{angle_label} {result['title']}\nURL: {result['url']}\nSnippet: "
-            f"{_truncate(result.get('snippet') or '(no snippet)', 450)}"
+            f"{_truncate(result.get('snippet') or '(no snippet)', 700)}"
         )
     return "\n\n".join(formatted_parts)
 
@@ -1668,12 +1668,66 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     return "rate limit" in message or "too many requests" in message or "429" in message
 
 
+_RELEVANCE_STOPWORDS = {
+    "the", "and", "for", "with", "from", "this", "that", "claim", "claims",
+    "said", "says", "fact", "check", "correct", "figure", "debunked",
+    "context", "original", "full", "quote", "india", "about", "after",
+    "before", "over", "under", "more", "than", "into", "was", "are", "were",
+    "has", "have", "had", "not", "but", "citing", "speaker", "stated",
+}
+
+
+def _relevance_tokens(texts: Sequence[str]) -> set[str]:
+    tokens: set[str] = set()
+    for text in texts:
+        for token in _normalize_for_match(text or "").split():
+            if token in _RELEVANCE_STOPWORDS:
+                continue
+            if len(token) >= 3 or (len(token) >= 2 and token.isdigit()):
+                tokens.add(token)
+    return tokens
+
+
+def _filter_relevant_results(
+    results: list[dict[str, str]],
+    relevance_texts: Sequence[str],
+) -> list[dict[str, str]]:
+    """Drop merged hits with zero lexical overlap with the claim/queries.
+
+    Multi-source search can return topically empty Wikipedia/RSS hits for
+    counterevidence angles; feeding those to the verifier dilutes strong
+    primary evidence into abstentions. Fail-soft: if filtering would leave
+    fewer than 2 results, the original list is kept.
+    """
+    wanted = _relevance_tokens(relevance_texts)
+    if not wanted or len(results) < 3:
+        return results
+    kept: list[dict[str, str]] = []
+    for result in results:
+        haystack = _relevance_tokens([f"{result.get('title') or ''} {result.get('snippet') or ''}"])
+        if haystack & wanted:
+            kept.append(result)
+    if len(kept) < 2:
+        return results
+    if len(kept) < len(results):
+        logger.debug(
+            "Evidence relevance filter kept %d/%d merged results.",
+            len(kept), len(results),
+        )
+    return kept
+
+
 def _merge_search_results(
     primary: Sequence[dict[str, str]],
     counterevidence: Sequence[dict[str, str]],
     limit: int = 6,
+    relevance_texts: Sequence[str] | None = None,
 ) -> list[dict[str, str]]:
-    """Merge primary + counterevidence hits, de-duplicated by URL, angle-tagged."""
+    """Merge primary + counterevidence hits, de-duplicated by URL, angle-tagged.
+
+    When relevance texts are supplied, zero-overlap hits are dropped before
+    the cap so irrelevant counterevidence cannot crowd out on-topic sources.
+    """
     merged: list[dict[str, str]] = []
     seen: set[str] = set()
     for angle, items in (("primary", primary), ("counterevidence", counterevidence)):
@@ -1691,9 +1745,9 @@ def _merge_search_results(
                 annotated["title"] = urlparse(url).hostname or url
             annotated.setdefault("snippet", "")
             merged.append(annotated)
-            if len(merged) >= limit:
-                return merged
-    return merged
+    if relevance_texts:
+        merged = _filter_relevant_results(merged, relevance_texts)
+    return merged[:limit]
 
 
 def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
@@ -1741,7 +1795,18 @@ def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
         counterevidence = []
     if not counterevidence and counter_native and counter_native not in {counter_query_used, primary_query_used, native}:
         counterevidence = search_web(counter_native)
-    return _merge_search_results(primary, counterevidence, limit=6)
+    return _merge_search_results(
+        primary,
+        counterevidence,
+        limit=6,
+        relevance_texts=[
+            primary_query_used,
+            counter_query_used,
+            getattr(claim, "assertion", "") or "",
+            getattr(claim, "specific_detail", "") or "",
+            claim.claim or "",
+        ],
+    )
 
 class _Phase2Pacer:
     """Shared adaptive pacing/backoff state across Phase-2 workers (locked)."""
