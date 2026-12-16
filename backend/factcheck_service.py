@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import threading
 import time
@@ -144,11 +145,14 @@ class ExtractedClaim:
     # transcripts); fall back to the native search_query when absent.
     primary_query_en: str = ""
     counterevidence_query_en: str = ""
-    # Whether the source transcript is Arabic-script dominant. Set from the
-    # whole transcript/part at extraction; the claim script guard at trigger
-    # finalization trusts this instead of the single chunk (Whisper can flip
-    # individual Hindi chunks into Urdu script).
+    # Whether the source transcript is Arabic-script dominant. Retained for
+    # backwards-compatible construction only: the output script guard is now
+    # unconditional and never exempts a field because the source was
+    # Arabic/Urdu-dominant (Whisper can flip individual Hindi chunks).
     source_arabic_dominant: bool = False
+    # Cleaned page/video title threaded from the extension, echoed into both
+    # Phase-1 and Phase-2 prompts for speaker/event/topic resolution.
+    video_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,13 @@ class LLMConfig:
     base_url: str | None
     model: str
     timeout: float
+    # Optional Phase-1 (claim extraction) provider override. Each field
+    # defaults to its primary counterpart, so deployments can run 100%
+    # OpenCode Go, 100% Groq, or hybrid (Groq Phase 1 + OpenCode Go
+    # Phase 2) with env vars only. Defaults keep older constructions valid.
+    fast_model: str = ""
+    fast_base_url: str | None = None
+    fast_api_key: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +287,33 @@ def get_llm_config() -> LLMConfig:
                 "(for example openai/gpt-4o-mini on OpenRouter)."
             )
 
-    return LLMConfig(api_key=api_key, base_url=base_url, model=model, timeout=timeout)
+    fast_model = os.getenv("LLM_FAST_MODEL", "").strip() or model
+    fast_base_url = os.getenv("LLM_FAST_BASE_URL", "").strip() or base_url
+    if fast_base_url is not None:
+        fast_parsed = urlparse(fast_base_url)
+        if fast_parsed.scheme not in {"http", "https"} or not fast_parsed.netloc:
+            raise FactCheckConfigError(
+                "LLM_FAST_BASE_URL is not a valid http(s) URL. "
+                "Check backend/.env."
+            )
+    fast_api_key = os.getenv("LLM_FAST_API_KEY", "").strip() or api_key
+    if fast_api_key.lower() in PLACEHOLDER_API_KEYS:
+        fast_host = (urlparse(fast_base_url).hostname or "").lower() if fast_base_url else ""
+        if fast_host not in LOCAL_LLM_HOSTS:
+            raise FactCheckConfigError(
+                "LLM_FAST_API_KEY is not configured. Set a real key or "
+                "leave LLM_FAST_API_KEY empty to reuse LLM_API_KEY."
+            )
+        fast_api_key = "local"
+    return LLMConfig(
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        timeout=timeout,
+        fast_model=fast_model,
+        fast_base_url=fast_base_url,
+        fast_api_key=fast_api_key,
+    )
 
 
 def ensure_llm_configured() -> None:
@@ -291,16 +328,54 @@ def ensure_llm_configured() -> None:
 _LLM_SESSION_ID = os.getenv("DOOMFILTER_LLM_SESSION_ID", "").strip() or uuid.uuid4().hex
 
 
+def _is_opencode_go_url(base_url: str | None) -> bool:
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
+def _fast_config(config: LLMConfig) -> LLMConfig:
+    """Phase-1 config: fast provider when configured, else the primary one.
+
+    ``LLM_FAST_MODEL`` / ``LLM_FAST_BASE_URL`` / ``LLM_FAST_API_KEY`` each
+    default to their primary counterparts, so hybrid setups only set the
+    fields that differ. Returns ``config`` itself when nothing differs
+    (callers can then share one client).
+    """
+    fast_model = (config.fast_model or "").strip() or config.model
+    fast_base_url = config.fast_base_url if config.fast_base_url is not None else config.base_url
+    fast_api_key = (config.fast_api_key or "").strip() or config.api_key
+    if (
+        fast_model == config.model
+        and fast_base_url == config.base_url
+        and fast_api_key == config.api_key
+    ):
+        return config
+    return LLMConfig(
+        api_key=fast_api_key,
+        base_url=fast_base_url,
+        model=fast_model,
+        timeout=config.timeout,
+        fast_model=fast_model,
+        fast_base_url=fast_base_url,
+        fast_api_key=fast_api_key,
+    )
+
+
 def _make_client(config: LLMConfig) -> OpenAI:
+    # OpenCode Go requires its identifying headers; every other provider
+    # (Groq etc.) gets clean standard SDK headers with no x-opencode-session.
+    headers: dict[str, str] = {}
+    if _is_opencode_go_url(config.base_url):
+        headers = {
+            "User-Agent": "doomfilter/1.0",
+            "x-opencode-session": _LLM_SESSION_ID,
+        }
     return OpenAI(
         api_key=config.api_key,
         base_url=config.base_url,
         timeout=config.timeout,
         max_retries=1,
-        default_headers={
-            "User-Agent": "doomfilter/1.0",
-            "x-opencode-session": _LLM_SESSION_ID,
-        },
+        default_headers=headers,
     )
 
 
@@ -400,7 +475,7 @@ Rules:
 - Include sweeping historical/comparative claims when the assertion can state the scope, period, and population actually spoken; skip undefined slogans with nothing checkable behind them ("best ever", "everyone knows").
 - Skip pure opinions, predictions, jokes, greetings, sponsorships, personal anecdotes, calls to action, applause/music cues, and filler with no factual, historical, or attributed content.
 - Prioritise surprising, viral, politically consequential, or context-sensitive claims, especially quotes that may be cropped, old, or attributed to the wrong person.
-- "claim" must be a SHORT near-verbatim quote (max 30 words) taken from ONE chunk. Never invent or merge facts. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER translate or output Arabic, Urdu, or any script not present in the source transcript.
+- "claim" must be a SHORT near-verbatim quote (max 30 words) taken from ONE chunk. Never invent or merge facts. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER output Arabic or Urdu (Perso-Arabic) script in ANY field, even if the transcript itself contains it; translate such content to crisp English instead.
 - For quotes, preserve the exact wording and include any attribution spoken in the chunk.
 - "assertion" is a precise paraphrase of the testable proposition, including speaker/date/scope/denominator when spoken; never strengthen hedges or drop qualifiers.
 - "specific_detail" is descriptive: the exact number/name/date/event/quote fragment or central topic sources should contain. It may simply name the person/event/place/topic of the assertion when there is no number; fill it with the best available anchor instead of dropping the claim.
@@ -441,7 +516,7 @@ When evidence is sufficient, return:
 - "counterevidence_assessment": brief note on what counterevidence results showed, or "none found" if none were relevant.
 - "confidence": number 0.0-1.0 reflecting evidence strength for the chosen verdict.
 - "voice_script": 1-2 short spoken sentences for text-to-speech, at most 18 words, starting with the core finding. No markdown, URLs, or emoji.
-- "headline", "explanation", and "voice_script" must all be crisp plain English even when the claim was spoken in Hindi or Hinglish, so Chrome's default speechSynthesis voice reads them cleanly. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER translate or output Arabic, Urdu, or any script not present in the source transcript.
+- "headline", "explanation", and "voice_script" must all be crisp plain English even when the claim was spoken in Hindi or Hinglish, so Chrome's default speechSynthesis voice reads them cleanly. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER output Arabic or Urdu (Perso-Arabic) script in ANY field, even if the transcript itself contains it; translate such content to crisp English instead.
 - "source_indexes": a list of 1-based indexes of the supplied results that directly support your verdict (choose the 1-2 best).
 
 Return ONLY a JSON object with these exact keys:
@@ -578,23 +653,90 @@ def _wrap_llm_exception(exc: Exception, config: LLMConfig) -> FactCheckError:
     return FactCheckError(f"LLM request failed: {message or type(exc).__name__}")
 
 
-def _reasoning_effort_for(config: LLMConfig) -> str | None:
+def _reasoning_effort_for(config: LLMConfig, default_effort: str | None = None) -> str | None:
     """Reasoning effort for reasoning models, gated to OpenCode Go by default.
 
     ``LLM_REASONING_EFFORT`` overrides (``off``/empty disables); when unset,
-    Go endpoints (opencode.ai) default to ``low`` — measured 4x-6x faster
-    Phase-1/2 calls vs provider-default reasoning on Ember 1.1. Other
-    providers get no parameter unless explicitly configured. Variants
-    after the first omit it, so providers rejecting the field still work.
+    Go endpoints (opencode.ai) default to ``default_effort`` (``low`` when
+    omitted) — measured 4x-6x faster Phase-1/2 calls vs provider-default
+    reasoning on Ember 1.1. Other providers (e.g. Groq) get no parameter
+    unless explicitly configured, so they never see a field they reject.
     """
     raw = os.getenv("LLM_REASONING_EFFORT")
     if raw is not None:
         value = raw.strip().lower()
         return None if value in {"", "off", "none"} else value
-    host = (urlparse(config.base_url).hostname or "").lower() if config.base_url else ""
-    if host == "opencode.ai" or host.endswith(".opencode.ai"):
-        return "low"
+    if _is_opencode_go_url(config.base_url):
+        return default_effort or "low"
     return None
+
+
+def _reasoning_efforts_for(
+    config: LLMConfig,
+    phase: str | None = None,
+    reasoning_efforts: tuple[str, ...] | None = None,
+) -> tuple[str, ...]:
+    """Efforts to try for one call, in order, provider-gated.
+
+    Explicit ``LLM_REASONING_EFFORT`` wins (single value, ``off`` disables).
+    Otherwise only OpenCode Go endpoints receive reasoning effort: Phase 1
+    tries ``minimal`` then ``low``; Phase 2 uses ``low``. Groq and other
+    non-reasoning endpoints receive none.
+    """
+    raw = os.getenv("LLM_REASONING_EFFORT")
+    if raw is not None:
+        value = raw.strip().lower()
+        return () if value in {"", "off", "none"} else (value,)
+    if not _is_opencode_go_url(config.base_url):
+        return ()
+    if reasoning_efforts:
+        return tuple(reasoning_efforts)
+    if phase == "phase1":
+        return ("minimal", "low")
+    return ("low",)
+
+
+def _is_reasoning_active(config: LLMConfig, phase: str | None = None) -> bool:
+    """True when this call will actually send ``reasoning_effort``."""
+    model_key = (config.base_url, config.model)
+    return any(
+        (model_key[0], model_key[1], effort) not in _REASONING_EFFORT_UNSUPPORTED
+        for effort in _reasoning_efforts_for(config, phase=phase)
+    )
+
+
+def _phase_token_budget(config: LLMConfig, phase: str, batch_claims: int = 1) -> int:
+    """Completion-token budget per LLM call, provider-aware.
+
+    Reasoning endpoints (OpenCode Go) get generous budgets because hidden
+    reasoning tokens consume the same cap (16000 Phase 1 / 12000 Phase 2).
+    Non-reasoning endpoints (Groq llama-3.3-70b-versatile) default lean
+    (3000 / 2500) to avoid 400/429 TPM spikes. ``LLM_MAX_TOKENS_PHASE1`` /
+    ``LLM_MAX_TOKENS_PHASE2`` override either way (Phase-2 override is the
+    per-call total, batch included).
+    """
+    env_name = "LLM_MAX_TOKENS_PHASE1" if phase == "phase1" else "LLM_MAX_TOKENS_PHASE2"
+    override = _env_int(env_name, 0)
+    if override > 0:
+        return override
+    reasoning = _is_reasoning_active(config, phase=phase)
+    if phase == "phase1":
+        return 16000 if reasoning else 3000
+    if reasoning:
+        if batch_claims > 1:
+            return min(32000, max(12000, 4000 * batch_claims))
+        return 12000
+    if batch_claims > 1:
+        return min(10000, max(2500, 600 * batch_claims))
+    return 2500
+
+
+def get_part_concurrency() -> int:
+    """Concurrent transcript-part workers (default 3, clamped 1-5).
+
+    Set ``PART_CONCURRENCY=1`` or ``2`` on tight free-tier Groq keys.
+    """
+    return max(1, min(5, _env_int("PART_CONCURRENCY", 3)))
 
 
 def _finish_reason_of(response: Any) -> str:
@@ -622,6 +764,9 @@ def _usage_summary_of(response: Any) -> str:
 
 
 _JSON_FORMAT_UNSUPPORTED: set[tuple[str | None, str]] = set()
+# (base_url, model, reasoning_effort) triples a provider rejected with HTTP
+# 400; never waste a retry on that effort value for that model again.
+_REASONING_EFFORT_UNSUPPORTED: set[tuple[str | None, str, str]] = set()
 
 
 def _chat_json(
@@ -629,35 +774,47 @@ def _chat_json(
     config: LLMConfig,
     messages: list[dict[str, str]],
     *,
-    max_tokens: int,
+    max_tokens: int | None = None,
     temperature: float,
+    phase: str | None = None,
+    batch_claims: int = 1,
+    reasoning_efforts: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Call an OpenAI-compatible chat endpoint and parse a JSON object.
 
     Providers differ in which optional parameters they accept, so this retries
     without ``response_format`` (and with ``max_completion_tokens`` for newer
-    OpenAI reasoning models) before giving up.
+    OpenAI reasoning models) before giving up. ``reasoning_effort`` is only
+    sent to reasoning endpoints (OpenCode Go, or when explicitly configured)
+    and is permanently dropped per-model after a 400 rejection. Token
+    budgets come from ``_phase_token_budget`` unless ``max_tokens`` is given
+    explicitly (tests/legacy callers).
     """
-
+    if max_tokens is None:
+        max_tokens = _phase_token_budget(config, phase or "phase2", batch_claims)
     model_key = (config.base_url, config.model)
-    first_variant: dict[str, Any] = {
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if model_key not in _JSON_FORMAT_UNSUPPORTED:
-        first_variant = {"response_format": {"type": "json_object"}, **first_variant}
-    effort = _reasoning_effort_for(config)
-    if effort:
-        first_variant["reasoning_effort"] = effort
-    variants: list[dict[str, Any]] = [
-        first_variant,
-        {"temperature": temperature, "max_tokens": max_tokens},
-        # Last resort: reasoning models at default reasoning can spend most
-        # of the budget thinking and return empty content at the caller's
-        # cap (measured: 5,155 reasoning tokens on one Phase-1 window).
-        # Escalate the budget instead of failing the whole scan.
-        {"max_completion_tokens": min(max(max_tokens * 3, 16000), 64000)},
+    desired_efforts = [
+        effort
+        for effort in _reasoning_efforts_for(config, phase=phase, reasoning_efforts=reasoning_efforts)
+        if (config.base_url, config.model, effort) not in _REASONING_EFFORT_UNSUPPORTED
     ]
+    reasoning_active = bool(desired_efforts)
+    plain: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens}
+    formatted: dict[str, Any] = dict(plain)
+    if model_key not in _JSON_FORMAT_UNSUPPORTED:
+        formatted = {"response_format": {"type": "json_object"}, **plain}
+    variants: list[dict[str, Any]] = []
+    for effort in desired_efforts:
+        variants.append({**formatted, "reasoning_effort": effort})
+    variants.append(formatted if not desired_efforts else plain)
+    if not desired_efforts and formatted != plain:
+        variants.append(plain)
+    if reasoning_active:
+        # Last resort (reasoning endpoints only): reasoning models at
+        # default reasoning can spend most of the budget thinking and return
+        # empty content at the caller's cap (measured: 5,155 reasoning
+        # tokens on one Phase-1 window). Escalate instead of failing.
+        variants.append({"max_completion_tokens": min(max(max_tokens * 3, 16000), 64000)})
 
     last_error: Exception | None = None
     last_parse_error: FactCheckError | None = None
@@ -715,6 +872,12 @@ def _chat_json(
                 # This model/endpoint rejects response_format; don't retry
                 # it on every subsequent call.
                 _JSON_FORMAT_UNSUPPORTED.add(model_key)
+            if status == 400 and "reasoning_effort" in variant:
+                # This model/endpoint rejects that reasoning_effort value;
+                # cache it per (base_url, model, effort) like response_format.
+                _REASONING_EFFORT_UNSUPPORTED.add(
+                    (config.base_url, config.model, str(variant.get("reasoning_effort")))
+                )
             if index + 1 < len(variants):
                 logger.info(
                     "LLM request variant %d failed (%s); retrying with a simpler request format.",
@@ -855,6 +1018,9 @@ def extract_claims(
     chunks: Sequence[TranscriptChunk],
     client: OpenAI,
     config: LLMConfig,
+    *,
+    fast_client: OpenAI | None = None,
+    video_title: str | None = None,
 ) -> list[ExtractedClaim]:
     """Phase 1: identify claims across overlapping windows.
 
@@ -867,9 +1033,13 @@ def extract_claims(
     claims: list[ExtractedClaim] = []
     seen_claim_triggers: set[tuple[str, float]] = set()
     seen_chunk_assertions: set[tuple[int, str]] = set()
-    # Arabic allowance is judged on the whole part transcript, not one chunk
-    # (see _is_arabic_dominant_script): a single Urdu-script Whisper chunk in
-    # an otherwise Hindi/English transcript must not legitimise Arabic claims.
+    # Phase 1 runs on the fast provider config (LLM_FAST_*; defaults to the
+    # primary provider). A separate client is only needed when the endpoint
+    # or key differs — callers pass ``fast_client`` in that case.
+    phase1_config = _fast_config(config)
+    phase1_client = fast_client or client
+    cleaned_video_title = _clean_text(video_title or "", 300)
+    title_block = f"Video Title: {cleaned_video_title}\n\n" if cleaned_video_title else ""
     transcript_arabic_dominant = _is_arabic_dominant_script(" ".join(c.text for c in chunks))
 
     def _parse_batch(data: dict[str, Any], batch: list[TranscriptChunk]) -> tuple[list[ExtractedClaim], dict[str, int]]:
@@ -980,20 +1150,19 @@ def extract_claims(
                 importance = 5.0
             importance = max(1.0, min(10.0, importance))
 
-            # Script-drift guard (see _guard_claim_script): judged against the
-            # part transcript's dominant script and placed before the dedupe
-            # keys so a drifted claim cannot pollute them or the queries.
+            # Unconditional script guard (see _guard_claim_script), placed
+            # before the dedupe keys so a drifted claim cannot pollute them
+            # or the queries. Unrecoverable claims are filtered out.
             guard_fallback = (
                 assertion
                 if not _ARABIC_SCRIPT_RE.search(assertion or "")
                 else primary_query_en
             )
-            guarded_claim = _guard_claim_script(
-                claim_text,
-                chunk.text,
-                guard_fallback,
-                allow_arabic=transcript_arabic_dominant,
-            )
+            guarded_claim = _guard_claim_script(claim_text, chunk.text, guard_fallback)
+            if not guarded_claim:
+                stats["filtered"] += 1
+                stats["empty_claim"] += 1
+                continue
             if guarded_claim != claim_text:
                 if search_query == claim_text:
                     search_query = _truncate(guarded_claim, 200)
@@ -1031,6 +1200,7 @@ def extract_claims(
                     primary_query_en=primary_query_en,
                     counterevidence_query_en=counterevidence_query_en,
                     source_arabic_dominant=transcript_arabic_dominant,
+                    video_title=cleaned_video_title,
                 )
             )
         return accepted, stats
@@ -1043,6 +1213,7 @@ def extract_claims(
             {
                 "role": "user",
                 "content": (
+                    f"{title_block}"
                     f"Transcript window {batch[0].start:.2f}s-{batch[-1].end:.2f}s "
                     f"(chunk_ids {batch[0].chunk_id}-{batch[-1].chunk_id}; timestamps in seconds):\n\n"
                     f"{transcript_text}\n\n"
@@ -1053,10 +1224,9 @@ def extract_claims(
                 ),
             },
         ]
-        # Generous cap: reasoning models (e.g. OpenCode Go Ember at default
-        # reasoning) spend much of the completion budget thinking before
-        # emitting JSON; 1800 starved real Phase-1 prompts into empty replies.
-        data = _chat_json(client, config, messages, max_tokens=16000, temperature=0.1)
+        # Provider-aware Phase-1 budget (see _phase_token_budget): generous
+        # on reasoning endpoints, lean on Groq-class endpoints.
+        data = _chat_json(phase1_client, phase1_config, messages, phase="phase1", temperature=0.1)
         accepted, stats = _parse_batch(data, list(batch))
         if not accepted:
             reason = "llm_returned_empty_list" if stats["raw"] == 0 else "all_filtered"
@@ -1084,6 +1254,7 @@ def extract_claims(
                     {
                         "role": "user",
                         "content": (
+                            f"{title_block}"
                             f"Transcript window {batch[0].start:.2f}s-{batch[-1].end:.2f}s "
                             f"(chunk_ids {batch[0].chunk_id}-{batch[-1].chunk_id}; timestamps in seconds):\n\n"
                             f"{transcript_text}\n\n"
@@ -1098,7 +1269,7 @@ def extract_claims(
                     },
                 ]
                 try:
-                    fallback_data = _chat_json(client, config, fallback_messages, max_tokens=16000, temperature=0.1)
+                    fallback_data = _chat_json(phase1_client, phase1_config, fallback_messages, phase="phase1", temperature=0.1)
                     fallback_accepted, fallback_stats = _parse_batch(fallback_data, list(batch))
                     if fallback_accepted:
                         logger.info(
@@ -1498,7 +1669,10 @@ def _format_search_results(results: Sequence[dict[str, str]]) -> str:
 
 
 def _claim_verdict_block(claim: ExtractedClaim, results: Sequence[dict[str, str]]) -> str:
+    video_title = _clean_text(getattr(claim, "video_title", "") or "", 300)
+    title_line = f"Video Title: {video_title}\n" if video_title else ""
     return (
+        f"{title_line}"
         f'Claim spoken in the video: "{claim.claim}"\n'
         f"Testable assertion: \"{_truncate(getattr(claim, 'assertion', '') or claim.claim, 420)}\"\n"
         f"Specific data to find: \"{_truncate(getattr(claim, 'specific_detail', ''), 280) or '(from claim text)'}\"\n"
@@ -1535,7 +1709,7 @@ def verify_claim(
         },
     ]
 
-    data = _chat_json(client, config, messages, max_tokens=12000, temperature=0.0)
+    data = _chat_json(client, config, messages, phase="phase2", temperature=0.0)
     return _trigger_from_verdict_data(claim, results, data)
 
 
@@ -1576,8 +1750,14 @@ def _trigger_from_verdict_data(
         )
         return None
 
-    headline = _clean_headline(data.get("headline")) or DEFAULT_HEADLINES[verdict]
-    explanation = _clean_explanation(data.get("explanation")) or DEFAULT_EXPLANATIONS[verdict]
+    # Unconditional Perso-Arabic guard on every UI field (never exempted by
+    # an Arabic/Urdu-script source): clean or fall back to verdict defaults.
+    headline = _sanitize_ui_field(
+        _clean_headline(data.get("headline")), DEFAULT_HEADLINES[verdict]
+    ) or DEFAULT_HEADLINES[verdict]
+    explanation = _sanitize_ui_field(
+        _clean_explanation(data.get("explanation")), DEFAULT_EXPLANATIONS[verdict]
+    ) or DEFAULT_EXPLANATIONS[verdict]
 
     # Self-consistency guards (adapted from live-fact-checker): a VERIFIED
     # verdict whose own explanation/counterevidence assessment reports contrary
@@ -1618,7 +1798,7 @@ def _trigger_from_verdict_data(
             )
             return None
 
-    voice_script = _clean_voice_script(data.get("voice_script"))
+    voice_script = _sanitize_ui_field(_clean_voice_script(data.get("voice_script")))
     if not voice_script:
         if verdict == "VERIFIED":
             voice_script = f"Facts checked. {headline}."
@@ -1635,19 +1815,19 @@ def _trigger_from_verdict_data(
             for result in results[:2]
         ]
 
+    guarded_claim = _guard_claim_script(claim.claim, claim.context, claim.assertion)
+    if not guarded_claim:
+        logger.info(
+            "Skipping claim whose Arabic-script text is unrecoverable (script_guard_empty): %r",
+            _truncate(claim.claim, 90),
+        )
+        return None
     return {
         "trigger_sec": round(claim.trigger_sec, 3),
         "verdict": verdict,
         "sticker": VERDICT_TO_STICKER[verdict],
         "headline": headline,
-        # Transcript-level flag governs: a lone Urdu-script chunk (Whisper
-        # script flip) does not legitimise an Arabic claim.
-        "claim": _guard_claim_script(
-            claim.claim,
-            claim.context,
-            claim.assertion,
-            allow_arabic=claim.source_arabic_dominant,
-        ),
+        "claim": guarded_claim,
         "explanation": explanation,
         "voice_script": voice_script,
         "sources": sources,
@@ -2017,12 +2197,11 @@ def _verify_claim_batch(
             ),
         },
     ]
-    max_tokens = min(32000, max(12000, 4000 * len(items)))
     attempt = 0
     data: dict[str, Any]
     while True:
         try:
-            data = _chat_json(client, config, messages, max_tokens=max_tokens, temperature=0.0)
+            data = _chat_json(client, config, messages, phase="phase2", batch_claims=len(items), temperature=0.0)
             pacer.on_success(attempt > 0)
             break
         except FactCheckError as exc:
@@ -2083,24 +2262,28 @@ def _verify_claim_batch(
 
 
 def get_phase2_batch_size() -> int:
-    """Claims per batched Phase-2 LLM call (default 4, clamped 1-8)."""
-    return max(1, min(8, _env_int("PHASE2_BATCH_SIZE", 4)))
+    """Claims per batched Phase-2 LLM call (default 5, clamped 1-8)."""
+    return max(1, min(8, _env_int("PHASE2_BATCH_SIZE", 5)))
 
 
 def _verify_claims_sequentially(
     selected: Sequence[ExtractedClaim],
     client: OpenAI,
     config: LLMConfig,
+    *,
+    phase_callback: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Phase 2: parallel evidence fetch, then batched LLM verification.
 
     Name/signature retained for compatibility. Search evidence for all
     claims is fetched first (parallel, query-cached); verdicts then run in
-    batches of ``PHASE2_BATCH_SIZE`` claims per LLM call (default 4) with
+    batches of ``PHASE2_BATCH_SIZE`` claims per LLM call (default 5) with
     single-claim fallback per batch/omission. Workers share one adaptive
     pacing/backoff state; results are reassembled in claim order and
     trigger ids are chronological. The chronologically-first worker error
     (incl. exhausted rate-limit retries) propagates after the pool drains.
+    ``phase_callback(stage, detail)`` (optional) fires at each phase start:
+    ``"search"`` before evidence fetch, ``"verify"`` before verdict calls.
     """
     if not selected:
         return []
@@ -2108,7 +2291,7 @@ def _verify_claims_sequentially(
     if owns_cache:
         _begin_search_scan(force=True)
     try:
-        return _verify_claims_inner(list(selected), client, config)
+        return _verify_claims_inner(list(selected), client, config, phase_callback=phase_callback)
     finally:
         if owns_cache:
             _SEARCH_CACHE_VAR.set(None)
@@ -2118,6 +2301,8 @@ def _verify_claims_inner(
     selected: list[ExtractedClaim],
     client: OpenAI,
     config: LLMConfig,
+    *,
+    phase_callback: Any | None = None,
 ) -> list[dict[str, Any]]:
     pacer = _Phase2Pacer()
     workers = max(1, min(5, _env_int("PHASE2_CONCURRENCY", 4), len(selected)))
@@ -2131,6 +2316,8 @@ def _verify_claims_inner(
     errors: dict[int, BaseException] = {}
 
     # Phase A: fetch multi-source evidence for every claim in parallel.
+    if phase_callback is not None:
+        phase_callback("search", {"claims": len(selected), "sources": 0})
     evidence_by_index: dict[int, list[dict[str, str]]] = {}
     if workers == 1:
         for index, claim in enumerate(selected):
@@ -2167,6 +2354,14 @@ def _verify_claims_inner(
             runnable.append((index, claim, evidence))
 
     # Phase B: verify in batches (one structured LLM call per batch).
+    if phase_callback is not None:
+        phase_callback(
+            "verify",
+            {
+                "claims": len(runnable),
+                "sources": sum(len(ev) for _, _, ev in runnable),
+            },
+        )
     batches = [runnable[i : i + batch_size] for i in range(0, len(runnable), batch_size)]
     if workers == 1:
         for batch_index, batch in enumerate(batches):
@@ -2272,12 +2467,25 @@ def partition_chunks(chunks: Sequence[TranscriptChunk]) -> list[list[TranscriptC
     return parts or [ordered]
 
 
-def iter_part_timelines(url: str, segments: Sequence[dict[str, Any]]):
+def iter_part_timelines(
+    url: str,
+    segments: Sequence[dict[str, Any]],
+    *,
+    video_title: str | None = None,
+    step_callback: Any | None = None,
+):
     """Yield progressive part events, then a final done timeline.
 
     Events: {"kind": "meta", ...}, {"kind": "part", "part": i,
     "total_parts": N, "triggers": [...]}, {"kind": "done", "timeline": {...}}.
     Pacing (spacing + dynamic trigger cap) is enforced globally across parts.
+
+    Part 1 runs first as the priority lane and is yielded immediately;
+    Parts 2-N then run concurrently (``PART_CONCURRENCY`` workers, default
+    3) and are yielded in completion order via a thread-safe queue. Every
+    worker is submitted with ``_submit_fresh_context`` so contextvars never
+    collide. ``step_callback(step_id, status, message)`` (optional,
+    thread-safe) reports live progress per part.
     """
     if not segments:
         raise FactCheckError("No transcript segments were available to analyze.")
@@ -2291,70 +2499,176 @@ def iter_part_timelines(url: str, segments: Sequence[dict[str, Any]]):
     total_parts = len(parts)
     spacing = get_min_spacing_seconds()
     cap = get_max_triggers(duration)
-    kept: list[dict[str, Any]] = []
-    last_kept_sec: float | None = None
+    cleaned_title = _clean_text(video_title or "", 300) or None
 
     client = _make_client(config)
-    # One normalized-query search cache for the whole scan (all parts).
+    phase1_config = _fast_config(config)
+    fast_client = (
+        _make_client(phase1_config)
+        if (phase1_config.base_url, phase1_config.api_key) != (config.base_url, config.api_key)
+        else client
+    )
+
+    state_lock = threading.Lock()
+    kept: list[dict[str, Any]] = []
+    reserved = 0
+    # Trigger seconds already taken (reserved at selection, kept after
+    # verify). Completion-order parts are not chronological, so spacing is
+    # checked against every taken second, not just the last one.
+    taken_secs: list[float] = []
+
+    def _emit_step(step_id: str, status: str, message: str) -> None:
+        if step_callback is None:
+            return
+        try:
+            step_callback(step_id, status, message)
+        except Exception:  # noqa: BLE001 - telemetry must never fail a scan
+            logger.debug("step_callback failed for %s", step_id, exc_info=True)
+
+    def _process_part(part_index: int, part_chunks: Sequence[TranscriptChunk]) -> list[dict[str, Any]]:
+        nonlocal reserved
+        part_triggers: list[dict[str, Any]] = []
+        if not part_chunks:
+            return part_triggers
+        with state_lock:
+            if len(kept) + reserved >= cap:
+                return part_triggers
+        _emit_step(f"part{part_index}", "running", f"Part {part_index}/{total_parts}: Extracting checkable claims…")
+        claims = extract_claims(
+            part_chunks, client, config, fast_client=fast_client, video_title=cleaned_title
+        )
+        selected = select_paced_claims(claims, spacing, duration_sec=duration)
+        filtered: list[ExtractedClaim] = []
+        with state_lock:
+            for candidate in selected:
+                if any(abs(candidate.trigger_sec - taken) < spacing - 1e-9 for taken in taken_secs):
+                    continue
+                if len(kept) + reserved + len(filtered) >= cap:
+                    break
+                filtered.append(candidate)
+                taken_secs.append(candidate.trigger_sec)
+            reserved += len(filtered)
+        logger.info(
+            "Part %d/%d: %d claim(s) extracted, %d selected after %.1fs pacing (cap %d).",
+            part_index, total_parts, len(claims), len(filtered), spacing, cap,
+        )
+
+        def _phase_step(stage: str, detail: dict[str, Any]) -> None:
+            if stage == "search":
+                _emit_step(
+                    f"part{part_index}", "running",
+                    f"Part {part_index}/{total_parts}: Searching {detail.get('claims', 0)} claims (Brave, Google News, Wikipedia)…",
+                )
+            elif stage == "verify":
+                _emit_step(
+                    f"part{part_index}", "running",
+                    f"Part {part_index}/{total_parts}: Verifying {detail.get('claims', 0)} claims against {detail.get('sources', 0)} live sources…",
+                )
+
+        try:
+            raw_triggers = (
+                _verify_claims_sequentially(filtered, client, config, phase_callback=_phase_step)
+                if filtered
+                else []
+            )
+        finally:
+            with state_lock:
+                reserved -= len(filtered)
+        with state_lock:
+            for trigger in raw_triggers:
+                assigned = dict(trigger)
+                assigned["id"] = f"claim_{len(kept) + 1}"
+                kept.append(assigned)
+                part_triggers.append(assigned)
+        _emit_step(
+            f"part{part_index}", "done",
+            f"✓ Part {part_index}/{total_parts} armed — {len(part_triggers)} checkpoint(s) added",
+        )
+        return part_triggers
+
     _begin_search_scan(force=True)
     _SEARCH_SCAN_OWNER_VAR.set(True)
     try:
         yield {"kind": "meta", "total_parts": total_parts, "duration_sec": round(duration, 3)}
-        for part_index, part_chunks in enumerate(parts, start=1):
-            part_triggers: list[dict[str, Any]] = []
-            if part_chunks and len(kept) < cap:
-                claims = extract_claims(part_chunks, client, config)
-                selected = select_paced_claims(claims, spacing, duration_sec=duration)
-                filtered: list[ExtractedClaim] = []
-                for candidate in selected:
-                    if last_kept_sec is not None and candidate.trigger_sec - last_kept_sec < spacing - 1e-9:
+        _emit_step("split", "done", f"Splitting transcript into {total_parts} parallel part(s)…")
+        # Priority lane: Part 1 always arms first.
+        first_triggers = _process_part(1, parts[0]) if parts else []
+        yield {
+            "kind": "part",
+            "part": 1,
+            "total_parts": total_parts,
+            "triggers": first_triggers,
+        }
+        errors: dict[int, BaseException] = {}
+        if total_parts > 1:
+            _emit_step(
+                "parts-concurrent", "running",
+                f"Parts 2–{total_parts}: Running concurrent extraction & search…",
+            )
+            results_queue: queue.Queue = queue.Queue()
+
+            def _run_part(part_index: int, part_chunks: Sequence[TranscriptChunk]) -> None:
+                try:
+                    triggers = _process_part(part_index, part_chunks)
+                    results_queue.put((part_index, triggers, None))
+                except BaseException as exc:  # noqa: BLE001 - nothing re-raised below in order
+                    results_queue.put((part_index, [], exc))
+
+            workers = max(1, min(get_part_concurrency(), total_parts - 1))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-part") as pool:
+                for part_index in range(2, total_parts + 1):
+                    _submit_fresh_context(pool, _run_part, part_index, parts[part_index - 1])
+                received = 0
+                while received < total_parts - 1:
+                    part_index, part_triggers, error = results_queue.get()
+                    received += 1
+                    if error is not None:
+                        errors[part_index] = error
                         continue
-                    if len(kept) + len(filtered) >= cap:
-                        break
-                    filtered.append(candidate)
-                    last_kept_sec = candidate.trigger_sec
-                logger.info(
-                    "Part %d/%d: %d claim(s) extracted, %d selected after %.1fs pacing (cap %d).",
-                    part_index, total_parts, len(claims), len(filtered), spacing, cap,
-                )
-                raw_triggers = _verify_claims_sequentially(filtered, client, config) if filtered else []
-                for trigger in raw_triggers:
-                    assigned = dict(trigger)
-                    assigned["id"] = f"claim_{len(kept) + 1}"
-                    kept.append(assigned)
-                    part_triggers.append(assigned)
-            yield {
-                "kind": "part",
-                "part": part_index,
-                "total_parts": total_parts,
-                "triggers": part_triggers,
-            }
+                    yield {
+                        "kind": "part",
+                        "part": part_index,
+                        "total_parts": total_parts,
+                        "triggers": part_triggers,
+                    }
+            _emit_step("parts-concurrent", "done", f"✓ Parts 2–{total_parts} complete")
+            if errors:
+                raise errors[min(errors)]
+        kept_sorted = sorted(kept, key=lambda item: float(item.get("trigger_sec") or 0.0))
         yield {
             "kind": "done",
             "timeline": {
                 "url": url,
                 "deepfake_status": "SKIPPED",
                 "deepfake_analysis": _skipped_deepfake_analysis(),
-                "triggers": kept,
+                "triggers": kept_sorted,
             },
         }
     finally:
         _end_search_scan()
-        try:
-            client.close()
-        except Exception:
-            pass
+        for _client in {id(client): client, id(fast_client): fast_client}.values():
+            try:
+                _client.close()
+            except Exception:
+                pass
 
 
-def build_timeline(url: str, segments: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def build_timeline(
+    url: str,
+    segments: Sequence[dict[str, Any]],
+    *,
+    video_title: str | None = None,
+    step_callback: Any | None = None,
+) -> dict[str, Any]:
     """Run the complete fact-check pipeline and return the API timeline object."""
     timeline: dict[str, Any] | None = None
-    for event in iter_part_timelines(url, segments):
+    for event in iter_part_timelines(url, segments, video_title=video_title, step_callback=step_callback):
         if event.get("kind") == "done":
             timeline = event["timeline"]
     if timeline is None:  # pragma: no cover - iterator always yields done
         raise FactCheckError("Fact-check pipeline produced no timeline.")
     return timeline
+
 
 # Demo timeline (works without an LLM key / network)
 # ---------------------------------------------------------------------------
@@ -2472,6 +2786,12 @@ def analyze_text_claims(text: str) -> dict[str, Any]:
 
     config = get_llm_config()
     client = _make_client(config)
+    phase1_config = _fast_config(config)
+    phase1_client = (
+        _make_client(phase1_config)
+        if (phase1_config.base_url, phase1_config.api_key) != (config.base_url, config.api_key)
+        else client
+    )
 
     extraction_system = (
         "You are a fact-checking claim extractor. Extract concrete, verifiable factual claims "
@@ -2479,16 +2799,16 @@ def analyze_text_claims(text: str) -> dict[str, Any]:
         '{"claims": [{"claim": "...", "assertion": "...", "search_query": "...", "counterevidence_query": "..."}]}. '
         "Keep at most 8 claims. If there are no verifiable claims, return {\"claims\": []}. "
         'Output "claim" in crisp English (or verbatim Latin/Devanagari from the source text). '
-        "NEVER translate or output Arabic, Urdu, or any script not present in the source text."
+        "NEVER output Arabic or Urdu (Perso-Arabic) script in any field, even if the source text contains it; use crisp English (verbatim Latin/Devanagari only inside the claim quote)."
     )
     extracted_raw = _chat_json(
-        client=client,
-        config=config,
+        client=phase1_client,
+        config=phase1_config,
         messages=[
             {"role": "system", "content": extraction_system},
             {"role": "user", "content": f"Text to analyze:\n{cleaned}"},
         ],
-        max_tokens=1500,
+        phase="phase1",
         temperature=0.1,
     )
     raw_claims = extracted_raw.get("claims") or []
@@ -2504,11 +2824,11 @@ def analyze_text_claims(text: str) -> dict[str, Any]:
             item.get("counterevidence_query") or f"{search_query} fact check", max_length=200
         )
         assertion = _clean_text(item.get("assertion") or claim_text, max_length=320)
-        # Same script-drift guard as the video path, judged on the full text.
+        # Same unconditional script guard as the video path.
         text_arabic_dominant = _is_arabic_dominant_script(cleaned)
-        guarded_claim = _guard_claim_script(
-            claim_text, cleaned, assertion, allow_arabic=text_arabic_dominant
-        )
+        guarded_claim = _guard_claim_script(claim_text, cleaned, assertion)
+        if not guarded_claim:
+            continue
         if guarded_claim != claim_text:
             if search_query == claim_text:
                 search_query = _truncate(guarded_claim, 200)
@@ -2584,8 +2904,11 @@ def _truncate(text: str, max_length: int) -> str:
     return cut + "…"
 
 
-# Arabic / Perso-Arabic blocks: Arabic, Arabic Supplement, Arabic Extended-A.
-_ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+# Perso-Arabic blocks: Arabic, Arabic Supplement, Arabic Extended-A,
+# Arabic Presentation Forms-A/B. Used unconditionally on every UI field.
+_ARABIC_SCRIPT_RE = re.compile(
+    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
 _DEVANAGARI_SCRIPT_RE = re.compile(r"[\u0900-\u097F]")
 
 
@@ -2604,38 +2927,63 @@ def _is_arabic_dominant_script(text: str) -> bool:
     return arabic_count >= devanagari_count and arabic_count >= latin_count
 
 
+def _contains_arabic_script(text: str | None) -> bool:
+    return bool(text) and bool(_ARABIC_SCRIPT_RE.search(text or ""))
+
+
+def _strip_arabic_script(text: str | None) -> str:
+    return " ".join(_ARABIC_SCRIPT_RE.sub(" ", text or "").split())
+
+
 def _guard_claim_script(
     claim_text: str,
     source_text: str,
     assertion: str,
     *,
-    allow_arabic: bool | None = None,
+    allow_arabic: bool | None = None,  # accepted for call-site compat; IGNORED
 ) -> str:
-    """Replace an LLM claim that drifted into Arabic/Perso-Arabic script when
-    the source is not Arabic-dominant (e.g. an Arabic "translation" of a Hindi
-    quote, or verbatim Urdu-script text that Whisper flipped from Hindi).
-    ``allow_arabic`` should come from the whole-transcript dominance check;
-    when omitted it falls back to dominance of ``source_text`` itself.
-    Fallback: clean English assertion, else the source chunk with any Arabic
-    script stripped. Legitimate Arabic claims (Arabic-dominant source) pass
-    through untouched."""
-    if not claim_text or not _ARABIC_SCRIPT_RE.search(claim_text):
-        return claim_text
-    if allow_arabic is None:
-        allow_arabic = _is_arabic_dominant_script(source_text or "")
-    if allow_arabic:
-        return claim_text
-    if assertion and not _ARABIC_SCRIPT_RE.search(assertion):
+    """Replace any claim containing Perso-Arabic characters, unconditionally.
+
+    Arabic/Urdu script must never reach the HUD or TTS — not even when the
+    source transcript itself is Arabic/Urdu-script dominant (e.g. a Whisper
+    script flip). ``allow_arabic`` is accepted only so older call sites keep
+    working; it never exempts output. Fallback: clean English assertion,
+    else the source text with script stripped; ``"`` when unrecoverable
+    (callers skip the claim/trigger).
+    """
+    if not claim_text or not _contains_arabic_script(claim_text):
+        return claim_text or ""
+    replacement = ""
+    if assertion and not _contains_arabic_script(assertion):
         replacement = assertion
     else:
-        cleaned_source = " ".join(_ARABIC_SCRIPT_RE.sub(" ", source_text or "").split())
-        replacement = _truncate(cleaned_source, 280) if len(cleaned_source) >= 10 else (assertion or claim_text)
+        cleaned_source = _strip_arabic_script(source_text)
+        if len(cleaned_source) >= 10:
+            replacement = _truncate(cleaned_source, 280)
+        else:
+            cleaned_assertion = _strip_arabic_script(assertion)
+            replacement = _truncate(cleaned_assertion, 280) if len(cleaned_assertion) >= 10 else ""
+    if _contains_arabic_script(replacement):
+        replacement = ""
     logger.info(
-        "Script guard replaced Arabic-drifted claim %r with %r (source is not Arabic-dominant).",
+        "Script guard replaced Arabic-script claim %r with %r (unconditional guard).",
         _truncate(claim_text, 90),
         _truncate(replacement, 90),
     )
     return replacement
+
+
+def _sanitize_ui_field(value: str, fallback: str = "") -> str:
+    """Unconditionally strip Perso-Arabic script from a UI field.
+
+    Returns ``value`` untouched when clean; otherwise the script-stripped
+    text, or ``fallback`` when stripping leaves nothing usable. The result
+    is guaranteed free of Perso-Arabic characters.
+    """
+    if not _contains_arabic_script(value):
+        return value or ""
+    cleaned = _strip_arabic_script(value)
+    return cleaned if len(cleaned) >= 3 else (fallback or "")
 
 
 def _safe_http_url(value: Any) -> str | None:
