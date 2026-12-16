@@ -2344,7 +2344,10 @@ def _clean_text(value: Any, max_length: int = 500) -> str:
 
 
 def _normalize_for_match(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+    # Unicode-aware: keep letters/digits from every script (Devanagari
+    # included). An ASCII-only class silently emptied pure-Hindi claims,
+    # which then deduped against each other and were all filtered out.
+    return re.sub(r"[^\w]+", " ", value.lower(), flags=re.UNICODE).strip()
 
 
 def _truncate(text: str, max_length: int) -> str:

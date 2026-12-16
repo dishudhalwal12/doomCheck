@@ -1281,3 +1281,26 @@ def test_parallel_evidence_search_slow_io_no_context_crash(monkeypatch):
     )))
     out = fs._verify_claims_sequentially(claims, garbage_client, config)
     assert len(out) == 3
+
+
+def test_normalize_for_match_keeps_devanagari():
+    assert fs._normalize_for_match("वो शपथ अंबेडकर ने ली थी।") == "वो शपथ अंबेडकर ने ली थी"
+    assert fs._normalize_for_match("The WHO — 2021!") == "the who 2021"
+
+
+def test_extract_claims_hindi_no_digit_claim_accepted():
+    chunks = [
+        fs.TranscriptChunk(1, 0.0, 30.0, "वो शपथ अंबेडकर ने ली थी और सबने तालियां बजाईं।"),
+    ]
+    payload = json.dumps({"claims": [{
+        "chunk_id": 1, "claim": "वो शपथ अंबेडकर ने ली थी",
+        "assertion": "Ambedkar had taken the vows.",
+        "search_query": "अंबेडकर शपथ", "counterevidence_query": "अंबेडकर शपथ गलत",
+        "primary_query_en": "Ambedkar vows administered",
+        "counterevidence_query_en": "Ambedkar vows debunked",
+        "importance": 8,
+    }]})
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=30.0)
+    claims = fs.extract_claims(chunks, _SimpleFakeClient(payload), config)
+    assert len(claims) == 1
+    assert claims[0].claim.startswith("वो शपथ")
