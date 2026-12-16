@@ -281,6 +281,18 @@ def fetch_transcript_with_source(
 
     if platform == "youtube" and video_id:
         skip_any_language = False
+        # Fast path: a dense extension-supplied hint (browser page-context
+        # timedtext) skips the caption API entirely — often the only path
+        # that still works when YouTube rate-limits this IP (403/429), and
+        # always the cheapest. Sparse hints fall through to the
+        # density-scored caption tracks below; hint-derived results are
+        # never cached (the extension_hint kind gates that in main.py).
+        hint_segments = sanitize_transcript_segments(fallback_segments)
+        if hint_segments:
+            hint_metrics = _caption_density(hint_segments)
+            _log_caption_density(url, "extension_hint", hint_metrics)
+            if not _is_sparse_caption_track(hint_metrics):
+                return hint_segments, "extension_hint"
         try:
             primary_segments = _fetch_youtube_captions(video_id)
             primary_metrics = _caption_density(primary_segments)
@@ -299,14 +311,30 @@ def fetch_transcript_with_source(
             candidates: list[tuple[str, list[TranscriptSegment], dict[str, float]]] = [
                 ("captions", primary_segments, primary_metrics)
             ]
+            # Fetch hi+en concurrently (each call creates its own API client);
+            # collect first, then append in fixed hi/en order so density
+            # ties break deterministically regardless of completion order.
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            alt_by_language: dict[str, list[TranscriptSegment]] = {}
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = {
+                    pool.submit(_fetch_youtube_captions_for_language, video_id, language): language
+                    for language in ("hi", "en")
+                }
+                for future in as_completed(futures):
+                    language = futures[future]
+                    try:
+                        alt_segments = future.result()
+                    except Exception as exc:  # noqa: BLE001 - try remaining tracks
+                        logger.info(
+                            "Caption track %s unavailable for %s (%s).", language, video_id, exc,
+                        )
+                        continue
+                    if alt_segments:
+                        alt_by_language[language] = alt_segments
             for language in ("hi", "en"):
-                try:
-                    alt_segments = _fetch_youtube_captions_for_language(video_id, language)
-                except Exception as exc:  # noqa: BLE001 - try remaining tracks
-                    logger.info(
-                        "Caption track %s unavailable for %s (%s).", language, video_id, exc,
-                    )
-                    continue
+                alt_segments = alt_by_language.get(language)
                 if alt_segments:
                     alt_metrics = _caption_density(alt_segments)
                     _log_caption_density(url, f"captions_{language}", alt_metrics)

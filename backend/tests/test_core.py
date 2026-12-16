@@ -420,6 +420,44 @@ def test_sparse_caption_branch_ignores_any_language(monkeypatch):
     assert segments == hi_dense
 
 
+def _hint_track(words_per_line):
+    return [
+        {"start": float(s), "end": float(s + 5), "text": " ".join(["word"] * words_per_line)}
+        for s in range(0, 300, 5)
+    ]
+
+
+def test_dense_extension_hint_skips_caption_api(monkeypatch):
+    # Fast path: a dense page-context hint must return immediately without
+    # touching the caption API (the path that still works under 403/429).
+    caption_calls = []
+
+    def forbidden_captions(video_id):
+        caption_calls.append(video_id)
+        raise AssertionError("caption API must not be called when a dense hint exists")
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", forbidden_captions)
+    hint = _hint_track(10)  # ~120 wpm over 305s -> not sparse
+    segments, kind = ts.fetch_transcript_with_source(
+        "https://www.youtube.com/watch?v=2gtgeTAdT5c", fallback_segments=hint
+    )
+    assert caption_calls == []
+    assert kind == "extension_hint"
+    assert segments == hint
+
+
+def test_sparse_extension_hint_falls_through_to_captions(monkeypatch):
+    # A sparse hint must not short-circuit: density-scored captions still win.
+    primary_dense = _hint_track(10)
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", lambda _vid: primary_dense)
+    sparse_hint = _hint_track(1)  # ~12 wpm over 305s -> sparse
+    segments, kind = ts.fetch_transcript_with_source(
+        "https://www.youtube.com/watch?v=2gtgeTAdT5c", fallback_segments=sparse_hint
+    )
+    assert kind == "captions"
+    assert segments == primary_dense
+
+
 # ---------------------------------------------------------------------------
 # Deepfake pure functions
 # ---------------------------------------------------------------------------
