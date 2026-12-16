@@ -20,14 +20,35 @@ function fail(message) {
 }
 
 let messageListener = null;
+let installedListener = null;
+let menuClickListener = null;
 const sentToTab = [];
 const sessionStore = new Map();
+const createdMenus = [];
+const executedScripts = [];
+let menuRemoveAllCalls = 0;
 
 const chromeFake = {
   runtime: {
     onMessage: {
       addListener: (fn) => { messageListener = fn; }
+    },
+    onInstalled: {
+      addListener: (fn) => { installedListener = fn; }
+    },
+    onStartup: {
+      addListener: () => {}
     }
+  },
+  contextMenus: {
+    create: (spec) => { createdMenus.push(spec); },
+    removeAll: async () => { menuRemoveAllCalls += 1; createdMenus.length = 0; },
+    onClicked: {
+      addListener: (fn) => { menuClickListener = fn; }
+    }
+  },
+  scripting: {
+    executeScript: async (call) => { executedScripts.push(call); }
   },
   storage: {
     session: {
@@ -66,8 +87,17 @@ const chunks = [joined.slice(0, cut), joined.slice(cut)];
 const encoder = new TextEncoder();
 
 let lastFetchBody = null;
+const contextFetches = [];
 async function fakeFetch(url, options) {
-  if (!String(url).endsWith("/analyze/stream")) throw new Error("unexpected url " + url);
+  const urlText = String(url);
+  if (urlText.endsWith("/analyze-text") || urlText.endsWith("/analyze-image")) {
+    contextFetches.push({ url: urlText, body: JSON.parse(options.body) });
+    const payload = urlText.endsWith("/analyze-text")
+      ? { claims: [{ verdict: "FALSE", claim: "c", explanation: "e" }], total_claims: 1 }
+      : { deepfake_analysis: { status: "COMPLETED", verdict: "AUTHENTIC", deepfake_score: 0.1 } };
+    return { ok: true, status: 200, json: async () => payload };
+  }
+  if (!urlText.endsWith("/analyze/stream")) throw new Error("unexpected url " + url);
   if (!options.headers["X-API-Key"]) throw new Error("missing api key header");
   lastFetchBody = JSON.parse(options.body);
   let i = 0;
@@ -144,6 +174,58 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   await sleep(50);
   if (!stateResponses.length || !stateResponses[0].state || stateResponses[0].state.status !== "complete") {
     fail("GET_SCAN_STATE did not return completed state");
+  }
+
+  // Persisted triggers accumulate for the popup Final Conclusion report.
+  const persistedIds = (finalState.triggers || []).map((t) => t.id);
+  if (JSON.stringify(persistedIds) !== JSON.stringify(["claim_1", "claim_2", "claim_3"])) {
+    fail("persisted triggers wrong: " + JSON.stringify(persistedIds));
+  }
+
+  // Context menus: removeAll first (duplicate-ID safe), then exactly 2 creates.
+  if (typeof installedListener !== "function") fail("onInstalled listener not registered");
+  if (typeof menuClickListener !== "function") fail("contextMenus.onClicked listener not registered");
+  installedListener();
+  await sleep(30);
+  if (menuRemoveAllCalls < 1) fail("contextMenus.removeAll was not called before create");
+  const menuIds = createdMenus.map((m) => m.id).sort();
+  if (JSON.stringify(menuIds) !== JSON.stringify(["doomfilter-deepfake-image", "doomfilter-factcheck-text"])) {
+    fail("context menus wrong: " + JSON.stringify(createdMenus));
+  }
+  installedListener();
+  await sleep(30);
+  if (createdMenus.length !== 2) fail("re-registering menus duplicated entries: " + createdMenus.length);
+
+  // Instant loading toast on click, then verdict fetch replaces it.
+  menuClickListener({ menuItemId: "doomfilter-factcheck-text", selectionText: "The moon is cheese." }, { id: 7 });
+  await sleep(30);
+  if (!executedScripts.length || executedScripts[0].func !== undefined && typeof executedScripts[0].func !== "function") {
+    fail("loading toast was not injected on menu click");
+  }
+  if (!String(executedScripts[0].args[0]).includes("Analyzing selection")) {
+    fail("first toast is not the loading toast: " + JSON.stringify(executedScripts[0].args));
+  }
+  await sleep(60);
+  if (!contextFetches.some((c) => c.url.endsWith("/analyze-text") && c.body.text === "The moon is cheese.")) {
+    fail("text menu did not call /analyze-text: " + JSON.stringify(contextFetches));
+  }
+
+  // data:image/ base64 right-clicks go to /analyze-image as base64 payload.
+  menuClickListener({ menuItemId: "doomfilter-deepfake-image", srcUrl: "data:image/png;base64,QUJD" }, { id: 7 });
+  await sleep(80);
+  const imgCall = contextFetches.find((c) => c.url.endsWith("/analyze-image"));
+  if (!imgCall || imgCall.body.image_base64 !== "QUJD" || imgCall.body.image_url) {
+    fail("data:image click did not send image_base64: " + JSON.stringify(contextFetches));
+  }
+
+  // blob: URLs never reach the backend and surface a clean error toast.
+  const fetchesBefore = contextFetches.length;
+  menuClickListener({ menuItemId: "doomfilter-deepfake-image", srcUrl: "blob:https://example.com/xyz" }, { id: 7 });
+  await sleep(40);
+  if (contextFetches.length !== fetchesBefore) fail("blob: URL unexpectedly reached the backend");
+  const lastToast = executedScripts[executedScripts.length - 1];
+  if (!String(lastToast.args[1]).includes("blob:")) {
+    fail("blob: error toast missing guidance: " + JSON.stringify(lastToast.args));
   }
 
   console.log("PASS background stream appends parts + forensics and persists state");

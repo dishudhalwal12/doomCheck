@@ -6,6 +6,7 @@
   "description": "Instant timestamped fact checks for YouTube, X, and Instagram \u2014 with an auto-pausing overlay and voice readout.",
   "permissions": [
     "activeTab",
+    "contextMenus",
     "scripting",
     "storage"
   ],

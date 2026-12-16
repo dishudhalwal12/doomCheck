@@ -72,6 +72,7 @@
       totalParts: 0,
       armed: 0,
       totalTriggers: 0,
+      triggers: [],
       firstTriggerSec: null,
       deepfakeAnalysis: null,
       detail: "",
@@ -81,6 +82,7 @@
 
     function noteTrigger(trigger) {
       state.armed += 1;
+      state.triggers.push(trigger);
       var sec = Number(trigger && trigger.trigger_sec);
       if (Number.isFinite(sec) && (state.firstTriggerSec === null || sec < state.firstTriggerSec)) {
         state.firstTriggerSec = sec;
@@ -213,4 +215,275 @@
     }
     return false;
   });
+
+  // ---------------------------------------------------------------------------
+  // Right-click superpowers: fact-check selected text / check image deepfake.
+  // Grafted onto the streaming worker. The click handler is registered at top
+  // level so the MV3 worker wakes reliably; an instant loading toast replaces
+  // itself with the verdict (or a clean error) when the backend responds.
+  // ---------------------------------------------------------------------------
+
+  // NOTE: this function is serialized and injected into the page via
+  // scripting.executeScript({ func }) -- it must stay fully self-contained
+  // (page globals only, DOM construction via createElement/textContent,
+  // zero innerHTML so Trusted Types policies accept it).
+  function showToastInPage(title, body, verdict, withLightning) {
+    var existing = document.getElementById("doomfilter-toast");
+    if (existing) existing.remove();
+
+    if (withLightning) {
+      var existingFx = document.getElementById("doomfilter-page-lightning");
+      if (existingFx) existingFx.remove();
+      var fx = document.createElement("div");
+      fx.id = "doomfilter-page-lightning";
+      Object.assign(fx.style, {
+        position: "fixed",
+        inset: "0",
+        zIndex: "2147483646",
+        pointerEvents: "none",
+        background:
+          "radial-gradient(circle at 80% 15%, rgba(16, 185, 129, 0.30), rgba(7, 9, 11, 0.55) 65%)",
+        transition: "opacity 0.5s ease-out",
+        opacity: "1"
+      });
+      var svgNS = "http://www.w3.org/2000/svg";
+      var svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", "0 0 100 100");
+      svg.setAttribute("preserveAspectRatio", "none");
+      Object.assign(svg.style, {
+        width: "100%",
+        height: "100%",
+        filter: "drop-shadow(0 0 12px #10B981)"
+      });
+      var path = document.createElementNS(svgNS, "path");
+      path.setAttribute("d", "M78 0 L68 28 L77 32 L62 68 L71 72 L55 100");
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", "#00E59B");
+      path.setAttribute("stroke-width", "0.8");
+      svg.appendChild(path);
+      fx.appendChild(svg);
+      document.body.appendChild(fx);
+      setTimeout(function () {
+        fx.style.opacity = "0";
+        setTimeout(function () { fx.remove(); }, 550);
+      }, 1500);
+    }
+
+    var verdictUpper = String(verdict || "").toUpperCase();
+    var isDanger =
+      verdictUpper === "FALSE" || verdictUpper === "MISLEADING" ||
+      verdictUpper === "OUT_OF_CONTEXT" || verdictUpper === "DEEPFAKE_DETECTED" ||
+      verdictUpper === "SUSPICIOUS_MANIPULATION" || verdictUpper === "ERROR";
+    var isSafe = verdictUpper === "VERIFIED" || verdictUpper === "AUTHENTIC";
+
+    var toast = document.createElement("div");
+    toast.id = "doomfilter-toast";
+    Object.assign(toast.style, {
+      position: "fixed",
+      top: "18px",
+      right: "18px",
+      zIndex: "2147483647",
+      maxWidth: "390px",
+      padding: "14px 16px",
+      borderRadius: "12px",
+      background: "rgba(7, 9, 11, 0.94)",
+      color: "#F5F5F7",
+      fontFamily: "system-ui, -apple-system, sans-serif",
+      fontSize: "13px",
+      lineHeight: "1.45",
+      boxShadow: "0 0 28px rgba(16, 185, 129, 0.22), 0 12px 32px rgba(0, 0, 0, 0.65)",
+      border: isDanger ? "1px solid rgba(225, 29, 72, 0.55)" : "1px solid rgba(16, 185, 129, 0.5)"
+    });
+
+    var header = document.createElement("div");
+    header.style.display = "flex";
+    header.style.justifyContent = "space-between";
+    header.style.alignItems = "center";
+    header.style.marginBottom = "6px";
+
+    var titleEl = document.createElement("strong");
+    titleEl.textContent = verdict ? title + " \u00b7 " + verdict : title;
+    titleEl.style.fontSize = "13px";
+    titleEl.style.letterSpacing = "0.04em";
+    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#00E59B" : "#F5F5F7";
+
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "\u00d7";
+    closeBtn.setAttribute("aria-label", "Dismiss");
+    Object.assign(closeBtn.style, {
+      background: "transparent",
+      border: "none",
+      color: "rgba(245, 245, 247, 0.55)",
+      fontSize: "18px",
+      cursor: "pointer",
+      padding: "0 4px"
+    });
+    closeBtn.addEventListener("click", function () { toast.remove(); });
+
+    header.appendChild(titleEl);
+    header.appendChild(closeBtn);
+
+    var bodyEl = document.createElement("div");
+    bodyEl.textContent = body;
+    bodyEl.style.whiteSpace = "pre-wrap";
+
+    toast.appendChild(header);
+    toast.appendChild(bodyEl);
+    document.body.appendChild(toast);
+  }
+
+  function renderToast(tabId, title, body, verdict, withLightning) {
+    if (!tabId || !ext.scripting || typeof ext.scripting.executeScript !== "function") {
+      return Promise.resolve();
+    }
+    return ext.scripting
+      .executeScript({
+        target: { tabId: tabId },
+        func: showToastInPage,
+        args: [title, body, verdict || "", Boolean(withLightning)]
+      })
+      .catch(function () {});
+  }
+
+  async function backendApiKey() {
+    try {
+      if (ext.storage && ext.storage.local) {
+        var stored = await ext.storage.local.get({ doomfilterApiKey: "" });
+        return String((stored && stored.doomfilterApiKey) || "").trim();
+      }
+    } catch (error) {}
+    return "";
+  }
+
+  async function postAnalyzeJson(path, payload) {
+    var headers = { "Content-Type": "application/json" };
+    var key = await backendApiKey();
+    if (key) headers["X-API-Key"] = key;
+    return fetch(BACKEND_URL + path, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(payload)
+    });
+  }
+
+  async function handleTextCheck(tabId, selectionText) {
+    try {
+      var resp = await postAnalyzeJson("/analyze-text", { text: selectionText });
+      var data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) {
+        renderToast(tabId, "DoomFilter Error", data.detail || "Request failed.", "ERROR", false);
+        return;
+      }
+      var claims = Array.isArray(data.claims) ? data.claims : [];
+      if (!claims.length) {
+        renderToast(tabId, "DoomFilter", "No verifiable factual claims found in selection.", "", true);
+        return;
+      }
+      var summary = claims
+        .slice(0, 3)
+        .map(function (c) { return "[" + (c.verdict || "INFO") + "] " + c.claim + "\n" + c.explanation; })
+        .join("\n\n");
+      renderToast(tabId, "DoomFilter \u00b7 Text", summary, claims[0].verdict || "", true);
+    } catch (error) {
+      renderToast(tabId, "DoomFilter Error", "Backend unreachable at " + BACKEND_URL + ".", "ERROR", false);
+    }
+  }
+
+  async function handleImageCheck(tabId, srcUrl) {
+    var payload = null;
+    if (srcUrl.indexOf("data:image/") === 0 && srcUrl.indexOf(";base64,") !== -1) {
+      payload = { image_base64: srcUrl.slice(srcUrl.indexOf(";base64,") + ";base64,".length) };
+    } else if (srcUrl.indexOf("http://") === 0 || srcUrl.indexOf("https://") === 0) {
+      payload = { image_url: srcUrl };
+    }
+    if (!payload) {
+      var why = srcUrl.indexOf("blob:") === 0
+        ? "blob: image URLs can't be fetched by the backend. Try right-clicking the image where it is rendered on the page."
+        : "This image URL can't be fetched by the backend.";
+      renderToast(tabId, "DoomFilter \u00b7 Image", why, "ERROR", false);
+      return;
+    }
+    try {
+      var resp = await postAnalyzeJson("/analyze-image", payload);
+      var data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) {
+        renderToast(tabId, "DoomFilter Error", data.detail || "Image analysis failed.", "ERROR", false);
+        return;
+      }
+      var df = data.deepfake_analysis || {};
+      function pct(value) {
+        return typeof value === "number" ? Math.round(value * 100) + "%" : "N/A";
+      }
+      var msg =
+        "Score: " + pct(df.deepfake_score) + " (ViT: " + pct(df.visual_vit_prob) +
+        ", FFT: " + pct(df.fft_artifact_score) + ")\nStatus: " + (df.status || "UNKNOWN");
+      renderToast(tabId, "DoomFilter \u00b7 Image", msg, df.verdict || "UNKNOWN", true);
+    } catch (error) {
+      renderToast(tabId, "DoomFilter Error", "Backend unreachable at " + BACKEND_URL + ".", "ERROR", false);
+    }
+  }
+
+  function registerContextMenus() {
+    if (!ext.contextMenus || typeof ext.contextMenus.create !== "function") {
+      return;
+    }
+    function createMenus() {
+      try {
+        ext.contextMenus.create({
+          id: "doomfilter-factcheck-text",
+          title: "DoomFilter: Fact-Check Selected Text",
+          contexts: ["selection"]
+        });
+        ext.contextMenus.create({
+          id: "doomfilter-deepfake-image",
+          title: "DoomFilter: Check Image for Deepfake",
+          contexts: ["image"]
+        });
+      } catch (error) {
+        /* duplicate IDs or unsupported context: menus are best-effort */
+      }
+    }
+    try {
+      var removed = null;
+      if (typeof ext.contextMenus.removeAll === "function") {
+        removed = ext.contextMenus.removeAll();
+      }
+      if (removed && typeof removed.then === "function") {
+        removed.then(createMenus, createMenus);
+      } else {
+        createMenus();
+      }
+    } catch (error) {
+      createMenus();
+    }
+  }
+
+  if (ext.runtime && typeof ext.runtime.onInstalled === "object" && ext.runtime.onInstalled.addListener) {
+    ext.runtime.onInstalled.addListener(function () {
+      registerContextMenus();
+    });
+  }
+  if (ext.runtime && ext.runtime.onStartup && typeof ext.runtime.onStartup.addListener === "function") {
+    ext.runtime.onStartup.addListener(function () {
+      registerContextMenus();
+    });
+  }
+  if (
+    ext.contextMenus &&
+    ext.contextMenus.onClicked &&
+    typeof ext.contextMenus.onClicked.addListener === "function"
+  ) {
+    ext.contextMenus.onClicked.addListener(function (info, tab) {
+      var tabId = tab && tab.id;
+      if (!tabId || !info) return;
+      if (info.menuItemId === "doomfilter-factcheck-text" && info.selectionText) {
+        renderToast(tabId, "DoomFilter \u00b7 Analyzing selection...", "Running live web search & fact-check...", "", false);
+        handleTextCheck(tabId, info.selectionText);
+      } else if (info.menuItemId === "doomfilter-deepfake-image" && info.srcUrl) {
+        renderToast(tabId, "DoomFilter \u00b7 Scanning image...", "Analyzing image for AI-generated / deepfake artifacts...", "", false);
+        handleImageCheck(tabId, info.srcUrl);
+      }
+    });
+  }
 })();
