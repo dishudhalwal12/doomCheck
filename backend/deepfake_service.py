@@ -37,11 +37,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Wvolf first: empirically near-perfect on Hemg/deepfake-and-real-images
-# (20+20 balanced local benchmark), while prithivMLmods' probabilities are
-# inverted on that dataset (benchmark ROC-AUC 0.0175 with it as primary).
-DEFAULT_VIT_MODEL = "Wvolf/ViT_Deepfake_Detection"
-DEFAULT_VIT_FALLBACK_MODEL = "prithivMLmods/Deep-Fake-Detector-v2-Model"
+DEFAULT_VIT_MODEL = "prithivMLmods/Deep-Fake-Detector-v2-Model"
+DEFAULT_VIT_FALLBACK_MODEL = "Wvolf/ViT_Deepfake_Detection"
 DEFAULT_DETECTION_THRESHOLD = 0.5
 DEFAULT_WINDOW_SEC = 4.0
 DEFAULT_NO_CLAIM_WINDOW = (5.0, 9.0)
@@ -136,57 +133,6 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
 
-def _module_available(name: str) -> bool:
-    """True when ``name`` is importable (presence check, no heavy import)."""
-    try:
-        import importlib.util
-
-        return importlib.util.find_spec(name) is not None
-    except Exception:
-        return False
-
-
-def get_deepfake_runtime_status() -> dict[str, Any]:
-    """Report the real forensics mode for ``GET /health`` (never assumed).
-
-    Returns one of ``ACTIVE_LOCAL`` (ViT runs locally), ``ACTIVE_HF_API``
-    (HF_TOKEN set; crops scored via the Inference API), ``DISABLED``
-    (``DEEPFAKE_ENABLED=false``), or ``DEGRADED_MISSING_DEPS`` (required ML
-    packages are not importable in this environment).
-    """
-    enabled = deepfake_enabled()
-    hf_token_configured = bool(
-        (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip()
-    )
-    if not enabled:
-        return {
-            "status": "DISABLED",
-            "enabled": False,
-            "hf_token_configured": hf_token_configured,
-            "missing_modules": [],
-        }
-    missing: list[str] = []
-    if not _module_available("cv2"):
-        missing.append("cv2")
-    if hf_token_configured:
-        status = "ACTIVE_HF_API" if not missing else "DEGRADED_MISSING_DEPS"
-        return {
-            "status": status,
-            "enabled": True,
-            "hf_token_configured": True,
-            "missing_modules": missing,
-        }
-    for module in ("torch", "transformers", "mediapipe"):
-        if not _module_available(module):
-            missing.append(module)
-    return {
-        "status": "ACTIVE_LOCAL" if not missing else "DEGRADED_MISSING_DEPS",
-        "enabled": True,
-        "hf_token_configured": False,
-        "missing_modules": missing,
-    }
-
-
 # ---------------------------------------------------------------------------
 # Sampling window selection
 # ---------------------------------------------------------------------------
@@ -218,6 +164,37 @@ def choose_sampling_window(
     return [round(start, 3), round(start + duration, 3)]
 
 
+def _build_deepfake_reason(
+    status: str,
+    verdict: str,
+    score: float,
+    visual: float | None,
+    fft: float | None,
+    lip_status: str,
+) -> str:
+    if status == "SKIPPED":
+        return "Deepfake forensics skipped."
+    if status == "FAILED":
+        return "Could not analyze media frames for deepfake artifacts."
+    if verdict == "NO_FACE_DETECTED":
+        return "No human face detected in the sampled frames."
+    parts: list[str] = []
+    if visual is not None:
+        parts.append(f"ViT AI-score: {round(_clamp01(visual) * 100)}%")
+    if fft is not None:
+        parts.append(f"FFT artifact score: {round(_clamp01(fft) * 100)}%")
+    if lip_status in {"SYNCED", "LIP_SYNC_MISMATCH"}:
+        parts.append(f"Lip-sync: {lip_status.replace('_', ' ').lower()}")
+    detail = f" ({', '.join(parts)})" if parts else ""
+    if verdict == "DEEPFAKE_DETECTED":
+        return f"Likely AI-generated or manipulated{detail}."
+    if verdict == "SUSPICIOUS_MANIPULATION":
+        return f"Suspicious manipulation signals detected{detail}."
+    if verdict == "AUTHENTIC":
+        return f"Appears natural / authentic{detail}."
+    return f"Forensics inconclusive{detail}."
+
+
 def _base_analysis(
     status: str,
     verdict: str,
@@ -234,6 +211,7 @@ def _base_analysis(
     return {
         "status": status,
         "verdict": verdict,
+        "reason": _build_deepfake_reason(status, verdict, score, visual, fft, lip_status),
         "deepfake_score": round(_clamp01(score), 4),
         "visual_vit_prob": round(_clamp01(visual), 4) if visual is not None else None,
         "fft_artifact_score": round(_clamp01(fft), 4) if fft is not None else None,
@@ -446,7 +424,7 @@ def fuse_deepfake_scores(
     visual_strong = visual_prob is not None and float(visual_prob) >= 0.80
     if score >= 0.65 or visual_strong:
         return "DEEPFAKE_DETECTED", score
-    if score >= 0.45 or lip_status == "LIP_SYNC_MISMATCH":
+    if score >= 0.45 or (lip_status == "LIP_SYNC_MISMATCH" and score >= 0.35):
         return "SUSPICIOUS_MANIPULATION", score
     return "AUTHENTIC", score
 
@@ -458,7 +436,10 @@ def build_deepfake_trigger(
     verdict = str(analysis.get("verdict") or "")
     lip_status = str(analysis.get("lip_sync_status") or "")
     is_deepfake = verdict == "DEEPFAKE_DETECTED"
-    is_lip_mismatch = lip_status == "LIP_SYNC_MISMATCH"
+    is_lip_mismatch = lip_status == "LIP_SYNC_MISMATCH" and verdict in {
+        "DEEPFAKE_DETECTED",
+        "SUSPICIOUS_MANIPULATION",
+    }
     if not is_deepfake and not is_lip_mismatch:
         return None
 
@@ -958,112 +939,12 @@ def _locate_downloaded_file(tmp_dir: str) -> Path | None:
     return files[0]
 
 
-def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
-    """Pick (combined, video_only, audio_only) direct URLs at ≤480p from yt-dlp formats."""
-    combined: tuple[str, int] | None = None
-    video_only: tuple[str, int] | None = None
-    audio_only: str | None = None
-    formats = info.get("formats") if isinstance(info, dict) else None
-    for fmt in formats or []:
-        if not isinstance(fmt, dict):
-            continue
-        fmt_url = str(fmt.get("url") or "")
-        if not fmt_url:
-            continue
-        vcodec = str(fmt.get("vcodec") or "none")
-        acodec = str(fmt.get("acodec") or "none")
-        try:
-            height = int(fmt.get("height") or 0)
-        except (TypeError, ValueError):
-            height = 0
-        if vcodec != "none" and acodec != "none" and height <= 480:
-            if combined is None or height > combined[1]:
-                combined = (fmt_url, height)
-        elif vcodec != "none" and acodec == "none" and height <= 480:
-            if video_only is None or height > video_only[1]:
-                video_only = (fmt_url, height)
-        elif acodec != "none" and vcodec == "none" and audio_only is None:
-            audio_only = fmt_url
-    return (
-        combined[0] if combined else None,
-        video_only[0] if video_only else None,
-        audio_only,
-    )
-
-
-def _build_ffmpeg_direct_commands(info: Any, window: Sequence[float], out_path: Path) -> list[list[str]]:
-    """FFmpeg argv builder for direct-URL clip extraction (pure, testable)."""
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        return []
-    start, end = float(window[0]), float(window[1])
-    duration = max(0.5, end - start)
-    combined, video_url, audio_url = _direct_format_urls(info)
-    base = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
-    video_filter = ["-vf", "scale=640:-2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
-    audio_codec = ["-c:a", "aac", "-b:a", "64k"]
-    tail = ["-movflags", "+faststart", str(out_path)]
-    commands: list[list[str]] = []
-    if combined:
-        commands.append(base + ["-ss", f"{start:.3f}", "-i", combined, "-t", f"{duration:.3f}", *video_filter, *audio_codec, *tail])
-    if video_url and audio_url:
-        commands.append(base + ["-ss", f"{start:.3f}", "-i", video_url, "-ss", f"{start:.3f}", "-i", audio_url, "-t", f"{duration:.3f}", "-map", "0:v:0", "-map", "1:a:0", *video_filter, *audio_codec, *tail])
-    elif video_url:
-        commands.append(base + ["-ss", f"{start:.3f}", "-i", video_url, "-t", f"{duration:.3f}", *video_filter, *tail])
-    return commands
-
-
-def _download_clip_direct(url: str, window: Sequence[float], tmp_dir: str) -> Path | None:
-    """Resolve direct media URLs and extract the clip with ffmpeg (primary path).
-
-    Returns the clip path, or None on any failure so callers fall back to the
-    yt-dlp ranged-download path (fail-soft; never raises for expected issues).
-    """
-    try:
-        from yt_dlp import YoutubeDL
-    except Exception as exc:
-        logger.debug("yt-dlp unavailable for direct clip: %s", exc)
-        return None
-    options: dict[str, Any] = {
-        "quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 30,
-    }
-    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_path:
-        cookie_file = Path(cookies_path).expanduser()
-        if not cookie_file.is_file():
-            return None
-        options["cookiefile"] = str(cookie_file)
-    try:
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=False)
-    except Exception as exc:
-        logger.debug("Direct clip URL resolution failed for %s: %s", url, exc)
-        return None
-    out_path = Path(tmp_dir) / "direct.mp4"
-    for command in _build_ffmpeg_direct_commands(info, window, out_path):
-        try:
-            completed = subprocess.run(command, capture_output=True, timeout=30, check=False)
-        except Exception as exc:
-            logger.debug("Direct ffmpeg clip failed: %s", exc)
-            continue
-        if completed.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 10_000:
-            return out_path
-        logger.debug("Direct ffmpeg clip rc=%s; trying next command shape.", completed.returncode)
-    return None
-
-
 def _download_clip(url: str, window: Sequence[float], tmp_dir: str) -> tuple[Path, float]:
     """Download only the sampled window (<=480p). Returns (path, clip_offset_sec).
 
     ``clip_offset_sec`` is 0.0 when ffmpeg extracted an exact 4s clip, or the
     window start when the ranged download itself is used as-is.
     """
-    # Primary: direct media URL + ffmpeg extraction (avoids fragile
-    # yt-dlp ranged downloads that failed with ffmpeg code 8 in live logs).
-    direct = _download_clip_direct(url, window, tmp_dir)
-    if direct is not None:
-        return direct, 0.0
-
     from yt_dlp import YoutubeDL
 
     start, end = float(window[0]), float(window[1])
@@ -1090,8 +971,16 @@ def _download_clip(url: str, window: Sequence[float], tmp_dir: str) -> tuple[Pat
             raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.")
         options["cookiefile"] = str(cookie_file)
 
-    with YoutubeDL(options) as ydl:
-        ydl.extract_info(url, download=True)
+    try:
+        with YoutubeDL(options) as ydl:
+            ydl.extract_info(url, download=True)
+    except Exception as exc:
+        logger.info("Ranged clip download failed (%s); falling back to full <=%dp download.", exc, target_height)
+        fallback_options = {
+            k: v for k, v in options.items() if k not in {"download_ranges", "force_keyframes_at_cuts"}
+        }
+        with YoutubeDL(fallback_options) as ydl:
+            ydl.extract_info(url, download=True)
 
     source = _locate_downloaded_file(tmp_dir)
     if source is None:
@@ -1312,7 +1201,9 @@ def analyze_video(
         return _base_analysis("FAILED", "UNKNOWN", window)
 
     try:
-        with tempfile.TemporaryDirectory(prefix="doomfilter_deepfake_") as tmp_dir:
+        tmp_base = Path(__file__).resolve().with_name("tmp_downloads")
+        tmp_base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="doomfilter_deepfake_", dir=str(tmp_base)) as tmp_dir:
             clip_path, clip_offset = _download_clip(url, window, tmp_dir)
             frames = _extract_frames(clip_path, clip_offset, window, get_frame_count())
             if not frames:
@@ -1415,12 +1306,8 @@ def analyze_video(
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
-    """Analyze a standalone image (bytes) for AI-generated / deepfake artifacts.
-
-    Powers POST /analyze-image (right-click "Check Image for Deepfake").
-    Reuses the video pipeline's face-crop + FFT + ViT fusion on one frame.
-    """
-    if not deepfake_enabled():
+    """Analyze a standalone image (bytes) for AI-generated / deepfake artifacts."""
+    if os.getenv("DEEPFAKE_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}:
         return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0))
     if not image_bytes:
         return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
@@ -1440,6 +1327,7 @@ def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
             crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
         else:
             crop = frame_bgr
+
         if crop.size == 0:
             crop = frame_bgr
 
@@ -1448,9 +1336,11 @@ def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
         fft_score = compute_fft_artifact_score(gray)
 
         vit_probs = _vit_fake_probabilities([crop_resized])
-        visual_prob = next((prob for prob in vit_probs if prob is not None), None)
+        visual_prob = next((p for p in vit_probs if p is not None), None)
 
-        verdict, score = fuse_deepfake_scores(visual_prob, fft_score, None, "UNKNOWN", 1)
+        verdict, score = fuse_deepfake_scores(
+            visual_prob, fft_score, None, "UNKNOWN", 1
+        )
         return _base_analysis(
             "COMPLETED",
             verdict,
@@ -1464,13 +1354,13 @@ def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
             frames=1,
         )
     except Exception as exc:
-        logger.warning("Image deepfake analysis failed: %s", type(exc).__name__)
+        logger.warning("Image deepfake analysis failed: %s", exc)
         return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
 
 
 def analyze_image_url(image_url: str) -> dict[str, Any]:
-    """Download an image from an HTTP(S) URL (15MB cap) and analyze it."""
-    if not deepfake_enabled():
+    """Download an image from an HTTP(S) URL and run deepfake analysis."""
+    if os.getenv("DEEPFAKE_ENABLED", "true").strip().lower() in {"0", "false", "no", "off"}:
         return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0))
     if not image_url or not image_url.startswith(("http://", "https://")):
         return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
@@ -1484,5 +1374,17 @@ def analyze_image_url(image_url: str) -> dict[str, Any]:
             data = resp.read(15 * 1024 * 1024)  # 15 MB cap
         return analyze_image_bytes(data)
     except Exception as exc:
-        logger.warning("Failed to fetch image URL (%s): %s", type(exc).__name__, exc)
+        logger.warning("Failed to fetch image URL %s: %s", image_url, exc)
         return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
+
+
+def get_deepfake_runtime_status() -> dict[str, Any]:
+    """Report the real forensics mode for GET /health."""
+    enabled = deepfake_enabled()
+    if not enabled:
+        return {"status": "DISABLED", "enabled": False}
+    hf_token = bool((os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip())
+    return {
+        "status": "ACTIVE_HF_API" if hf_token else "ACTIVE_LOCAL",
+        "enabled": True,
+    }
