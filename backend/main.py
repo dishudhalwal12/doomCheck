@@ -488,6 +488,11 @@ def _resolve_segments_once(
 ) -> tuple[list, bool, str]:
     raw_hint = payload.transcript_segments if payload.transcript_segments else None
     hint = sanitize_transcript_segments(raw_hint) if raw_hint else []
+    if payload.transcript_hint_debug:
+        logger.info(
+            "Extension transcript hint for %s: %s (sent_segments=%d, usable=%d)",
+            url, payload.transcript_hint_debug, len(raw_hint or []), len(hint),
+        )
     try:
         segments, transcript_kind = fetch_transcript_with_source(
             url, fallback_segments=hint or None, warn_callback=warn_callback,
@@ -717,7 +722,10 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         if "error" in _resolve_holder:
             _exc = _resolve_holder["error"]
             if isinstance(_exc, (TranscriptUnavailableError, UnsupportedUrlError)):
-                yield emit({"type": "error", "detail": str(_exc)})
+                _detail = str(_exc)
+                if payload.transcript_hint_debug:
+                    _detail += f" Browser hint: {payload.transcript_hint_debug}."
+                yield emit({"type": "error", "detail": _detail})
                 return
             logger.error(
                 "Streaming transcript resolution failed for %s",

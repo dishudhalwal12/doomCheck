@@ -1305,6 +1305,9 @@ def _download_audio(url: str, tmp_dir: str) -> str:
     options: dict[str, Any] = {
         # Prefer the smallest audio-only m4a/mp3 stream; fall back to any low-bitrate audio.
         "format": "worstaudio[ext=m4a]/worstaudio[ext=mp3]/worstaudio/bestaudio",
+        # Same clients as subtitle fetches: avoids SABR/PO-token 403s the
+        # default WEB client increasingly returns for audio downloads.
+        "extractor_args": {"youtube": {"player_client": ["web_safari", "visionos", "android"]}},
         "outtmpl": os.path.join(tmp_dir, "audio.%(ext)s"),
         "noplaylist": True,
         "quiet": True,

@@ -1339,7 +1339,7 @@
         }
         return best;
       }
-      function collectPotCandidates(videoId) {
+      function collectPotCandidates(videoId, requirePot) {
         var urls = [];
         function consider(url) {
           var text = String(url || "");
@@ -1369,12 +1369,15 @@
             });
           }
         } catch (perfError) { /* ignore */ }
+        if (requirePot === false) {
+          return urls;
+        }
         return urls.filter(function (url) {
           return url.indexOf("pot=") !== -1;
         });
       }
       function findTranscriptParams(node, depth, seen) {
-        if (!node || typeof node !== "object" || depth > 14) {
+        if (!node || typeof node !== "object" || depth > 22) {
           return null;
         }
         if (seen.indexOf(node) !== -1) {
@@ -1402,7 +1405,7 @@
         }
       }
       function collectTranscriptSegments(node, out, depth) {
-        if (!node || typeof node !== "object" || depth > 16) {
+        if (!node || typeof node !== "object" || depth > 24) {
           return;
         }
         if (node.transcriptSegmentRenderer) {
@@ -1464,12 +1467,23 @@
               var playerEl = document.getElementById("movie_player");
               if (playerEl && typeof playerEl.loadModule === "function") {
                 try {
-                  playerEl.loadModule("captions");
+                  var loadResult = playerEl.loadModule("captions");
+                  if (loadResult && typeof loadResult.then === "function") {
+                    await loadResult;
+                  }
                 } catch (loadError) { /* fall through to click */ }
               }
               try {
                 ccButton.click();
               } catch (clickError) { /* ignore */ }
+              // If the first click landed before the module mounted, retry once.
+              await new Promise(function (resolve) { setTimeout(resolve, 250); });
+              try {
+                var ccAfterFirst = document.querySelector(".ytp-subtitles-button");
+                if (ccAfterFirst && ccAfterFirst.getAttribute("aria-pressed") !== "true") {
+                  ccAfterFirst.click();
+                }
+              } catch (retryError) { /* ignore */ }
               while (Date.now() < mintDeadline) {
                 candidates = collectPotCandidates(videoId);
                 if (candidates.length) {
@@ -1540,7 +1554,32 @@
             }
           }
         } else {
-          failures.push("tier1-no-pot-url");
+          // Last resort within Tier 1: any timedtext URL the player fetched
+          // for this video (some surfaces serve unsigned tracks that work).
+          var unsignedCandidates = collectPotCandidates(videoId, false);
+          if (unsignedCandidates.length) {
+            failures.push("tier1-unsigned-urls");
+            candidates = unsignedCandidates;
+          } else {
+            failures.push("tier1-no-pot-url");
+          }
+        }
+        if (candidates.length && failures.indexOf("tier1-unsigned-urls") !== -1) {
+          // fall through to the fetch loop below via the candidates path
+          try {
+            var unsignedResponse = await fetch(candidates[0] + (candidates[0].indexOf("fmt=") === -1 ? "&fmt=json3" : ""), { credentials: "include" });
+            if (unsignedResponse.ok) {
+              var unsignedBody = await unsignedResponse.text();
+              var unsignedSegments = parseTimedtextBody(unsignedBody);
+              if (unsignedSegments.length >= 3) {
+                return { segments: unsignedSegments, source: "pot-timedtext", debugReason: "unsigned-url" };
+              }
+            }
+            failures.push("tier1-unsigned-empty");
+          } catch (unsignedError) {
+            failures.push("tier1-unsigned-error");
+          }
+          candidates = [];
         }
 
         // Tier 2: get_transcript with SPA-staleness-guarded params source.
@@ -1570,6 +1609,16 @@
           } else {
             var apiKey = window.ytcfg && typeof window.ytcfg.get === "function" ? window.ytcfg.get("INNERTUBE_API_KEY") : "";
             var context = window.ytcfg && typeof window.ytcfg.get === "function" ? window.ytcfg.get("INNERTUBE_CONTEXT") : null;
+            if (!context || typeof context !== "object") {
+              context = {
+                client: {
+                  clientName: (window.ytcfg && window.ytcfg.get && window.ytcfg.get("INNERTUBE_CLIENT_NAME")) || "WEB",
+                  clientVersion: (window.ytcfg && window.ytcfg.get && window.ytcfg.get("INNERTUBE_CLIENT_VERSION")) || "2.20240101.00.00",
+                  hl: "en",
+                  gl: "US"
+                }
+              };
+            }
             if (!apiKey) {
               failures.push("tier2-no-api-key");
             } else {
