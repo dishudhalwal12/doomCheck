@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "DoomFilter — Instant Video Fact-Checker",
   "short_name": "DoomFilter",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Instant timestamped fact checks for YouTube, X, and Instagram — with an auto-pausing overlay and voice readout.",
   "permissions": [
     "activeTab",

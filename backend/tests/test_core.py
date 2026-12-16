@@ -291,30 +291,34 @@ def test_api_health_demo_and_cache_migration():
     import main
     from fastapi.testclient import TestClient
 
-    client = TestClient(main.app)
-    health = client.get("/health")
-    assert health.status_code == 200
-    assert health.json()["deepfake_status"] == "ACTIVE_V2"
+    with TestClient(main.app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["deepfake_status"] in {
+            "ACTIVE_LOCAL", "ACTIVE_HF_API", "DISABLED", "DEGRADED_MISSING_DEPS",
+        }
+        assert "llm_configured" in health.json()
+        assert "cache_ttl_hours" in health.json()
 
-    demo = client.get("/demo-timeline")
-    assert demo.status_code == 200
-    body = demo.json()
-    assert body["deepfake_analysis"]["status"] == "COMPLETED"
-    assert body["deepfake_status"] == "COMPLETED"
-    assert [t["trigger_sec"] for t in body["triggers"]] == [10.0, 25.0, 42.0]
+        demo = client.get("/demo-timeline")
+        assert demo.status_code == 200
+        body = demo.json()
+        assert body["deepfake_analysis"]["status"] == "COMPLETED"
+        assert body["deepfake_status"] == "COMPLETED"
+        assert [t["trigger_sec"] for t in body["triggers"]] == [10.0, 25.0, 42.0]
 
-    # V1-era cached timeline (no deepfake_analysis) migrates instead of erroring.
-    old_url = "https://youtu.be/pytestold01"
-    cache_db.save_timeline(old_url, {
-        "url": old_url,
-        "deepfake_status": "PENDING_V2",
-        "triggers": [{
-            "id": "claim_1", "trigger_sec": 5.0, "verdict": "FALSE",
-            "sticker": "HULK_NO_CAP", "headline": "Old", "claim": "Old claim.",
-            "explanation": "Old.", "voice_script": "Old.", "sources": [],
-        }],
-    })
-    migrated = client.post("/analyze", json={"url": old_url})
-    assert migrated.status_code == 200
-    assert migrated.json()["deepfake_analysis"]["status"] == "SKIPPED"
-    assert migrated.json()["deepfake_status"] == "SKIPPED"
+        # V1-era cached timeline (no deepfake_analysis) migrates instead of erroring.
+        old_url = "https://youtu.be/pytestold01"
+        cache_db.save_timeline(old_url, {
+            "url": old_url,
+            "deepfake_status": "PENDING_V2",
+            "triggers": [{
+                "id": "claim_1", "trigger_sec": 5.0, "verdict": "FALSE",
+                "sticker": "HULK_NO_CAP", "headline": "Old", "claim": "Old claim.",
+                "explanation": "Old.", "voice_script": "Old.", "sources": [],
+            }],
+        })
+        migrated = client.post("/analyze", json={"url": old_url})
+        assert migrated.status_code == 200
+        assert migrated.json()["deepfake_analysis"]["status"] == "SKIPPED"
+        assert migrated.json()["deepfake_status"] == "SKIPPED"

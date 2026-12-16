@@ -118,6 +118,8 @@
     timeline: null,
     triggers: [],
     triggeredIds: new Set(),
+    pendingTriggers: [],
+    pendingFireTimer: 0,
     armedLocationKey: null,
     pendingDemoCue: false,
     video: null,
@@ -557,6 +559,54 @@
         }
       }
     }
+
+    // A same-window trigger queued behind the card we just dismissed fires
+    // cleanly ~2s after Resume (see fireTrigger/fireNextPendingTrigger).
+    if (opts.resume && state.pendingTriggers.length) {
+      schedulePendingFire();
+    }
+  }
+
+  function clearPendingTriggers() {
+    state.pendingTriggers = [];
+    if (state.pendingFireTimer) {
+      window.clearTimeout(state.pendingFireTimer);
+      state.pendingFireTimer = 0;
+    }
+  }
+
+  function schedulePendingFire() {
+    if (state.pendingFireTimer || !state.pendingTriggers.length) {
+      return;
+    }
+    state.pendingFireTimer = window.setTimeout(function () {
+      state.pendingFireTimer = 0;
+      fireNextPendingTrigger();
+    }, 2000);
+  }
+
+  function fireNextPendingTrigger() {
+    if (!state.pendingTriggers.length || state.overlayTrigger || !state.enabled) {
+      return;
+    }
+    var video = state.video;
+    if (!video || !video.isConnected) {
+      clearPendingTriggers();
+      return;
+    }
+    var next = state.pendingTriggers[0];
+    var now = Number(video.currentTime);
+    // Playback was scrubbed far past the queued checkpoint while waiting:
+    // drop it (scrubbing back before it re-arms it via the normal path).
+    if (Number.isFinite(now) && now > next.trigger_sec + 30) {
+      state.pendingTriggers.shift();
+      if (state.pendingTriggers.length) {
+        schedulePendingFire();
+      }
+      return;
+    }
+    state.pendingTriggers.shift();
+    fireTrigger(next, video);
   }
 
   function resumeFromOverlay() {
@@ -1207,6 +1257,18 @@
       }
     }
 
+    // Queued same-window triggers ahead of the new position leave the queue
+    // and re-arm naturally through maybeTrigger when playback reaches them.
+    if (state.pendingTriggers.length) {
+      state.pendingTriggers = state.pendingTriggers.filter(function (pending) {
+        return pending.trigger_sec <= now;
+      });
+      if (!state.pendingTriggers.length && state.pendingFireTimer) {
+        window.clearTimeout(state.pendingFireTimer);
+        state.pendingFireTimer = 0;
+      }
+    }
+
     // If the open card belongs to a checkpoint that is now ahead of playback,
     // dismiss it without resuming; the user rewound on purpose.
     var active = state.overlayTrigger;
@@ -1308,6 +1370,14 @@
       if (state.triggeredIds.has(trigger.id)) {
         continue;
       }
+      // Same-window triggers queued behind an open card are deferred until
+      // ~2s after Resume (fireNextPendingTrigger), not fired inline here.
+      var isPending = state.pendingTriggers.some(function (pending) {
+        return pending.id === trigger.id;
+      });
+      if (isPending) {
+        continue;
+      }
       if (now + TRIGGER_TOLERANCE < trigger.trigger_sec) {
         break;
       }
@@ -1325,12 +1395,22 @@
       return;
     }
     state.triggeredIds.add(trigger.id);
-    // Same-instant checkpoints (e.g. a fact-check trigger plus the injected
-    // deepfake trigger for the same sampled window) pause once per cluster;
-    // scrubbing backward before them resets the whole cluster as usual.
+    // Same-window checkpoints (e.g. a fact-check trigger plus the injected
+    // deepfake trigger for the same sampled window): the highest-priority
+    // one (triggers are sorted deepfake-first) fires now; the rest are
+    // QUEUED, not marked fired, and fire ~2s after the user resumes.
     state.triggers.forEach(function (other) {
-      if (other !== trigger && Math.abs(other.trigger_sec - trigger.trigger_sec) <= TRIGGER_WINDOW_SEC) {
-        state.triggeredIds.add(other.id);
+      if (
+        other !== trigger &&
+        !state.triggeredIds.has(other.id) &&
+        Math.abs(other.trigger_sec - trigger.trigger_sec) <= TRIGGER_WINDOW_SEC
+      ) {
+        var alreadyPending = state.pendingTriggers.some(function (pending) {
+          return pending.id === other.id;
+        });
+        if (!alreadyPending) {
+          state.pendingTriggers.push(other);
+        }
       }
     });
 
@@ -1492,6 +1572,7 @@
     }
 
     detachVideo(state.video);
+    clearPendingTriggers();
     if (state.overlayTrigger) {
       closeOverlay({ resume: false, stopSpeech: true });
     }
@@ -1515,6 +1596,7 @@
     state.timeline = null;
     state.triggers = [];
     state.triggeredIds.clear();
+    clearPendingTriggers();
     state.pendingDemoCue = false;
     state.armedLocationKey = null;
     state.seekOrigin = null;
@@ -1709,6 +1791,7 @@
     state.timeline = clean;
     state.triggers = clean.triggers;
     state.triggeredIds.clear();
+    clearPendingTriggers();
     state.seekOrigin = null;
     state.armedLocationKey = currentLocationKey();
     state.pendingDemoCue = demo && clean.triggers.length > 0;
@@ -1752,6 +1835,9 @@
     var video = state.video;
     if (video && !video.paused && !video.seeking) {
       maybeTrigger(Number(video.currentTime), video);
+    }
+    if (!state.overlayTrigger && state.pendingTriggers.length) {
+      schedulePendingFire();
     }
   }
 

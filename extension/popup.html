@@ -59,7 +59,20 @@
         </span>
         <span class="btn-label">Test Demo Overlay</span>
       </button>
+      <button type="button" class="btn btn-force" id="forceBtn" disabled title="Bypass the cache and run a fresh scan of this video">
+        <span class="btn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
+          </svg>
+        </span>
+        <span class="btn-label">Force Rescan</span>
+      </button>
     </section>
+
+    <label class="api-key-row" for="apiKeyInput">
+      <span class="api-key-label">Backend API key <span class="api-key-optional">(optional)</span></span>
+      <input type="password" id="apiKeyInput" class="api-key-input" placeholder="Only if DOOMFILTER_API_KEY is set on the backend" autocomplete="off" spellcheck="false">
+    </label>
 
     <section class="toggle-row" id="toggleRow" aria-label="Playback and voice settings">
       <div class="toggle-copy">
@@ -99,7 +112,7 @@
     </section>
 
     <footer class="footer">
-      <span>Deepfake forensics: <strong>Active</strong></span>
+      <span id="forensicsFooter">Forensics: checking backend…</span>
       <span class="footer-dot" aria-hidden="true"></span>
       <span>Backend: 127.0.0.1:8000</span>
     </footer>

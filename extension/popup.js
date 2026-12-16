@@ -7,7 +7,6 @@
   var BACKEND_URL = "http://127.0.0.1:8000";
   var ANALYZE_TIMEOUT_MS = 15 * 60 * 1000;
   var DEMO_TIMEOUT_MS = 30 * 1000;
-  var VERIFY_HINT_DELAY_MS = 4500;
   var YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
   var els = {};
@@ -19,6 +18,8 @@
     actionSeq: 0,
     abortController: null,
     statusTimers: [],
+    elapsedTimer: 0,
+    apiKeyValue: "",
     initialized: false
   };
 
@@ -153,6 +154,40 @@
     };
   }
 
+  // Mirror of the backend cache-key canonicalization so a scan always sends
+  // the same URL string for the same video (watch?v= / x.com / instagram reel).
+  function canonicalizeScanUrl(rawUrl) {
+    try {
+      var url = new URL(rawUrl);
+      var host = url.hostname.toLowerCase();
+      var videoId = extractYouTubeId(url);
+      if (videoId) {
+        return "https://www.youtube.com/watch?v=" + videoId;
+      }
+      if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) {
+        url.protocol = "https:";
+        url.host = "x.com";
+        url.search = "";
+        url.hash = "";
+        url.pathname = url.pathname.replace(/\/+$/, "") || "/";
+        return url.href;
+      }
+      if (
+        host === "instagram.com" || host.endsWith(".instagram.com") ||
+        host === "instagr.am" || host.endsWith(".instagr.am")
+      ) {
+        var path = url.pathname.replace(/\/+$/, "");
+        path = path.replace(/^\/reels\//, "/reel/");
+        if (/^\/(?:reel|p|tv)\/[^/]+$/.test(path)) {
+          return "https://www.instagram.com" + path;
+        }
+      }
+    } catch (error) {
+      /* Fall through to the raw URL. */
+    }
+    return rawUrl;
+  }
+
   function formatTime(seconds) {
     var total = Math.max(0, Math.floor(Number(seconds) || 0));
     var hours = Math.floor(total / 3600);
@@ -187,8 +222,12 @@
     els.platformPill = document.getElementById("platformPill");
     els.scanBtn = document.getElementById("scanBtn");
     els.demoBtn = document.getElementById("demoBtn");
+    els.forceBtn = document.getElementById("forceBtn");
     els.scanBtnLabel = els.scanBtn.querySelector(".btn-label");
     els.demoBtnLabel = els.demoBtn.querySelector(".btn-label");
+    els.forceBtnLabel = els.forceBtn ? els.forceBtn.querySelector(".btn-label") : null;
+    els.apiKeyInput = document.getElementById("apiKeyInput");
+    els.forensicsFooter = document.getElementById("forensicsFooter");
     els.autoPauseToggle = document.getElementById("autoPauseToggle");
     els.toggleState = document.getElementById("toggleState");
     els.toggleRow = document.getElementById("toggleRow");
@@ -206,6 +245,47 @@
       clearTimeout(timer);
     });
     state.statusTimers = [];
+    if (state.elapsedTimer) {
+      clearInterval(state.elapsedTimer);
+      state.elapsedTimer = 0;
+    }
+  }
+
+  // Honest backend/forensics status in the footer (never hardcoded "Active").
+  async function refreshHealthStatus() {
+    if (!els.forensicsFooter) {
+      return;
+    }
+    var controller = new AbortController();
+    var timer = setTimeout(function () {
+      try {
+        controller.abort();
+      } catch (error) {
+        /* ignore */
+      }
+    }, 3000);
+    try {
+      var response = await fetch(BACKEND_URL + "/health", {
+        signal: controller.signal,
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        throw new Error("health HTTP " + response.status);
+      }
+      var data = await response.json();
+      var labels = {
+        ACTIVE_LOCAL: "Forensics: Active (Local)",
+        ACTIVE_HF_API: "Forensics: Active (HF API)",
+        DISABLED: "Forensics: Disabled",
+        DEGRADED_MISSING_DEPS: "Forensics: Degraded (missing ML deps)"
+      };
+      els.forensicsFooter.textContent =
+        labels[String((data && data.deepfake_status) || "").toUpperCase()] || "Forensics: Unknown";
+    } catch (error) {
+      els.forensicsFooter.textContent = "Backend offline";
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function setStatus(kind, title, detail) {
@@ -330,6 +410,9 @@
     var info = state.tabInfo;
     els.scanBtn.disabled = state.busy || !info.scanSupported;
     els.demoBtn.disabled = state.busy || !info.demoSupported;
+    if (els.forceBtn) {
+      els.forceBtn.disabled = state.busy || !info.scanSupported;
+    }
 
     els.scanBtn.title = info.scanSupported
       ? state.busy
@@ -346,14 +429,22 @@
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
     state.activeAction = state.busy ? action || null : null;
-    var scanning = state.busy && action === "scan";
+    var scanning = state.busy && (action === "scan" || action === "force");
+    var forcing = state.busy && action === "force";
     var demoing = state.busy && action === "demo";
     els.scanBtn.classList.toggle("is-busy", scanning);
     els.demoBtn.classList.toggle("is-busy", demoing);
+    if (els.forceBtn) {
+      els.forceBtn.classList.toggle("is-busy", forcing);
+      els.forceBtn.setAttribute("aria-busy", forcing ? "true" : "false");
+    }
     els.scanBtn.setAttribute("aria-busy", scanning ? "true" : "false");
     els.demoBtn.setAttribute("aria-busy", demoing ? "true" : "false");
     els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan This Video";
     els.demoBtnLabel.textContent = demoing ? "Arming demo…" : "Test Demo Overlay";
+    if (els.forceBtnLabel) {
+      els.forceBtnLabel.textContent = forcing ? "Rescanning…" : "Force Rescan";
+    }
     syncControls();
   }
 
@@ -415,6 +506,11 @@
           signal: controller.signal,
           cache: "no-store"
         });
+        if (state.apiKeyValue) {
+          fetchOptions.headers = Object.assign({}, fetchOptions.headers || {}, {
+            "X-API-Key": state.apiKeyValue
+          });
+        }
         response = await fetch(BACKEND_URL + path, fetchOptions);
       } catch (error) {
         if (error && error.name === "AbortError") {
@@ -863,7 +959,7 @@
   // Actions: Scan + Demo
   // -------------------------------------------------------------------------
 
-  async function handleScanClick() {
+  async function handleScanClick(forceRefresh) {
     if (state.busy) {
       return;
     }
@@ -874,26 +970,35 @@
       return;
     }
 
+    var isForce = Boolean(forceRefresh);
     var seq = ++state.actionSeq;
     var tabId = tab.id;
-    var requestUrl = tab.url;
+    var requestUrl = canonicalizeScanUrl(tab.url);
 
     clearStatusTimers();
-    setBusy(true, "scan");
-    setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio locally.");
-    setForensicsAnalyzing();
-    state.statusTimers.push(
-      setTimeout(function () {
-        if (seq !== state.actionSeq || !state.busy) {
-          return;
-        }
-        setStatus(
-          "loading",
-          "Verifying claims...",
-          "Transcribing if needed, extracting claims, searching the live web, and checking context."
-        );
-      }, VERIFY_HINT_DELAY_MS)
+    setBusy(true, isForce ? "force" : "scan");
+    setStatus(
+      "loading",
+      isForce ? "Force rescanning..." : "Fetching transcript...",
+      "Pulling timestamped captions or transcribing the audio locally. (0:00)"
     );
+    setForensicsAnalyzing();
+    // Live elapsed counter + rotating phase hints so long scans never look hung.
+    var scanStartedAt = Date.now();
+    state.elapsedTimer = setInterval(function () {
+      if (seq !== state.actionSeq || !state.busy) {
+        return;
+      }
+      var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
+      var suffix = " (" + formatTime(elapsedSec) + ")";
+      if (elapsedSec < 5) {
+        setStatus("loading", "Fetching transcript...", "Pulling timestamped captions or transcribing the audio locally." + suffix);
+      } else if (elapsedSec < 20) {
+        setStatus("loading", "Extracting claims...", "Reading the transcript for checkable claims." + suffix);
+      } else {
+        setStatus("loading", "Cross-checking sources & forensics...", "Verifying claims against live sources; long videos can take a minute." + suffix);
+      }
+    }, 500);
 
     try {
       // Best-effort rescue transcript from the page itself. Backend captions
@@ -907,7 +1012,7 @@
       if (seq !== state.actionSeq) {
         return;
       }
-      var analyzeBody = { url: requestUrl };
+      var analyzeBody = { url: requestUrl, force_refresh: isForce };
       if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
         analyzeBody.transcript_segments = extensionTranscript.segments;
         analyzeBody.transcript_source = extensionTranscript.source;
@@ -965,6 +1070,7 @@
       setStatus("error", "Scan failed", friendlyError(error));
       setForensicsPanel("FAILED", "—", "unknown", "—", "unknown", false);
     } finally {
+      clearStatusTimers();
       if (seq === state.actionSeq) {
         setBusy(false, null);
       }
@@ -1099,16 +1205,45 @@
 
   async function loadSettings() {
     try {
-      var stored = await ext.storage.local.get({ autoPauseVoice: true });
+      var stored = await ext.storage.local.get({ autoPauseVoice: true, doomfilterApiKey: "" });
       applyToggleUI(stored.autoPauseVoice !== false);
+      state.apiKeyValue = typeof stored.doomfilterApiKey === "string" ? stored.doomfilterApiKey.trim() : "";
+      if (els.apiKeyInput) {
+        els.apiKeyInput.value = state.apiKeyValue;
+      }
     } catch (error) {
       applyToggleUI(true);
     }
   }
 
+  function persistApiKey(value) {
+    try {
+      var result = ext.storage.local.set({ doomfilterApiKey: value });
+      if (result && typeof result.catch === "function") {
+        result.catch(function () {});
+      }
+    } catch (error) {
+      /* The in-memory value still applies to this popup session. */
+    }
+  }
+
   function bindEvents() {
-    els.scanBtn.addEventListener("click", handleScanClick);
+    els.scanBtn.addEventListener("click", function () {
+      handleScanClick(false);
+    });
+    if (els.forceBtn) {
+      els.forceBtn.addEventListener("click", function () {
+        handleScanClick(true);
+      });
+    }
     els.demoBtn.addEventListener("click", handleDemoClick);
+
+    if (els.apiKeyInput) {
+      els.apiKeyInput.addEventListener("change", function () {
+        state.apiKeyValue = String(els.apiKeyInput.value || "").trim();
+        persistApiKey(state.apiKeyValue);
+      });
+    }
 
     els.autoPauseToggle.addEventListener("change", function () {
       var enabled = Boolean(els.autoPauseToggle.checked);
@@ -1153,6 +1288,7 @@
     applyToggleUI(true);
     bindEvents();
     loadSettings();
+    refreshHealthStatus();
     await refreshActiveTab();
   }
 

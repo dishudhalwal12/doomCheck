@@ -1,0 +1,557 @@
+"""Regression tests for the P1/P2/P3 audit fixes (offline, mocked).
+
+Covers: URL canonicalization, cache TTL + force_refresh, client-hint cache
+bypass, FAILED-forensics cache skip, honest /health, structured 429 retry,
+CORS allowlist, optional API key + rate limiting, Innertube version env,
+fetch_transcript_with_source, DB_PATH, and the content.js trigger queue.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+import shutil
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import cache_db
+import deepfake_service as ds
+import factcheck_service as fs
+import main
+import pytest
+import transcript_service as ts
+from fastapi.testclient import TestClient
+
+_COUNTER = itertools.count(2000)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+_SEGMENTS = [
+    {"start": 0.0, "end": 2.0, "text": "Welcome back to the show."},
+    {"start": 18.0, "end": 20.0, "text": "Vaccines rewrite DNA."},
+    {"start": 40.0, "end": 42.0, "text": "Thanks for watching."},
+]
+
+_AUTHENTIC_DEEPFAKE = {
+    "status": "COMPLETED", "verdict": "AUTHENTIC", "deepfake_score": 0.18,
+    "visual_vit_prob": 0.14, "fft_artifact_score": 0.22,
+    "lip_sync_correlation": 0.78, "lip_sync_status": "SYNCED",
+    "lip_sync_lag_ms": 12.0, "sampled_window_sec": [16.0, 20.0],
+    "frames_analyzed": 8,
+}
+
+
+def _uid() -> str:
+    return f"vid{next(_COUNTER):08d}"  # always an 11-char YouTube id
+
+
+def _watch(vid: str) -> str:
+    return f"https://www.youtube.com/watch?v={vid}"
+
+
+def _backdate(canonical_url: str, seconds: float) -> None:
+    path = cache_db.get_db_path()
+    with sqlite3.connect(str(path)) as conn:
+        conn.execute(
+            "UPDATE analyses SET created_epoch = ? WHERE url = ?",
+            (time.time() - seconds, canonical_url),
+        )
+
+
+class _SmartCompletions:
+    """Fake LLM: Phase-1 extraction (1 claim) + Phase-2 FALSE verdict."""
+
+    def __init__(self, state: dict, empty_claims: bool = False):
+        self.state = state
+        self.empty_claims = empty_claims
+
+    def create(self, **kwargs):
+        self.state["calls"] = self.state.get("calls", 0) + 1
+        messages = kwargs.get("messages") or []
+        system = messages[0]["content"] if messages else ""
+        if "Phase 1" in system:
+            self.state["phase1"] = self.state.get("phase1", 0) + 1
+            claims = [] if self.empty_claims else [{
+                "chunk_id": 2, "claim": "Vaccines rewrite DNA.",
+                "assertion": "Vaccines rewrite DNA", "specific_detail": "DNA rewrite",
+                "search_query": "vaccines DNA WHO",
+                "counterevidence_query": "vaccines alter DNA fact check",
+                "importance": 9,
+            }]
+            payload = {"claims": claims}
+        else:
+            payload = {
+                "evidence_sufficient": True, "verdict": "FALSE", "confidence": 0.92,
+                "headline": "No More Cap",
+                "explanation": "Claimed DNA rewrite. WHO shows mRNA never enters nucleus.",
+                "counterevidence_assessment": "none found",
+                "voice_script": "Cap detected. Vaccines do not rewrite DNA.",
+                "source_indexes": [1],
+            }
+        return SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))
+        ])
+
+
+def _install_pipeline(monkeypatch, *, transcript_kind="captions",
+                      deepfake_result=None, empty_claims=False):
+    state = {"phase1": 0, "calls": 0}
+    smart = SimpleNamespace(
+        chat=SimpleNamespace(completions=_SmartCompletions(state, empty_claims)),
+        close=lambda: None,
+    )
+    monkeypatch.setattr(fs, "_make_client", lambda config: smart)
+    monkeypatch.setattr(fs, "search_web", lambda q: [{
+        "title": "WHO vaccines", "url": "https://who.int/vaccines",
+        "snippet": "mRNA vaccines cannot change DNA",
+    }])
+    monkeypatch.setattr(
+        main, "fetch_transcript_with_source",
+        lambda url, fallback_segments=None: (list(_SEGMENTS), transcript_kind),
+    )
+    result = _AUTHENTIC_DEEPFAKE if deepfake_result is None else deepfake_result
+    monkeypatch.setattr(
+        main, "analyze_deepfake_video", lambda url, triggers: dict(result)
+    )
+    monkeypatch.setenv("LLM_API_KEY", "testkey")
+    monkeypatch.setenv("LLM_MODEL", "fake-model")
+    monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
+    return state
+
+
+def _timeline_payload(url: str, triggers: list) -> dict:
+    return {"url": url, "deepfake_status": "SKIPPED", "triggers": triggers}
+
+
+_TRIGGER = {
+    "id": "claim_1", "trigger_sec": 5.0, "verdict": "FALSE",
+    "sticker": "HULK_NO_CAP", "headline": "Old", "claim": "Old claim.",
+    "explanation": "Old.", "voice_script": "Old.", "sources": [],
+}
+
+
+# ---------------------------------------------------------------------------
+# URL canonicalization
+# ---------------------------------------------------------------------------
+
+def test_canonicalize_youtube_variants():
+    expected = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    for variant in (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&si=abc&list=PL123&utm_source=x",
+        "https://youtu.be/dQw4w9WgXcQ?t=5&si=share",
+        "https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share",
+        "https://www.youtube.com/embed/dQw4w9WgXcQ",
+        "https://m.youtube.com/watch?v=dQw4w9WgXcQ&pp=ygU",
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        "http://youtube.com/live/dQw4w9WgXcQ?si=x",
+    ):
+        assert cache_db.canonicalize_url(variant) == expected, variant
+
+
+def test_canonicalize_x_instagram_and_generic():
+    assert cache_db.canonicalize_url(
+        "https://twitter.com/someuser/status/1234567890?s=20&t=abc&utm_source=x#frag"
+    ) == "https://x.com/someuser/status/1234567890"
+    assert cache_db.canonicalize_url(
+        "https://mobile.x.com/user/statuses/42/"
+    ) == "https://x.com/user/status/42"
+    assert cache_db.canonicalize_url(
+        "https://www.instagram.com/reels/AbC123x/?igsh=zz&utm_medium=share"
+    ) == "https://www.instagram.com/reel/AbC123x"
+    assert cache_db.canonicalize_url(
+        "https://instagr.am/p/XYZ789/"
+    ) == "https://www.instagram.com/p/XYZ789"
+    assert cache_db.canonicalize_url(
+        "https://example.com/watch?utm_source=x&keep=2#frag"
+    ) == "https://example.com/watch?keep=2"
+    for sample in (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://x.com/user/status/1",
+        "https://www.instagram.com/reel/AbC",
+        "https://example.com/a?b=1",
+    ):
+        once = cache_db.canonicalize_url(sample)
+        assert cache_db.canonicalize_url(once) == once  # idempotent
+
+
+# ---------------------------------------------------------------------------
+# Cache TTL, empty-TTL, DB_PATH
+# ---------------------------------------------------------------------------
+
+def test_cache_ttl_expiration(monkeypatch):
+    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
+    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
+    vid = _uid()
+    url = _watch(vid)
+    cache_db.save_timeline(url, _timeline_payload(url, [_TRIGGER]))
+    # Canonical hit via a different URL spelling.
+    assert cache_db.get_cached_timeline(f"https://youtu.be/{vid}?t=9") is not None
+    _backdate(url, 25 * 3600)
+    assert cache_db.get_cached_timeline(url) is None
+
+
+def test_empty_trigger_short_ttl(monkeypatch):
+    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
+    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
+    vid = _uid()
+    url = _watch(vid)
+    cache_db.save_timeline(url, _timeline_payload(url, []))
+    _backdate(url, 10 * 60)
+    assert cache_db.get_cached_timeline(url) is not None  # inside empty TTL
+    cache_db.save_timeline(url, _timeline_payload(url, []))
+    _backdate(url, 3600)  # 1h: past empty TTL, well inside normal TTL
+    assert cache_db.get_cached_timeline(url) is None
+
+
+def test_db_path_env_honored(monkeypatch, tmp_path):
+    target = tmp_path / "custom.db"
+    monkeypatch.delenv("DOOMFILTER_DB_PATH", raising=False)
+    monkeypatch.setenv("DB_PATH", str(target))
+    assert cache_db.get_db_path() == target
+    vid = _uid()
+    url = _watch(vid)
+    cache_db.save_timeline(url, _timeline_payload(url, [_TRIGGER]))
+    assert cache_db.get_cached_timeline(url) is not None
+    assert target.is_file()
+
+
+# ---------------------------------------------------------------------------
+# /health honesty
+# ---------------------------------------------------------------------------
+
+def test_health_dynamic_statuses(monkeypatch):
+    def health():
+        with TestClient(main.app) as client:
+            return client.get("/health").json()
+
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.setattr(ds, "_module_available", lambda name: True)
+
+    monkeypatch.setenv("DEEPFAKE_ENABLED", "false")
+    monkeypatch.setenv("CACHE_TTL_HOURS", "12")
+    body = health()
+    assert body["deepfake_status"] == "DISABLED"
+    assert body["cache_ttl_hours"] == 12
+
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    assert health()["llm_configured"] is False
+    monkeypatch.setenv("LLM_API_KEY", "testkey")
+    monkeypatch.setenv("LLM_MODEL", "fake-model")
+    assert health()["llm_configured"] is True
+
+    monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    assert health()["deepfake_status"] == "ACTIVE_HF_API"
+
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    assert health()["deepfake_status"] == "ACTIVE_LOCAL"
+
+    monkeypatch.setattr(ds, "_module_available", lambda name: name != "torch")
+    assert health()["deepfake_status"] == "DEGRADED_MISSING_DEPS"
+    assert ds.get_deepfake_runtime_status()["missing_modules"] == ["torch"]
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test")
+    monkeypatch.setattr(ds, "_module_available", lambda name: name != "cv2")
+    assert health()["deepfake_status"] == "DEGRADED_MISSING_DEPS"
+    assert "cv2" in ds.get_deepfake_runtime_status()["missing_modules"]
+
+
+# ---------------------------------------------------------------------------
+# CORS / API key / rate limit
+# ---------------------------------------------------------------------------
+
+def test_cors_allowlist(monkeypatch):
+    monkeypatch.delenv("CORS_ALLOW_ORIGINS", raising=False)
+    with TestClient(main.app) as client:
+        ok = client.options("/analyze", headers={
+            "Origin": "chrome-extension://abcdef123456",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        })
+        assert ok.status_code == 200
+        assert ok.headers.get("access-control-allow-origin") == "chrome-extension://abcdef123456"
+
+        local = client.options("/analyze", headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "POST",
+        })
+        assert local.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+        evil = client.options("/analyze", headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "POST",
+        })
+        assert evil.status_code != 200 or (
+            evil.headers.get("access-control-allow-origin") != "https://evil.example"
+            and evil.headers.get("access-control-allow-origin") != "*"
+        )
+
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "https://a.example, https://b.example")
+    assert main._cors_settings() == (["https://a.example", "https://b.example"], None)
+
+
+def test_api_key_and_rate_limit(monkeypatch):
+    main._ANALYZE_RATE_LIMITER.reset()
+    try:
+        with TestClient(main.app) as client:
+            monkeypatch.setenv("DOOMFILTER_API_KEY", "secret123")
+            bad = {"url": "https://example.com/not-a-video"}
+            assert client.post("/analyze", json=bad).status_code == 401
+            assert client.post(
+                "/analyze", json=bad, headers={"X-API-Key": "wrong"}
+            ).status_code == 401
+            # Correct key passes auth (then fails URL validation with 400).
+            assert client.post(
+                "/analyze", json=bad, headers={"X-API-Key": "secret123"}
+            ).status_code == 400
+
+            monkeypatch.delenv("DOOMFILTER_API_KEY", raising=False)
+            monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "2")
+            main._ANALYZE_RATE_LIMITER.reset()
+            assert client.post("/analyze", json=bad).status_code == 400
+            assert client.post("/analyze", json=bad).status_code == 400
+            limited = client.post("/analyze", json=bad)
+            assert limited.status_code == 429
+            assert int(limited.headers["retry-after"]) >= 1
+    finally:
+        main._ANALYZE_RATE_LIMITER.reset()
+
+
+# ---------------------------------------------------------------------------
+# /analyze: force_refresh, hint bypass, FAILED skip, empty caching
+# ---------------------------------------------------------------------------
+
+def test_force_refresh_bypasses_cache(monkeypatch):
+    state = _install_pipeline(monkeypatch, transcript_kind="captions")
+    vid = _uid()
+    with TestClient(main.app) as client:
+        first = client.post("/analyze", json={"url": _watch(vid)})
+        assert first.status_code == 200
+        assert first.json()["cache_skipped_reason"] is None
+        assert state["phase1"] == 1
+        # Same video, different spelling -> canonical cache hit.
+        client.post("/analyze", json={"url": f"https://youtu.be/{vid}?t=5"})
+        assert state["phase1"] == 1
+        forced = client.post(
+            "/analyze", json={"url": _watch(vid), "force_refresh": True}
+        )
+        assert forced.status_code == 200
+        assert state["phase1"] == 2
+        client.post("/analyze", json={"url": _watch(vid)})
+        assert state["phase1"] == 2  # fresh result was cached again
+
+
+def test_client_hint_bypasses_shared_cache(monkeypatch):
+    state = _install_pipeline(monkeypatch, transcript_kind="extension_hint")
+    vid = _uid()
+    body = {
+        "url": _watch(vid),
+        "transcript_segments": _SEGMENTS,
+        "transcript_source": "youtube-timedtext",
+    }
+    with TestClient(main.app) as client:
+        response = client.post("/analyze", json=body)
+        assert response.status_code == 200
+        assert response.json()["cache_skipped_reason"] == "client_hint"
+        assert response.json()["triggers"]  # caller still gets the full analysis
+        assert cache_db.get_cached_timeline(_watch(vid)) is None
+        client.post("/analyze", json=body)
+        assert state["phase1"] == 2  # not cached, so it rescanned
+
+
+def test_server_transcript_caches_normally_with_hint_present(monkeypatch):
+    _install_pipeline(monkeypatch, transcript_kind="captions")
+    vid = _uid()
+    body = {
+        "url": _watch(vid),
+        "transcript_segments": _SEGMENTS,
+        "transcript_source": "youtube-timedtext",
+    }
+    with TestClient(main.app) as client:
+        response = client.post("/analyze", json=body)
+        assert response.status_code == 200
+        assert response.json()["cache_skipped_reason"] is None
+        assert cache_db.get_cached_timeline(_watch(vid)) is not None
+
+
+def test_failed_deepfake_not_cached(monkeypatch):
+    failed = ds._base_analysis("FAILED", "UNKNOWN", [5.0, 9.0])
+    _install_pipeline(monkeypatch, deepfake_result=failed)
+    monkeypatch.setenv("DEEPFAKE_ENABLED", "true")
+    vid = _uid()
+    with TestClient(main.app) as client:
+        response = client.post("/analyze", json={"url": _watch(vid)})
+        assert response.status_code == 200
+        assert response.json()["deepfake_analysis"]["status"] == "FAILED"
+        assert response.json()["cache_skipped_reason"] == "deepfake_failed"
+        assert cache_db.get_cached_timeline(_watch(vid)) is None
+
+
+def test_empty_result_cached_with_short_ttl(monkeypatch):
+    monkeypatch.setenv("CACHE_TTL_HOURS", "24")
+    monkeypatch.setenv("EMPTY_CACHE_TTL_MINUTES", "30")
+    _install_pipeline(monkeypatch, empty_claims=True)
+    vid = _uid()
+    with TestClient(main.app) as client:
+        response = client.post("/analyze", json={"url": _watch(vid)})
+        assert response.status_code == 200
+        assert response.json()["triggers"] == []
+        assert cache_db.get_cached_timeline(_watch(vid)) is not None
+    _backdate(_watch(vid), 3600)
+    assert cache_db.get_cached_timeline(_watch(vid)) is None
+
+
+# ---------------------------------------------------------------------------
+# Structured 429 handling
+# ---------------------------------------------------------------------------
+
+class _Status429(Exception):
+    status_code = 429
+    retry_after = 3
+
+
+class RateLimitError(Exception):
+    """Name-only stand-in for openai.RateLimitError (no status_code attr)."""
+
+
+def _raising_client(exc):
+    class Completions:
+        def create(self, **kwargs):
+            raise exc
+
+    return SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+
+
+def test_structured_rate_limit_error(monkeypatch):
+    config = fs.LLMConfig(api_key="k", base_url=None, model="m", timeout=30.0)
+    with pytest.raises(fs.LLMRateLimitError) as caught:
+        fs._chat_json(_raising_client(_Status429("slow down")), config,
+                      [{"role": "user", "content": "hi"}], max_tokens=10, temperature=0.0)
+    assert caught.value.status_code == 429
+    assert caught.value.retry_after == 3.0
+
+    with pytest.raises(fs.LLMRateLimitError):
+        fs._chat_json(_raising_client(RateLimitError("slow down")), config,
+                      [{"role": "user", "content": "hi"}], max_tokens=10, temperature=0.0)
+
+
+def test_sequential_queue_retries_rate_limit(monkeypatch, caplog):
+    monkeypatch.setenv("RATE_LIMIT_BASE_DELAY_SEC", "0.5")
+    monkeypatch.setenv("VERIFICATION_DELAY_SEC", "0")
+    monkeypatch.setattr(fs, "search_web", lambda q: [{
+        "title": "WHO", "url": "https://who.int/x", "snippet": "no DNA change",
+    }])
+    sleeps: list[float] = []
+    monkeypatch.setattr(fs.time, "sleep", lambda s: sleeps.append(s))
+
+    class FlakyCompletions:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise _Status429("slow down")
+            payload = {
+                "evidence_sufficient": True, "verdict": "FALSE", "confidence": 0.9,
+                "headline": "No More Cap", "explanation": "Claimed X. Sources show Y.",
+                "counterevidence_assessment": "none", "voice_script": "Cap detected met.",
+                "source_indexes": [1],
+            }
+            return SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))
+            ])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=FlakyCompletions()))
+    claim = fs.ExtractedClaim(
+        "Vaccines rewrite DNA.", "vaccines DNA", 9, 20.0, 1,
+        "Vaccines rewrite DNA.", "Vaccines rewrite DNA", "vaccines DNA fact check",
+    )
+    config = fs.LLMConfig(api_key="k", base_url=None, model="m", timeout=30.0)
+    with caplog.at_level(logging.WARNING, logger="factcheck_service"):
+        triggers = fs._verify_claims_sequentially([claim], client, config)
+    assert len(triggers) == 1 and triggers[0]["verdict"] == "FALSE"
+    assert sleeps == [0.5]
+    assert "attempt 1/3" in caplog.text  # accurate 1-based attempt/total log
+
+
+# ---------------------------------------------------------------------------
+# Transcript sourcing + Innertube version
+# ---------------------------------------------------------------------------
+
+def test_fetch_transcript_with_source(monkeypatch):
+    seg = {"start": 0.0, "end": 1.0, "text": "hello world"}
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", lambda vid: [seg])
+    segments, kind = ts.fetch_transcript_with_source(_watch(_uid()))
+    assert kind == "captions" and segments == [seg]
+    assert ts.fetch_transcript(_watch(_uid())) == [seg]  # back-compat wrapper
+
+    def unavailable(*args, **kwargs):
+        raise ts.TranscriptUnavailableError("nope")
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", unavailable)
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", unavailable)
+    monkeypatch.setattr(ts, "_fetch_youtube_timedtext", unavailable)
+    segments, kind = ts.fetch_transcript_with_source(
+        _watch(_uid()), fallback_segments=[seg]
+    )
+    assert kind == "extension_hint" and segments == [seg]
+
+
+def test_innertube_client_version_env(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def read(self, _n=-1):
+            return b'{"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[]}}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        captured["data"] = request.data
+        return FakeResponse()
+
+    monkeypatch.setattr(
+        ts, "_http_get_text",
+        lambda url, timeout=15.0, max_bytes=0: '"INNERTUBE_API_KEY": "AIzaFakeKey123"',
+    )
+    monkeypatch.setattr(ts.urllib.request, "urlopen", fake_urlopen)
+
+    monkeypatch.setenv("YOUTUBE_INNERTUBE_CLIENT_VERSION", "99.88.77")
+    assert ts._fetch_innertube_caption_tracks("dQw4w9WgXcQ") == []
+    payload = json.loads(captured["data"])
+    assert payload["context"]["client"]["clientVersion"] == "99.88.77"
+
+    monkeypatch.delenv("YOUTUBE_INNERTUBE_CLIENT_VERSION", raising=False)
+    assert ts._innertube_client_version() == "20.10.38"
+
+
+def test_lifespan_hook_exists():
+    assert callable(main.lifespan)
+
+
+# ---------------------------------------------------------------------------
+# content.js same-window trigger queue (Node harness)
+# ---------------------------------------------------------------------------
+
+def test_content_trigger_collision_preserves_both():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the content.js harness")
+    harness = REPO_ROOT / "backend" / "tests" / "content_trigger_harness.js"
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(REPO_ROOT),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "PASS" in result.stdout

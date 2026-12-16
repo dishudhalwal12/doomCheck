@@ -133,6 +133,57 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
 
+def _module_available(name: str) -> bool:
+    """True when ``name`` is importable (presence check, no heavy import)."""
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+
+
+def get_deepfake_runtime_status() -> dict[str, Any]:
+    """Report the real forensics mode for ``GET /health`` (never assumed).
+
+    Returns one of ``ACTIVE_LOCAL`` (ViT runs locally), ``ACTIVE_HF_API``
+    (HF_TOKEN set; crops scored via the Inference API), ``DISABLED``
+    (``DEEPFAKE_ENABLED=false``), or ``DEGRADED_MISSING_DEPS`` (required ML
+    packages are not importable in this environment).
+    """
+    enabled = deepfake_enabled()
+    hf_token_configured = bool(
+        (os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    )
+    if not enabled:
+        return {
+            "status": "DISABLED",
+            "enabled": False,
+            "hf_token_configured": hf_token_configured,
+            "missing_modules": [],
+        }
+    missing: list[str] = []
+    if not _module_available("cv2"):
+        missing.append("cv2")
+    if hf_token_configured:
+        status = "ACTIVE_HF_API" if not missing else "DEGRADED_MISSING_DEPS"
+        return {
+            "status": status,
+            "enabled": True,
+            "hf_token_configured": True,
+            "missing_modules": missing,
+        }
+    for module in ("torch", "transformers", "mediapipe"):
+        if not _module_available(module):
+            missing.append(module)
+    return {
+        "status": "ACTIVE_LOCAL" if not missing else "DEGRADED_MISSING_DEPS",
+        "enabled": True,
+        "hf_token_configured": False,
+        "missing_modules": missing,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Sampling window selection
 # ---------------------------------------------------------------------------

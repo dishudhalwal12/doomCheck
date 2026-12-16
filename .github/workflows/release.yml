@@ -24,11 +24,11 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
 
-      - name: Install dependencies (CI subset)
+      # Core-only install (heavy ML deps are in requirements-ml.txt).
+      - name: Install dependencies (core)
         run: |
           python -m pip install --upgrade pip
-          grep -vE '^(torch|transformers|mediapipe|datasets)([<>=! ]|$)' backend/requirements.txt > /tmp/requirements-ci.txt
-          pip install -r /tmp/requirements-ci.txt
+          pip install -r backend/requirements.txt
           pip install ruff pytest httpx
 
       - name: Ruff lint

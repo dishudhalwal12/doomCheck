@@ -99,6 +99,20 @@ class FactCheckConfigError(FactCheckError):
     """The LLM configuration is missing or invalid."""
 
 
+class LLMRateLimitError(FactCheckError):
+    """The LLM provider rate-limited the request (HTTP 429).
+
+    Carries ``status_code`` (always 429) and an optional ``retry_after``
+    delay in seconds so callers can back off structurally instead of
+    string-matching error messages.
+    """
+
+    def __init__(self, message: str = "LLM rate limit reached (429). Wait a moment and scan again.", *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.status_code = 429
+        self.retry_after = retry_after
+
+
 @dataclass
 class TranscriptChunk:
     chunk_id: int
@@ -442,7 +456,46 @@ def _parse_json_object(content: Any) -> dict[str, Any]:
     )
 
 
+def _is_rate_limit_exception(exc: BaseException) -> bool:
+    """Structured 429 detection: status code / openai.RateLimitError first."""
+    if isinstance(exc, LLMRateLimitError):
+        return True
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    try:
+        from openai import RateLimitError as _OpenAIRateLimitError
+    except Exception:  # pragma: no cover - openai is a core dependency
+        _OpenAIRateLimitError = None  # type: ignore[assignment]
+    if _OpenAIRateLimitError is not None and isinstance(exc, _OpenAIRateLimitError):
+        return True
+    return type(exc).__name__ == "RateLimitError"
+
+
+def _extract_retry_after(exc: BaseException) -> float | None:
+    """Best-effort Retry-After extraction from an LLM exception (seconds)."""
+    for attr in ("retry_after", "retry_after_seconds"):
+        value = getattr(exc, attr, None)
+        try:
+            parsed = float(value) if value is not None else None
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is not None and math.isfinite(parsed) and parsed >= 0:
+            return parsed
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if headers is not None:
+        try:
+            raw = headers.get("retry-after") or headers.get("Retry-After")
+            parsed = float(raw) if raw is not None else None
+        except (TypeError, ValueError, AttributeError):
+            parsed = None
+        if parsed is not None and math.isfinite(parsed) and parsed >= 0:
+            return parsed
+    return None
+
+
 def _wrap_llm_exception(exc: Exception, config: LLMConfig) -> FactCheckError:
+    if _is_rate_limit_exception(exc):
+        return LLMRateLimitError(retry_after=_extract_retry_after(exc))
     status = getattr(exc, "status_code", None)
     if status == 401:
         return FactCheckError(
@@ -457,7 +510,7 @@ def _wrap_llm_exception(exc: Exception, config: LLMConfig) -> FactCheckError:
             "LLM endpoint or model was not found (404). Check LLM_BASE_URL and LLM_MODEL in backend/.env."
         )
     if status == 429:
-        return FactCheckError("LLM rate limit reached (429). Wait a moment and scan again.")
+        return LLMRateLimitError(retry_after=_extract_retry_after(exc))
     if status in {500, 502, 503, 504}:
         return FactCheckError(f"LLM provider is temporarily unavailable ({status}). Try again shortly.")
 
@@ -520,7 +573,7 @@ def _chat_json(
         except Exception as exc:
             last_error = exc
             status = getattr(exc, "status_code", None)
-            if status in {401, 403, 429}:
+            if status in {401, 403} or _is_rate_limit_exception(exc):
                 raise _wrap_llm_exception(exc, config) from exc
             if index + 1 < len(variants):
                 logger.info(
@@ -1122,9 +1175,10 @@ def _select_sources(
 # ---------------------------------------------------------------------------
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
-    status = getattr(exc, "status_code", None)
-    if status == 429:
+    # Primary: structured detection (status code / LLMRateLimitError).
+    if _is_rate_limit_exception(exc):
         return True
+    # Secondary guard only: providers that surface 429 purely as text.
     message = _clean_text(getattr(exc, "message", None) or str(exc), 400).lower()
     return "rate limit" in message or "too many requests" in message or "429" in message
 
@@ -1228,7 +1282,7 @@ def _verify_claims_sequentially(
                             "LLM rate limit verifying %r (attempt %d/%d); waiting %.1fs before retry.",
                             _truncate(claim.claim, 70),
                             attempt + 1,
-                            max_retries,
+                            max_retries + 1,
                             wait,
                         )
                         time.sleep(wait)

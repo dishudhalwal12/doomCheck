@@ -278,6 +278,55 @@ input {
   border-color: rgba(245, 245, 247, 0.24);
 }
 
+.btn-force {
+  min-height: 34px;
+  color: var(--df-muted);
+  background: transparent;
+  border-color: rgba(245, 245, 247, 0.1);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.btn-force:hover:not(:disabled) {
+  color: var(--df-text);
+  border-color: rgba(245, 245, 247, 0.24);
+}
+
+/* Optional backend API-key field ------------------------------------------- */
+
+.api-key-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 11px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--df-muted);
+}
+
+.api-key-optional {
+  font-weight: 500;
+  opacity: 0.75;
+}
+
+.api-key-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 245, 247, 0.12);
+  background: rgba(20, 20, 26, 0.56);
+  color: var(--df-text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.api-key-input:focus-visible {
+  outline: 2px solid var(--df-text);
+  outline-offset: 1px;
+}
+
 .btn-icon {
   display: grid;
   place-items: center;

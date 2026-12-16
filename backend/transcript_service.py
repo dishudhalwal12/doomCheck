@@ -127,7 +127,7 @@ def classify_video_url(url: str) -> tuple[str, str | None]:
         return "instagram", None
 
     raise UnsupportedUrlError(
-        "Unsupported URL. DoomFilter V1 supports YouTube, X/Twitter, and Instagram video links."
+        "Unsupported URL. DoomFilter supports YouTube, X/Twitter, and Instagram video links."
     )
 
 
@@ -141,13 +141,25 @@ def fetch_transcript(
     context). It is used only after the backend's own caption paths fail and
     before the slower yt-dlp + Whisper download/transcription path.
     """
+    segments, _source = fetch_transcript_with_source(url, fallback_segments)
+    return segments
 
+
+def fetch_transcript_with_source(
+    url: str, fallback_segments: Sequence[dict[str, Any]] | None = None
+) -> tuple[list[TranscriptSegment], str]:
+    """Like :func:`fetch_transcript`, plus which path produced the segments.
+
+    Source is one of ``captions``, ``captions_any_language``, ``timedtext``,
+    ``extension_hint`` (client-supplied), or ``whisper``. Callers use this to
+    avoid persisting client-hint-derived results into the shared cache.
+    """
     platform, video_id = classify_video_url(url)
     caption_error: TranscriptUnavailableError | None = None
 
     if platform == "youtube" and video_id:
         try:
-            return _fetch_youtube_captions(video_id)
+            return _fetch_youtube_captions(video_id), "captions"
         except TranscriptUnavailableError as exc:
             caption_error = exc
             logger.info(
@@ -157,7 +169,7 @@ def fetch_transcript(
             )
 
         try:
-            return _fetch_youtube_captions_any_language(video_id)
+            return _fetch_youtube_captions_any_language(video_id), "captions_any_language"
         except TranscriptUnavailableError as exc:
             logger.info(
                 "No usable alternate-language caption track for %s (%s); trying signed timedtext fallback.",
@@ -169,7 +181,7 @@ def fetch_transcript(
             )
 
         try:
-            return _fetch_youtube_timedtext(video_id)
+            return _fetch_youtube_timedtext(video_id), "timedtext"
         except TranscriptUnavailableError as exc:
             timedtext_error = exc
             logger.info(
@@ -188,10 +200,10 @@ def fetch_transcript(
             len(trusted_fallback),
             url,
         )
-        return trusted_fallback
+        return trusted_fallback, "extension_hint"
 
     try:
-        return _transcribe_media_url(url)
+        return _transcribe_media_url(url), "whisper"
     except TranscriptUnavailableError as exc:
         if caption_error is not None:
             raise TranscriptUnavailableError(
@@ -520,6 +532,11 @@ def _http_get_text(url: str, timeout: float = 15.0, max_bytes: int = 8_000_000) 
     return raw.decode("utf-8", "ignore")
 
 
+def _innertube_client_version() -> str:
+    """ANDROID Innertube client version (configurable; YouTube rotates these)."""
+    return os.getenv("YOUTUBE_INNERTUBE_CLIENT_VERSION", "").strip() or "20.10.38"
+
+
 def _fetch_innertube_caption_tracks(video_id: str) -> list[dict[str, Any]]:
     """Fetch caption tracks via YouTube's Innertube player API (ANDROID client).
 
@@ -538,7 +555,7 @@ def _fetch_innertube_caption_tracks(video_id: str) -> list[dict[str, Any]]:
     api_key = match.group(1)
     payload = json.dumps(
         {
-            "context": {"client": {"clientName": "ANDROID", "clientVersion": "20.10.38"}},
+            "context": {"client": {"clientName": "ANDROID", "clientVersion": _innertube_client_version()}},
             "videoId": video_id,
         }
     ).encode("utf-8")
