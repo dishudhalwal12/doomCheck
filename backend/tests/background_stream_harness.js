@@ -61,8 +61,10 @@ const chromeFake = {
         return out;
       },
       set: async (items) => {
-        if (items && items.doomfilterScan) {
-          persistLog.push(JSON.parse(JSON.stringify(items.doomfilterScan)));
+        for (const k of Object.keys(items || {})) {
+          if (k.startsWith("doomfilterScan") && items[k]) {
+            persistLog.push(JSON.parse(JSON.stringify(items[k])));
+          }
         }
         for (const [k, v] of Object.entries(items)) sessionStore.set(k, v);
       }
@@ -206,7 +208,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (appends[1].message.triggers[0].id !== "claim_2") fail("second append is not part 2 trigger");
   if (appends[2].message.triggers[0].kind !== "deepfake") fail("third append is not deepfake trigger");
 
-  const finalState = sessionStore.get("doomfilterScan");
+  const finalState = sessionStore.get("doomfilterScan_7");
   if (!finalState || finalState.status !== "complete") fail("session state not complete: " + JSON.stringify(finalState));
   if (finalState.totalTriggers !== 3) fail("totalTriggers=" + finalState.totalTriggers);
   if (!Array.isArray(finalState.steps) || !finalState.steps.length) fail("steps not persisted: " + JSON.stringify(finalState.steps));
@@ -310,7 +312,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     () => {}
   );
   await sleep(80);
-  const runningA = sessionStore.get("doomfilterScan");
+  const runningA = sessionStore.get("doomfilterScan_11");
   if (!runningA || runningA.status !== "running" || runningA.tabId !== 11) {
     fail("hanging scan A did not persist running state: " + JSON.stringify(runningA));
   }
@@ -320,7 +322,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     () => {}
   );
   await sleep(400);
-  const finalB = sessionStore.get("doomfilterScan");
+  const finalB = sessionStore.get("doomfilterScan_11");
   if (!finalB || finalB.status !== "complete") {
     fail("superseding scan B did not complete cleanly: " + JSON.stringify(finalB));
   }

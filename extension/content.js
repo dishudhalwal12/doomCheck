@@ -150,6 +150,8 @@
     scanPillHideTimer: 0,
     scanPillLastTextAt: 0,
     captionPollTimer: 0,
+    captionPollEnabledUntil: 0,
+    potReadyLocationKey: null,
     liveCaptionSegments: [],
     liveCaptionLocationKey: null,
     liveCaptionWindow: null
@@ -1084,6 +1086,9 @@
     if (!scan || typeof scan !== "object") {
       return;
     }
+    if (scan.videoId && currentVideoId() && String(scan.videoId) !== currentVideoId()) {
+      return;
+    }
     state.scanProgress = scan;
     var status = String(scan.status || "");
     if (status === "running") {
@@ -1419,6 +1424,35 @@
     state.liveCaptionSegments = [];
     state.liveCaptionLocationKey = locationKey || currentLocationKey();
     state.liveCaptionWindow = createLiveCaptionWindow();
+    state.potReadyLocationKey = null;
+  }
+
+  function currentVideoId() {
+    try {
+      var host = (window.location.hostname || "").toLowerCase();
+      if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be" || host.endsWith(".youtu.be")) {
+        var v = null;
+        try {
+          v = new URLSearchParams(window.location.search).get("v");
+        } catch (error) {
+          v = null;
+        }
+        if (v) {
+          return v;
+        }
+        var m = /\/(?:shorts|live|embed)\/([^/]+)/.exec(window.location.pathname || "");
+        return m ? m[1] : null;
+      }
+    } catch (error) { /* ignore */ }
+    return null;
+  }
+
+  function messageVideoIdMatches(message) {
+    if (!message || !message.videoId) {
+      return true;
+    }
+    var current = currentVideoId();
+    return !current || String(message.videoId) === current;
   }
 
   function resetLiveCaptionAccumulation(keepRawText) {
@@ -1614,6 +1648,25 @@
       var locationKey = currentLocationKey();
       if (locationKey !== state.liveCaptionLocationKey) {
         resetLiveCaptions(locationKey);
+      }
+      // Poll gating: stop entirely once pot-timedtext succeeded for this
+      // video; otherwise only poll while captions are rendered or within
+      // 30s of an explicit live-captions request from the popup.
+      if (state.potReadyLocationKey === locationKey) {
+        return;
+      }
+      if (Date.now() > (state.captionPollEnabledUntil || 0)) {
+        var hasCaptionSurface = false;
+        try {
+          hasCaptionSurface = Boolean(document.querySelector(
+            ".ytp-caption-window-container, .caption-window, .captions-text, #captions"
+          ));
+        } catch (surfaceError) {
+          hasCaptionSurface = false;
+        }
+        if (!hasCaptionSurface) {
+          return;
+        }
       }
 
       var raw = readLiveCaptionText();
@@ -2299,6 +2352,8 @@
     clearMarkers();
     state.armedLocationKey = null;
     state.seekOrigin = null;
+    state.scanProgress = null;
+    removeScanPill();
     resetLiveCaptions(currentLocationKey());
     if (state.overlayTrigger) {
       closeOverlay({ resume: false, stopSpeech: true });
@@ -2607,7 +2662,11 @@
 
       if (message.type === "DOOMFILTER_SCAN_PROGRESS") {
         try {
-          handleScanProgress(message.scan);
+          if (messageVideoIdMatches(message)) {
+            handleScanProgress(Object.assign({}, message.scan, {
+              videoId: (message.scan && message.scan.videoId) || message.videoId || null
+            }));
+          }
         } catch (error) {
           /* pill is ambient; never break scanning */
         }
@@ -2615,8 +2674,23 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_POT_READY") {
+        try {
+          if (messageVideoIdMatches(message)) {
+            state.potReadyLocationKey = currentLocationKey();
+          }
+        } catch (error) { /* ambient */ }
+        sendResponse({ ok: true });
+        return false;
+      }
+
       if (message.type === "DOOMFILTER_APPEND_TRIGGERS") {
         try {
+          if (!messageVideoIdMatches(message)) {
+            // Late append from a previous SPA video — never arm it here.
+            sendResponse({ ok: true, ignored: "videoId-mismatch", checkpoints: state.triggers.length });
+            return false;
+          }
           if (message.deepfake_analysis && state.timeline) {
             state.timeline.deepfake_analysis = message.deepfake_analysis;
           }
@@ -2630,6 +2704,7 @@
 
       if (message.type === "DOOMFILTER_GET_LIVE_CAPTIONS") {
         try {
+          state.captionPollEnabledUntil = Date.now() + 30000;
           sendResponse({ ok: true, segments: getLiveCaptionSegments() });
         } catch (error) {
           sendResponse({ ok: false, segments: [], error: error && error.message ? error.message : String(error) });

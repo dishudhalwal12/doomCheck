@@ -873,3 +873,11 @@
   pointer-events: auto !important;
   z-index: 2147483647 !important;
 }
+
+/* CC auto-mint (popup Tier 1): hide the caption window for the ~1.2s the
+   player is toggled on to mint a &pot=-signed timedtext request, then the
+   class is removed and prior CC state restored. */
+html.doomfilter-cc-minting .ytp-caption-window,
+html.doomfilter-cc-minting .ytp-caption-window-container {
+  visibility: hidden !important;
+}

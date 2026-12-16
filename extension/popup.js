@@ -823,13 +823,18 @@
 
   function syncControls() {
     var info = state.tabInfo;
-    els.scanBtn.disabled = state.busy || !info.scanSupported;
+    var scanning = state.busy && state.activeAction === "scan";
+    // While a scan is running the Scan button becomes Cancel Scan, so it must
+    // stay enabled; the deepfake action still waits for the scan to finish.
+    els.scanBtn.disabled = !info.scanSupported || (state.busy && !scanning);
     els.deepfakeBtn.disabled = state.busy || !info.scanSupported;
 
     els.scanBtn.title = info.scanSupported
-      ? state.busy
-        ? "Working…"
-        : "Fact-check claims in this video with live web search and arm checkpoints"
+      ? scanning
+        ? "Click to cancel the running scan"
+        : state.busy
+          ? "Working…"
+          : "Fact-check claims in this video with live web search and arm checkpoints"
       : info.detail;
     els.deepfakeBtn.title = info.scanSupported
       ? state.busy
@@ -900,7 +905,7 @@
     } else if (!state.busy) {
       resetDeepfakeProgress();
     }
-    els.scanBtnLabel.textContent = scanning ? "Scanning…" : "Scan This Video";
+    els.scanBtnLabel.textContent = scanning ? "Cancel Scan" : "Scan This Video";
     els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Detect Deepfake";
     syncControls();
   }
@@ -1222,123 +1227,32 @@
 
   // Self-contained page function: executeScript stringifies this function, so
   // it must not reference popup-scope helpers or variables.
+  // 3-tier waterfall (8s ceiling enforced by caller):
+  //   Tier 1a cached pot-sniffer body (~5ms) -> Tier 1b captured &pot= timedtext
+  //   (auto-minting CC once for 1200ms if needed) -> Tier 2 get_transcript
+  //   (SPA-staleness-guarded) -> caller falls back to Tier 3 live captions.
+  // Always returns diagnostics; never throws.
   function extractYouTubeTimedtextInPage() {
     return (async function () {
-      try {
-        var playerResponse = null;
-        var player = document.getElementById("movie_player");
-        if (player && typeof player.getPlayerResponse === "function") {
-          try {
-            playerResponse = player.getPlayerResponse();
-          } catch (playerError) {
-            playerResponse = null;
-          }
-        }
-        if (!playerResponse || !playerResponse.captions) {
-          playerResponse = window.ytInitialPlayerResponse;
-        }
-        var tracks =
-          playerResponse &&
-          playerResponse.captions &&
-          playerResponse.captions.playerCaptionsTracklistRenderer &&
-          playerResponse.captions.playerCaptionsTracklistRenderer.captionTracks;
-        // Prefer ANDROID Innertube tracks: WEB player tracks are currently
-        // served with exp=xpe PoToken signatures that fetch as empty bodies.
+      var failures = [];
+      function fail(reason) {
+        return { segments: [], source: "failed", debugReason: reason };
+      }
+      function pageVideoId() {
         try {
-          var apiKey = window.ytcfg && typeof window.ytcfg.get === "function" ? window.ytcfg.get("INNERTUBE_API_KEY") : "";
-          var videoId = new URLSearchParams(window.location.search).get("v") || (window.location.pathname.split("/")[2] || "");
-          if (apiKey && videoId) {
-            var innertubeResponse = await fetch("https://www.youtube.com/youtubei/v1/player?key=" + encodeURIComponent(apiKey), {
-              method: "POST",
-              credentials: "same-origin",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ context: { client: { clientName: "ANDROID", clientVersion: "20.10.38" } }, videoId: videoId })
-            });
-            if (innertubeResponse.ok) {
-              var innertubeData = await innertubeResponse.json();
-              var innertubeTracks =
-                innertubeData &&
-                innertubeData.captions &&
-                innertubeData.captions.playerCaptionsTracklistRenderer &&
-                innertubeData.captions.playerCaptionsTracklistRenderer.captionTracks;
-              if (innertubeTracks && innertubeTracks.length) {
-                tracks = innertubeTracks;
-              }
-            }
+          var v = new URLSearchParams(window.location.search).get("v");
+          if (v) {
+            return v;
           }
-        } catch (innertubeError) {
-          /* Fall back to the player-response tracks below. */
+          var m = /^\/(?:shorts|live|embed)\/([^/]+)/.exec(window.location.pathname || "");
+          return m ? m[1] : "";
+        } catch (error) {
+          return "";
         }
-
-        if (!tracks || !tracks.length) {
-          return { error: "No captions available for this video" };
-        }
-
-        function trackScore(track) {
-          var language = String(track.languageCode || "").toLowerCase();
-          var kind = String(track.kind || "").toLowerCase();
-          var score = 0;
-          if (language === "en") {
-            score = 100;
-          } else if (language.indexOf("en-") === 0 || language.indexOf("en_") === 0) {
-            score = 92;
-          } else if (language === "hi") {
-            score = 70;
-          } else if (language.indexOf("hi-") === 0 || language.indexOf("hi_") === 0) {
-            score = 62;
-          }
-          if (kind !== "asr") {
-            score += 10;
-          }
-          if (track.baseUrl) {
-            score += 1;
-          }
-          return score;
-        }
-
-        var track = tracks[0];
-        var bestScore = trackScore(track);
-        for (var i = 1; i < tracks.length; i += 1) {
-          var candidateScore = trackScore(tracks[i]);
-          if (candidateScore > bestScore) {
-            bestScore = candidateScore;
-            track = tracks[i];
-          }
-        }
-        if (!track.baseUrl) {
-          return { error: "Caption track has no baseUrl" };
-        }
-
-        var separator = track.baseUrl.indexOf("?") === -1 ? "?" : "&";
-        // Prefer JSON3: MAIN-world DOMParser is blocked by YouTube Trusted
-        // Types, so SRV3/XML needs the regex fallback below.
-        var url = track.baseUrl.indexOf("fmt=srv3") !== -1 ? track.baseUrl.replace("fmt=srv3", "fmt=json3") : track.baseUrl;
-        if (!/[?&]fmt=/.test(url)) {
-          url += separator + "fmt=json3";
-        }
-        var response = await fetch(url, { credentials: "same-origin" });
-        if (!response.ok) {
-          return { error: "Timedtext fetch failed: HTTP " + response.status };
-        }
-        var body = await response.text();
-        if (!body || body.trim().length < 2) {
-          var retryUrl = track.baseUrl;
-          if (retryUrl === url) {
-            retryUrl = track.baseUrl.indexOf("fmt=srv3") !== -1 ? track.baseUrl.replace("fmt=srv3", "fmt=json3") : track.baseUrl + separator + "fmt=json3";
-          }
-          if (retryUrl !== url) {
-            var retryResponse = await fetch(retryUrl, { credentials: "same-origin" });
-            if (retryResponse.ok) {
-              body = await retryResponse.text();
-            }
-          }
-        }
-        if (!body || body.trim().length < 2) {
-          return { error: "Empty transcript response from YouTube" };
-        }
-
+      }
+      function parseTimedtextBody(body) {
         var rows = [];
-        var trimmed = body.trim();
+        var trimmed = String(body || "").trim();
         if (trimmed[0] === "{") {
           var data = JSON.parse(body);
           var events = data.events || [];
@@ -1372,8 +1286,6 @@
             }
             return raw.indexOf(".") !== -1 ? parsed : parsed / 1000;
           }
-          // DOMParser is blocked by YouTube Trusted Types in MAIN world;
-          // parse SRV3 <p>/<text> nodes with a small regex decoder instead.
           var decodeXmlText = function (value) {
             return String(value || "")
               .replace(/<[^>]+>/g, " ")
@@ -1407,14 +1319,11 @@
               text: nodeText
             });
           }
-        } else {
-          return { error: "Unexpected transcript format" };
         }
-
         rows.sort(function (a, b) {
           return a.start - b.start;
         });
-        var segments = rows.map(function (row, index) {
+        return rows.map(function (row, index) {
           var end = row.end;
           if (end === null || end <= row.start) {
             var next = rows[index + 1];
@@ -1422,19 +1331,411 @@
           }
           return { start: row.start, end: end, text: row.text };
         });
-        if (!segments.length) {
-          return { error: "Transcript contained no segments" };
+      }
+      function getTracks() {
+        var playerResponse = null;
+        var player = document.getElementById("movie_player");
+        if (player && typeof player.getPlayerResponse === "function") {
+          try {
+            playerResponse = player.getPlayerResponse();
+          } catch (playerError) {
+            playerResponse = null;
+          }
         }
-        return { segments: segments, language: track.languageCode || "" };
+        if (!playerResponse || !playerResponse.captions) {
+          playerResponse = window.ytInitialPlayerResponse;
+        }
+        var tracks =
+          playerResponse &&
+          playerResponse.captions &&
+          playerResponse.captions.playerCaptionsTracklistRenderer &&
+          playerResponse.captions.playerCaptionsTracklistRenderer.captionTracks;
+        return Array.isArray(tracks) ? tracks : [];
+      }
+      function pickPreferredTrack(tracks) {
+        function trackScore(track) {
+          var language = String(track.languageCode || "").toLowerCase();
+          var kind = String(track.kind || "").toLowerCase();
+          var score = 0;
+          if (language === "en") {
+            score = 100;
+          } else if (language.indexOf("en-") === 0 || language.indexOf("en_") === 0) {
+            score = 92;
+          } else if (language === "hi") {
+            score = 70;
+          } else if (language.indexOf("hi-") === 0 || language.indexOf("hi_") === 0) {
+            score = 62;
+          }
+          if (kind !== "asr") {
+            score += 10;
+          }
+          if (track.baseUrl) {
+            score += 1;
+          }
+          return score;
+        }
+        var best = null;
+        var bestScore = -1;
+        for (var i = 0; i < tracks.length; i += 1) {
+          var score = trackScore(tracks[i]);
+          if (score > bestScore) {
+            bestScore = score;
+            best = tracks[i];
+          }
+        }
+        return best;
+      }
+      function collectPotCandidates(videoId, requirePot) {
+        var urls = [];
+        function consider(url) {
+          var text = String(url || "");
+          if (text.indexOf("/api/timedtext") === -1) {
+            return;
+          }
+          if (text.indexOf("v=" + videoId) === -1) {
+            return;
+          }
+          if (urls.indexOf(text) === -1) {
+            urls.push(text);
+          }
+        }
+        try {
+          var sniffed = window.__doomfilterPotUrls && window.__doomfilterPotUrls[videoId];
+          if (Array.isArray(sniffed)) {
+            sniffed.forEach(function (entry) {
+              consider(entry && entry.url);
+            });
+          }
+        } catch (sniffError) { /* ignore */ }
+        try {
+          if (typeof performance !== "undefined" && performance.getEntriesByType) {
+            var entries = performance.getEntriesByType("resource") || [];
+            entries.forEach(function (entry) {
+              consider(entry && entry.name);
+            });
+          }
+        } catch (perfError) { /* ignore */ }
+        if (requirePot === false) {
+          return urls;
+        }
+        return urls.filter(function (url) {
+          return url.indexOf("pot=") !== -1;
+        });
+      }
+      function findTranscriptParams(node, depth, seen) {
+        if (!node || typeof node !== "object" || depth > 22) {
+          return null;
+        }
+        if (seen.indexOf(node) !== -1) {
+          return null;
+        }
+        seen.push(node);
+        if (node.getTranscriptEndpoint && typeof node.getTranscriptEndpoint.params === "string" && node.getTranscriptEndpoint.params) {
+          return node.getTranscriptEndpoint.params;
+        }
+        var keys = Object.keys(node);
+        for (var i = 0; i < keys.length; i += 1) {
+          var found = findTranscriptParams(node[keys[i]], depth + 1, seen);
+          if (found) {
+            return found;
+          }
+        }
+        return null;
+      }
+      function dataVideoId(data) {
+        try {
+          var endpoint = data && data.currentVideoEndpoint && data.currentVideoEndpoint.watchEndpoint;
+          return (endpoint && endpoint.videoId) || "";
+        } catch (error) {
+          return "";
+        }
+      }
+      function collectTranscriptSegments(node, out, depth) {
+        if (!node || typeof node !== "object" || depth > 24) {
+          return;
+        }
+        if (node.transcriptSegmentRenderer) {
+          var renderer = node.transcriptSegmentRenderer;
+          var runs = ((renderer.snippet || {}).runs || []);
+          var text = runs.map(function (run) { return (run && run.text) || ""; }).join("");
+          text = text.replace(/\s+/g, " ").trim();
+          var startMs = Number(renderer.startMs);
+          var endMs = Number(renderer.endMs);
+          if (text && Number.isFinite(startMs)) {
+            out.push({
+              start: startMs / 1000,
+              end: Number.isFinite(endMs) && endMs > startMs ? endMs / 1000 : startMs / 1000 + 2,
+              text: text
+            });
+          }
+        }
+        var keys = Object.keys(node);
+        for (var i = 0; i < keys.length; i += 1) {
+          collectTranscriptSegments(node[keys[i]], out, depth + 1);
+        }
+      }
+
+      try {
+        var videoId = pageVideoId();
+        if (!videoId) {
+          return fail("no-video-id");
+        }
+        var tracks = getTracks();
+
+        // Tier 1a: player already fetched captions — sniffed body, ~5ms.
+        try {
+          var cachedBody = window.__doomfilterPotBodies && window.__doomfilterPotBodies[videoId];
+          if (cachedBody && cachedBody.text) {
+            var cachedSegments = parseTimedtextBody(cachedBody.text);
+            if (cachedSegments.length >= 3) {
+              return { segments: cachedSegments, source: "pot-body", debugReason: "sniffed-body" };
+            }
+            failures.push("tier1-cached-body-empty");
+          }
+        } catch (bodyError) {
+          failures.push("tier1-cached-body-error");
+        }
+
+        // Tier 1b: captured &pot=-signed timedtext URL (auto-mint CC if off).
+        var candidates = collectPotCandidates(videoId);
+        if (!candidates.length && !tracks.length) {
+          // captionTracks often populate only AFTER the captions module
+          // loads (chicken-and-egg: minting was skipped when tracks were
+          // still empty at scan time). Load the module, then re-read.
+          try {
+            var earlyPlayer = document.getElementById("movie_player");
+            if (earlyPlayer && typeof earlyPlayer.loadModule === "function") {
+              var earlyLoad = earlyPlayer.loadModule("captions");
+              if (earlyLoad && typeof earlyLoad.then === "function") {
+                await earlyLoad;
+              }
+            }
+          } catch (earlyLoadError) { /* fall through with whatever tracks exist */ }
+          tracks = getTracks();
+          candidates = collectPotCandidates(videoId);
+        }
+        if (!candidates.length && tracks.length) {
+          var ccButton = null;
+          try {
+            ccButton = document.querySelector(".ytp-subtitles-button");
+          } catch (ccError) {
+            ccButton = null;
+          }
+          var ccWasOn = Boolean(ccButton && ccButton.getAttribute("aria-pressed") === "true");
+          if (ccButton && !ccWasOn) {
+            var mintDeadline = Date.now() + 1200;
+            try {
+              document.documentElement.classList.add("doomfilter-cc-minting");
+              var playerEl = document.getElementById("movie_player");
+              if (playerEl && typeof playerEl.loadModule === "function") {
+                try {
+                  var loadResult = playerEl.loadModule("captions");
+                  if (loadResult && typeof loadResult.then === "function") {
+                    await loadResult;
+                  }
+                } catch (loadError) { /* fall through to click */ }
+              }
+              try {
+                ccButton.click();
+              } catch (clickError) { /* ignore */ }
+              // If the first click landed before the module mounted, retry once.
+              await new Promise(function (resolve) { setTimeout(resolve, 250); });
+              try {
+                var ccAfterFirst = document.querySelector(".ytp-subtitles-button");
+                if (ccAfterFirst && ccAfterFirst.getAttribute("aria-pressed") !== "true") {
+                  ccAfterFirst.click();
+                }
+              } catch (retryError) { /* ignore */ }
+              while (Date.now() < mintDeadline) {
+                candidates = collectPotCandidates(videoId);
+                if (candidates.length) {
+                  break;
+                }
+                await new Promise(function (resolve) { setTimeout(resolve, 80); });
+              }
+            } catch (mintError) {
+              failures.push("tier1-mint-error");
+            } finally {
+              try {
+                var ccNow = document.querySelector(".ytp-subtitles-button");
+                if (ccNow && ccNow.getAttribute("aria-pressed") === "true") {
+                  ccNow.click();
+                }
+              } catch (restoreError) { /* ignore */ }
+              try {
+                document.documentElement.classList.remove("doomfilter-cc-minting");
+              } catch (classError) { /* ignore */ }
+            }
+          }
+        }
+        if (candidates.length) {
+          var attempted = [];
+          for (var c = 0; c < candidates.length && attempted.length < 3; c += 1) {
+            attempted.push(candidates[c]);
+          }
+          // Preferred-track variant reusing the first captured pot(+c).
+          var preferredTrack = pickPreferredTrack(tracks);
+          if (preferredTrack && preferredTrack.baseUrl) {
+            try {
+              var potMatch = /[?&]pot=([^&]+)/.exec(attempted[0] || "");
+              var cMatch = /[?&]c=([^&]+)/.exec(attempted[0] || "");
+              if (potMatch && String(preferredTrack.baseUrl).indexOf("pot=") === -1) {
+                var variant = preferredTrack.baseUrl +
+                  (preferredTrack.baseUrl.indexOf("?") === -1 ? "?" : "&") +
+                  "pot=" + potMatch[1] + (cMatch ? "&c=" + cMatch[1] : "");
+                if (variant.indexOf("fmt=") === -1) {
+                  variant += "&fmt=json3";
+                }
+                attempted.push(variant);
+              }
+            } catch (variantError) { /* ignore */ }
+          }
+          for (var a = 0; a < attempted.length; a += 1) {
+            try {
+              var fetchUrl = attempted[a];
+              if (fetchUrl.indexOf("fmt=") === -1 && fetchUrl.indexOf("/api/timedtext") !== -1) {
+                fetchUrl += (fetchUrl.indexOf("?") === -1 ? "?" : "&") + "fmt=json3";
+              }
+              var response = await fetch(fetchUrl, { credentials: "include" });
+              if (!response.ok) {
+                failures.push("tier1-http-" + response.status);
+                continue;
+              }
+              var body = await response.text();
+              if (!body || body.trim().length < 2) {
+                failures.push("tier1-empty-body");
+                continue;
+              }
+              var segments = parseTimedtextBody(body);
+              if (segments.length >= 3) {
+                return { segments: segments, source: "pot-timedtext", debugReason: "pot-url" };
+              }
+              failures.push("tier1-no-segments");
+            } catch (fetchError) {
+              failures.push("tier1-fetch-error");
+            }
+          }
+        } else {
+          // Last resort within Tier 1: any timedtext URL the player fetched
+          // for this video (some surfaces serve unsigned tracks that work).
+          var unsignedCandidates = collectPotCandidates(videoId, false);
+          if (unsignedCandidates.length) {
+            failures.push("tier1-unsigned-urls");
+            candidates = unsignedCandidates;
+          } else {
+            failures.push("tier1-no-pot-url");
+          }
+        }
+        if (candidates.length && failures.indexOf("tier1-unsigned-urls") !== -1) {
+          // fall through to the fetch loop below via the candidates path
+          try {
+            var unsignedResponse = await fetch(candidates[0] + (candidates[0].indexOf("fmt=") === -1 ? "&fmt=json3" : ""), { credentials: "include" });
+            if (unsignedResponse.ok) {
+              var unsignedBody = await unsignedResponse.text();
+              var unsignedSegments = parseTimedtextBody(unsignedBody);
+              if (unsignedSegments.length >= 3) {
+                return { segments: unsignedSegments, source: "pot-timedtext", debugReason: "unsigned-url" };
+              }
+            }
+            failures.push("tier1-unsigned-empty");
+          } catch (unsignedError) {
+            failures.push("tier1-unsigned-error");
+          }
+          candidates = [];
+        }
+
+        // Tier 2: get_transcript with SPA-staleness-guarded params source.
+        try {
+          var params = null;
+          var initialData = window.ytInitialData;
+          if (initialData && dataVideoId(initialData) === videoId) {
+            params = findTranscriptParams(initialData, 0, []);
+          }
+          if (!params) {
+            var flexy = null;
+            try {
+              var flexyEl = document.querySelector("ytd-watch-flexy");
+              flexy = flexyEl && flexyEl.data;
+            } catch (flexyError) {
+              flexy = null;
+            }
+            if (flexy && typeof flexy === "object") {
+              var flexyVideoId = dataVideoId(flexy);
+              if (!flexyVideoId || flexyVideoId === videoId) {
+                params = findTranscriptParams(flexy, 0, []);
+              }
+            }
+          }
+          if (!params) {
+            failures.push("tier2-stale-ytInitialData");
+          } else {
+            var apiKey = window.ytcfg && typeof window.ytcfg.get === "function" ? window.ytcfg.get("INNERTUBE_API_KEY") : "";
+            var context = window.ytcfg && typeof window.ytcfg.get === "function" ? window.ytcfg.get("INNERTUBE_CONTEXT") : null;
+            if (!context || typeof context !== "object") {
+              context = {
+                client: {
+                  clientName: (window.ytcfg && window.ytcfg.get && window.ytcfg.get("INNERTUBE_CLIENT_NAME")) || "WEB",
+                  clientVersion: (window.ytcfg && window.ytcfg.get && window.ytcfg.get("INNERTUBE_CLIENT_VERSION")) || "2.20240101.00.00",
+                  hl: "en",
+                  gl: "US"
+                }
+              };
+            }
+            if (!apiKey) {
+              failures.push("tier2-no-api-key");
+            } else {
+              var transcriptResponse = await fetch(
+                "https://www.youtube.com/youtubei/v1/get_transcript?key=" + encodeURIComponent(apiKey),
+                {
+                  method: "POST",
+                  credentials: "include",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ context: context, params: params })
+                }
+              );
+              if (!transcriptResponse.ok) {
+                failures.push("tier2-http-" + transcriptResponse.status);
+              } else {
+                var transcriptData = await transcriptResponse.json();
+                var transcriptSegments = [];
+                collectTranscriptSegments(transcriptData, transcriptSegments, 0);
+                transcriptSegments.sort(function (x, y) { return x.start - y.start; });
+                if (transcriptSegments.length >= 3) {
+                  return { segments: transcriptSegments, source: "get_transcript", debugReason: "tier2-params" };
+                }
+                failures.push("tier2-no-segments");
+              }
+            }
+          }
+        } catch (tier2Error) {
+          failures.push("tier2-error");
+        }
+
+        return fail(failures.join(";") || "tier1+tier2-failed");
       } catch (error) {
-        return { error: error && error.message ? error.message : String(error) };
+        return fail("exception:" + String((error && error.message) || error).slice(0, 120));
       }
     })();
   }
 
+  function debugLabelForHint(hint) {
+    if (!hint) {
+      return "no browser hint";
+    }
+    var segs = Array.isArray(hint.segments) ? hint.segments.length : 0;
+    var ms = Number(hint.elapsedMs) || 0;
+    if (segs >= 3) {
+      return hint.source + ": " + segs + " segs in " + ms + "ms";
+    }
+    return "failed (" + (hint.debugReason || hint.source || "unknown") + ") after " + ms + "ms";
+  }
+
   async function fetchYouTubeTimedtextTranscript(tabId) {
+    var startedAt = Date.now();
+    var empty = { segments: [], source: "failed", debugReason: "unavailable", elapsedMs: 0 };
     if (!ext.scripting || typeof ext.scripting.executeScript !== "function" || !ext.tabs) {
-      return null;
+      empty.elapsedMs = Date.now() - startedAt;
+      return empty;
     }
     try {
       var injection = ext.scripting.executeScript({
@@ -1445,44 +1746,91 @@
       var timedOut = new Promise(function (resolve) {
         setTimeout(function () {
           resolve(null);
-        }, 4000);
+        }, 8000);
       });
       var result = await Promise.race([injection, timedOut]);
+      var elapsedMs = Date.now() - startedAt;
+      if (!result) {
+        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-8s", elapsedMs: elapsedMs };
+      }
       var payload = result && result[0] ? result[0].result : null;
-      if (!payload || payload.error) {
-        return null;
+      if (!payload) {
+        return { segments: [], source: "failed", debugReason: "tier1+2-no-result", elapsedMs: elapsedMs };
       }
       var segments = sanitizeExtensionSegments(payload.segments);
-      return segments.length >= 3 ? { segments: segments, source: "youtube-timedtext" } : null;
+      return {
+        segments: segments,
+        source: payload.source || "failed",
+        debugReason: payload.debugReason || (payload.error ? String(payload.error) : ""),
+        elapsedMs: elapsedMs
+      };
     } catch (error) {
-      return null;
+      return {
+        segments: [],
+        source: "failed",
+        debugReason: "inject-error:" + String((error && error.message) || error).slice(0, 120),
+        elapsedMs: Date.now() - startedAt
+      };
     }
   }
 
   async function fetchLiveCaptionTranscript(tabId) {
+    var startedAt = Date.now();
+    var empty = { segments: [], source: "failed", debugReason: "live-captions-unavailable", elapsedMs: 0 };
     if (!ext.tabs || typeof ext.tabs.sendMessage !== "function") {
-      return null;
+      empty.elapsedMs = Date.now() - startedAt;
+      return empty;
     }
     try {
       var response = await ext.tabs.sendMessage(tabId, { type: "DOOMFILTER_GET_LIVE_CAPTIONS" });
-      if (!response || response.ok === false) {
-        return null;
-      }
-      var segments = sanitizeExtensionSegments(response.segments);
-      return segments.length >= 3 ? { segments: segments, source: "live-captions" } : null;
+      var segments = sanitizeExtensionSegments(response && response.segments);
+      return {
+        segments: segments,
+        source: segments.length >= 3 ? "live-captions" : "failed",
+        debugReason: segments.length >= 3 ? "live-dom" : "live-captions-" + segments.length + "-segs",
+        elapsedMs: Date.now() - startedAt
+      };
     } catch (error) {
-      return null;
+      return {
+        segments: [],
+        source: "failed",
+        debugReason: "live-captions-error",
+        elapsedMs: Date.now() - startedAt
+      };
     }
   }
 
   async function collectExtensionTranscript(tabId, platform) {
+    var startedAt = Date.now();
+    var best = null;
     if (platform === "youtube") {
-      var timedtext = await fetchYouTubeTimedtextTranscript(tabId);
-      if (timedtext) {
-        return timedtext;
+      var tier12 = await fetchYouTubeTimedtextTranscript(tabId);
+      tier12.elapsedMs = Date.now() - startedAt;
+      best = tier12;
+      if (tier12.segments && tier12.segments.length >= 3) {
+        console.log("[DoomFilter] transcript hint: " + debugLabelForHint(tier12));
+        try {
+          var tabNow = await ext.tabs.get(tabId);
+          var vid = tabNow && tabNow.url ? extractYouTubeId(new URL(tabNow.url)) : null;
+          if (vid) {
+            var pending = ext.tabs.sendMessage(tabId, { type: "DOOMFILTER_POT_READY", videoId: vid });
+            if (pending && typeof pending.catch === "function") {
+              pending.catch(function () {});
+            }
+          }
+        } catch (potReadyError) { /* ambient */ }
+        return tier12;
       }
     }
-    return fetchLiveCaptionTranscript(tabId);
+    var live = await fetchLiveCaptionTranscript(tabId);
+    live.elapsedMs = Date.now() - startedAt;
+    if (live.segments && live.segments.length >= 3) {
+      console.log("[DoomFilter] transcript hint: " + debugLabelForHint(live));
+      return live;
+    }
+    var fallback = best && best.segments && live.segments && live.segments.length > best.segments.length ? live : (best || live);
+    console.log("[DoomFilter] transcript hint: " + debugLabelForHint(fallback));
+    return fallback;
   }
 
   // -------------------------------------------------------------------------
@@ -1611,8 +1959,37 @@
     state.scanPollTimer = setInterval(tick, 700);
   }
 
+  function cancelActiveScan() {
+    state.actionSeq += 1;
+    clearStatusTimers();
+    stopScanPoll();
+    if (state.abortController) {
+      try {
+        state.abortController.abort();
+      } catch (error) { /* ignore */ }
+      state.abortController = null;
+    }
+    try {
+      var pending = ext.runtime.sendMessage({
+        type: "DOOMFILTER_CANCEL_SCAN",
+        tabId: state.activeTab && state.activeTab.id
+      });
+      if (pending && typeof pending.catch === "function") {
+        pending.catch(function () {});
+      }
+    } catch (error) { /* background may be asleep; local cancel still applies */ }
+    state.streamStatusText = "";
+    setBusy(false, null);
+    setStatus("idle", "Scan cancelled.", "The scan was stopped. Click Scan This Video to try again.");
+  }
+
   async function handleScanClick() {
     if (state.busy) {
+      // Click-while-scanning is the Cancel affordance (busy label reads
+      // "Cancel Scan"; progress label may overwrite it per-part).
+      if (state.activeAction === "scan") {
+        cancelActiveScan();
+      }
       return;
     }
     var tab = state.activeTab;
@@ -1653,6 +2030,9 @@
       if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
         scanMessage.transcript_segments = extensionTranscript.segments;
         scanMessage.transcript_source = extensionTranscript.source;
+      }
+      if (extensionTranscript) {
+        scanMessage.transcript_hint_debug = debugLabelForHint(extensionTranscript);
       }
       var resp = await ext.runtime.sendMessage(scanMessage);
       if (!resp || !resp.ok) {
@@ -1750,6 +2130,9 @@
         analyzeBody.transcript_segments = extensionTranscript.segments;
         analyzeBody.transcript_source = extensionTranscript.source;
       }
+      if (extensionTranscript) {
+        analyzeBody.transcript_hint_debug = debugLabelForHint(extensionTranscript);
+      }
 
       // Popup-stream transport: this popup owns POST /analyze/stream directly
       // (used when no background worker is registered, e.g. unpacked Chrome
@@ -1764,6 +2147,7 @@
         "Streaming checkpoints in live from the backend \u2014 keep this popup open until it finishes. (0:00)"
       );
       var streamController = new AbortController();
+      state.abortController = streamController;
       var streamTimedOut = false;
       var streamTimer = setTimeout(function () {
         streamTimedOut = true;
@@ -1792,7 +2176,8 @@
         try {
           var pending = ext.tabs.sendMessage(tabId, {
             type: "DOOMFILTER_APPEND_TRIGGERS",
-            triggers: triggers
+            triggers: triggers,
+            videoId: (function () { try { return extractYouTubeId(new URL(requestUrl)); } catch (e) { return null; } })()
           });
           if (pending && typeof pending.catch === "function") {
             pending.catch(function () {});
@@ -1927,6 +2312,9 @@
         }
       } finally {
         clearTimeout(streamTimer);
+        if (state.abortController === streamController) {
+          state.abortController = null;
+        }
       }
       if (seq !== state.actionSeq) {
         return;

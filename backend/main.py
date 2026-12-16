@@ -157,6 +157,15 @@ class AnalyzeRequest(BaseModel):
         ),
     )
     transcript_source: str | None = Field(default=None, max_length=40)
+    transcript_hint_debug: str | None = Field(
+        default=None,
+        max_length=300,
+        description=(
+            "Optional extension transcript-hint diagnostics, e.g. "
+            "'pot-timedtext: 312 segs in 0.4s' or 'tier2: stale-ytInitialData'. "
+            "Telemetry only — shown in the pipeline feed, never trusted as transcript data."
+        ),
+    )
     video_title: str | None = Field(
         default=None,
         max_length=300,
@@ -446,21 +455,27 @@ def _clean_video_title(payload: AnalyzeRequest) -> str | None:
     return title[:300] or None
 
 
-def _resolve_segments(
+# In-flight transcript dedup (concurrency-only, NOT a cache): entries live
+# only while a leader resolution is running and are deleted on completion,
+# preserving the zero-cache guarantee.
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_TRANSCRIPTS: dict[str, dict[str, Any]] = {}
+
+
+def _resolve_segments_once(
     payload: AnalyzeRequest, url: str, *, warn_callback: Any | None = None
 ) -> tuple[list, bool, str]:
-    """Resolve transcript segments + client-hint reliance for stream/sync paths.
-
-    The sanitized browser hint is always offered to the transcript service,
-    which uses it instantly when healthy (>=10 segments, browser-first) and
-    otherwise only after backend caption paths fail. A >=3-segment hint is
-    also the final last-resort rescue if every backend path raises.
-    """
     raw_hint = payload.transcript_segments if payload.transcript_segments else None
     hint = sanitize_transcript_segments(raw_hint) if raw_hint else []
+    if payload.transcript_hint_debug:
+        logger.info(
+            "Extension transcript hint for %s: %s (sent_segments=%d, usable=%d)",
+            url, payload.transcript_hint_debug, len(raw_hint or []), len(hint),
+        )
     try:
         segments, transcript_kind = fetch_transcript_with_source(
-            url, fallback_segments=hint or None, warn_callback=warn_callback
+            url, fallback_segments=hint or None, warn_callback=warn_callback,
+            video_title=_clean_video_title(payload),
         )
         return segments, transcript_kind == "extension_hint", transcript_kind
     except TranscriptUnavailableError:
@@ -471,6 +486,59 @@ def _resolve_segments(
             )
             return hint, True, "live-captions"
         raise
+
+
+def _resolve_segments(
+    payload: AnalyzeRequest, url: str, *, warn_callback: Any | None = None
+) -> tuple[list, bool, str]:
+    """Resolve transcript segments + client-hint reliance for stream/sync paths.
+
+    The sanitized browser hint is always offered to the transcript service,
+    which uses it instantly when healthy (>=10 segments, browser-first) and
+    otherwise only after backend caption paths fail. A >=3-segment hint is
+    also the final last-resort rescue if every backend path raises.
+
+    Concurrent same-video resolutions are deduplicated: followers wait on
+    the leader’s ``threading.Event`` and receive its exact outcome instead
+    of launching a duplicate yt-dlp/Whisper job behind the Whisper lock.
+    """
+    try:
+        _platform, video_id = classify_video_url(url)
+    except UnsupportedUrlError:
+        video_id = None
+    if not video_id:
+        return _resolve_segments_once(payload, url, warn_callback=warn_callback)
+
+    with _INFLIGHT_LOCK:
+        entry = _INFLIGHT_TRANSCRIPTS.get(video_id)
+        if entry is None:
+            entry = {"event": threading.Event(), "result": None, "error": None}
+            _INFLIGHT_TRANSCRIPTS[video_id] = entry
+            is_leader = True
+        else:
+            is_leader = False
+
+    if not is_leader:
+        entry["event"].wait(timeout=900)
+        if entry.get("result") is not None:
+            return entry["result"]
+        if entry.get("error") is not None:
+            raise entry["error"]
+        # Leader vanished without an outcome (should not happen): resolve directly.
+        return _resolve_segments_once(payload, url, warn_callback=warn_callback)
+
+    try:
+        result = _resolve_segments_once(payload, url, warn_callback=warn_callback)
+        entry["result"] = result
+        return result
+    except BaseException as exc:  # noqa: BLE001 - followers receive the same failure
+        entry["error"] = exc
+        raise
+    finally:
+        entry["event"].set()
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT_TRANSCRIPTS.get(video_id) is entry:
+                del _INFLIGHT_TRANSCRIPTS[video_id]
 
 
 class AnalyzeTextRequest(BaseModel):
@@ -634,24 +702,80 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
                 except queue.Empty:
                     return drained
 
-        yield emit(_step_obj("transcript", "running", "Receiving browser subtitles…"))
-        try:
-            segments, _relied_on_client_hint, transcript_source = _resolve_segments(
-                payload, url, warn_callback=_warn_cb
-            )
-        except TranscriptUnavailableError as exc:
-            yield emit({"type": "error", "detail": str(exc)})
-            return
-        except UnsupportedUrlError as exc:
-            yield emit({"type": "error", "detail": str(exc)})
-            return
-        except Exception:
-            logger.exception("Streaming transcript resolution failed for %s", url)
-            yield emit({"type": "error", "detail": "Transcript resolution failed. Check server logs."})
-            return
+        # Honest first label: only claim browser subtitles when a healthy
+        # hint (>=10 segments) actually arrived with this request.
+        _hint_count = len(payload.transcript_segments or [])
+        if _hint_count >= 10:
+            yield emit(_step_obj("transcript", "running", "Receiving browser subtitles…"))
+        else:
+            _reason = (payload.transcript_hint_debug or "").strip() or "no browser hint"
+            yield emit(_step_obj(
+                "transcript", "running",
+                f"Browser subtitles unavailable ({_reason}) — fetching from backend…",
+            ))
+        # Non-blocking resolution: run in a worker thread while this
+        # generator keeps draining step events every 0.5s (+4s heartbeat),
+        # so the popup feed and on-video pill never freeze.
+        _resolve_holder: dict[str, Any] = {}
+        _resolve_phase = {"kind": "fetch"}
 
+        def _resolve_warn_cb(message: str) -> None:
+            lowered = str(message).lower()
+            if "whisper" in lowered or "transcri" in lowered:
+                _resolve_phase["kind"] = "audio"
+            _warn_cb(message)
+
+        def _run_resolution() -> None:
+            try:
+                _resolve_holder["result"] = _resolve_segments(
+                    payload, url, warn_callback=_resolve_warn_cb
+                )
+            except BaseException as exc:  # noqa: BLE001 - surfaced below as NDJSON error
+                _resolve_holder["error"] = exc
+            finally:
+                _resolve_holder["done"] = True
+
+        _resolve_thread = threading.Thread(
+            target=_run_resolution, name="doomfilter-transcript", daemon=True
+        )
+        _resolve_thread.start()
+        _last_emit_at = time.monotonic()
+        _last_drain_at = 0.0
+        while not _resolve_holder.get("done"):
+            _now = time.monotonic()
+            if _now - _last_drain_at >= 0.5:
+                _last_drain_at = _now
+                for _queued_step in _drain_steps():
+                    yield emit(_queued_step)
+                    _last_emit_at = time.monotonic()
+            if time.monotonic() - _last_emit_at >= 4.0:
+                _elapsed = int(time.monotonic() - stream_start)
+                _e_min, _e_sec = _elapsed // 60, _elapsed % 60
+                _stamp = f"{_e_min}:{_e_sec:02d}"
+                if _resolve_phase.get("kind") == "audio":
+                    _hb = f"Still transcribing audio… ({_stamp})"
+                else:
+                    _hb = f"Still fetching transcript… ({_stamp})"
+                yield emit(_step_obj("transcript", "running", _hb))
+                _last_emit_at = time.monotonic()
+            _resolve_thread.join(timeout=0.1)
         for _queued_step in _drain_steps():
             yield emit(_queued_step)
+        if "error" in _resolve_holder:
+            _exc = _resolve_holder["error"]
+            if isinstance(_exc, (TranscriptUnavailableError, UnsupportedUrlError)):
+                _detail = str(_exc)
+                if payload.transcript_hint_debug:
+                    _detail += f" Browser hint: {payload.transcript_hint_debug}."
+                yield emit({"type": "error", "detail": _detail})
+                return
+            logger.error(
+                "Streaming transcript resolution failed for %s",
+                url, exc_info=(_exc.__class__, _exc, _exc.__traceback__),
+            )
+            yield emit({"type": "error", "detail": "Transcript resolution failed. Check server logs."})
+            return
+        segments, _relied_on_client_hint, transcript_source = _resolve_holder["result"]
         _source_labels = {
             "extension_hint": "browser",
             "yt_dlp_subtitles": "yt-dlp subtitles",

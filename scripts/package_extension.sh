@@ -55,6 +55,16 @@ for index, out in enumerate(outputs):
                     manifest["background"] = {"service_worker": "background.js"}
                 else:
                     manifest["background"] = {"scripts": ["background.js"]}
+                    # Firefox: strip the world:"MAIN" yt_pot_sniffer entry
+                    # (web-ext lint may warn on world:"MAIN"). Tier 1 still
+                    # works via the popup's MAIN-world executeScript +
+                    # performance.getEntriesByType fallback; the sniffer is
+                    # purely an accelerator. Chrome zip keeps the entry.
+                    manifest["content_scripts"] = [
+                        cs for cs in manifest.get("content_scripts", [])
+                        if cs.get("world") != "MAIN"
+                        and "yt_pot_sniffer.js" not in (cs.get("js") or [])
+                    ]
                 data = json.dumps(manifest, indent=2, sort_keys=True).encode()
             zf.writestr(info, data)
 PY
