@@ -100,6 +100,7 @@
       firstTriggerSec: null,
       deepfakeAnalysis: null,
       detail: "",
+      startedAt: Date.now(),
       updatedAt: Date.now()
     };
     await persistScan(state, controller);

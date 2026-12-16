@@ -1438,7 +1438,10 @@
     if (existingState) {
       applyScanState(existingState, seq);
     }
-    var scanStartedAt = Date.now();
+    // Elapsed timer must survive popup close/reopen: anchor it to the scan's
+    // persisted start time, not to this (re)attach moment.
+    var persistedStart = Number(existingState && existingState.startedAt || 0);
+    var scanStartedAt = persistedStart && persistedStart <= Date.now() ? persistedStart : Date.now();
     state.elapsedTimer = setInterval(function () {
       if (seq !== state.actionSeq || !state.busy) {
         return;

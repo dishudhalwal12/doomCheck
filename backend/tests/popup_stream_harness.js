@@ -223,6 +223,99 @@ vm.runInContext(code, ctx, { filename: "popup.js" });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Regression: reopening the popup mid-scan must reattach to the running
+// background scan and anchor the elapsed timer to the scan's persisted
+// startedAt — not reset it to zero and not start a duplicate scan.
+async function runReattachTimerScenario(sleepFn) {
+  const runningState = {
+    tabId: 7,
+    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    status: "running",
+    part: 1,
+    totalParts: 5,
+    armed: 2,
+    totalTriggers: 2,
+    triggers: [],
+    firstTriggerSec: null,
+    deepfakeAnalysis: null,
+    detail: "",
+    startedAt: Date.now() - 65000,
+    updatedAt: Date.now()
+  };
+  const messages = [];
+  const localElements = new Map();
+  const byId = (id) => {
+    if (!localElements.has(id)) localElements.set(id, new FakeElement("div"));
+    return localElements.get(id);
+  };
+  const doc = {
+    readyState: "complete",
+    getElementById: byId,
+    querySelector: () => new FakeElement("div"),
+    querySelectorAll: () => [],
+    createElement: (tag) => new FakeElement(tag),
+    addEventListener: () => {},
+    body: new FakeElement("body"),
+    head: new FakeElement("head")
+  };
+  const chrome = {
+    runtime: {
+      onMessage: { addListener: () => {} },
+      sendMessage: async (message) => {
+        messages.push(message);
+        if (message.type === "DOOMFILTER_GET_SCAN_STATE") return { ok: true, state: runningState };
+        return undefined;
+      }
+    },
+    storage: {
+      local: {
+        get: async (defaults) => Object.assign({}, defaults, { autoPauseVoice: true, doomfilterApiKey: "" }),
+        set: async () => {}
+      },
+      onChanged: { addListener: () => {} }
+    },
+    tabs: {
+      query: async () => [{ id: 7, url: NAV_URL }],
+      sendMessage: async () => ({ ok: true }),
+      onActivated: { addListener: () => {} },
+      onUpdated: { addListener: () => {} }
+    },
+    scripting: {
+      insertCSS: async () => [],
+      executeScript: async () => [{ result: { segments: [] } }]
+    }
+  };
+  const sandbox2 = {
+    console: consoleFake,
+    document: doc,
+    chrome: chrome,
+    fetch: fakeFetch,
+    setTimeout: setTimeout,
+    clearTimeout: clearTimeout,
+    setInterval: setInterval,
+    clearInterval: clearInterval,
+    TextDecoder: TextDecoder,
+    TextEncoder: TextEncoder,
+    AbortController: AbortController,
+    URL: URL,
+    URLSearchParams: URLSearchParams
+  };
+  sandbox2.window = sandbox2;
+  sandbox2.globalThis = sandbox2;
+  const ctx2 = vm.createContext(sandbox2);
+  vm.runInContext(code, ctx2, { filename: "popup.js" });
+  await sleepFn(800); // init reattach + at least one 500ms elapsed tick
+
+  if (messages.some((m) => m.type === "DOOMFILTER_START_SCAN")) {
+    fail("popup reopen started a duplicate scan instead of reattaching: " + JSON.stringify(messages));
+  }
+  const detail = byId("statusDetail").textContent;
+  if (detail.includes("(0:00)")) fail("elapsed timer reset to zero on popup reopen: " + detail);
+  if (!/\(1:0[5-9]\)/.test(detail)) {
+    fail("elapsed timer did not anchor to persisted startedAt (~1:05): " + detail);
+  }
+}
+
 (async function main() {
   await sleep(200);
   const scanBtn = elementById("scanBtn");
@@ -295,6 +388,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (!(floatBtn.listeners.click || []).length) fail("popup did not bind FLOAT button click");
   floatBtn.dispatch("click");
   await sleep(30);
+
+  await runReattachTimerScenario(sleep);
 
   console.log("PASS popup-stream appends parts live, forwards hint, never calls sync /analyze");
   process.exit(0);

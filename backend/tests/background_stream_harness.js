@@ -227,6 +227,22 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     fail("persisted triggers wrong: " + JSON.stringify(persistedIds));
   }
 
+  // startedAt is stamped once at scan start and stays stable across every
+  // persist, so a reopened popup can anchor its elapsed timer to scan start
+  // instead of resetting to zero on reattach.
+  if (typeof finalState.startedAt !== "number" || !finalState.startedAt) {
+    fail("final state missing numeric startedAt: " + JSON.stringify(finalState.startedAt));
+  }
+  if (!persistLog.length || persistLog[0].startedAt !== finalState.startedAt) {
+    fail(
+      "startedAt not stable across persists: first=" + (persistLog[0] && persistLog[0].startedAt) +
+      " final=" + finalState.startedAt
+    );
+  }
+  if (!persistLog.every((s) => typeof s.startedAt === "number" && s.startedAt === finalState.startedAt)) {
+    fail("some persisted state from scan 1 carries a different startedAt");
+  }
+
   // Context menus: removeAll first (duplicate-ID safe), then exactly 2 creates.
   if (typeof installedListener !== "function") fail("onInstalled listener not registered");
   if (typeof menuClickListener !== "function") fail("contextMenus.onClicked listener not registered");
@@ -297,6 +313,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     fail("superseding scan B did not complete cleanly: " + JSON.stringify(finalB));
   }
   if (finalB.detail === "Scan cancelled.") fail("final state is the stale cancellation");
+  if (typeof runningA.startedAt !== "number" || typeof finalB.startedAt !== "number") {
+    fail("supersede scans missing startedAt: A=" + runningA.startedAt + " B=" + finalB.startedAt);
+  }
+  if (!(finalB.startedAt >= runningA.startedAt)) {
+    fail("scan B startedAt predates scan A: A=" + runningA.startedAt + " B=" + finalB.startedAt);
+  }
   const cancelledAfterB = persistLog.slice(logMark).filter((s) => s.detail === "Scan cancelled.");
   if (cancelledAfterB.length) {
     fail("superseded scan A persisted a cancellation over B: " + JSON.stringify(cancelledAfterB));

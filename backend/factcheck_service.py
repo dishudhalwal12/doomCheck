@@ -144,6 +144,11 @@ class ExtractedClaim:
     # transcripts); fall back to the native search_query when absent.
     primary_query_en: str = ""
     counterevidence_query_en: str = ""
+    # Whether the source transcript is Arabic-script dominant. Set from the
+    # whole transcript/part at extraction; the claim script guard at trigger
+    # finalization trusts this instead of the single chunk (Whisper can flip
+    # individual Hindi chunks into Urdu script).
+    source_arabic_dominant: bool = False
 
 
 @dataclass(frozen=True)
@@ -862,6 +867,10 @@ def extract_claims(
     claims: list[ExtractedClaim] = []
     seen_claim_triggers: set[tuple[str, float]] = set()
     seen_chunk_assertions: set[tuple[int, str]] = set()
+    # Arabic allowance is judged on the whole part transcript, not one chunk
+    # (see _is_arabic_dominant_script): a single Urdu-script Whisper chunk in
+    # an otherwise Hindi/English transcript must not legitimise Arabic claims.
+    transcript_arabic_dominant = _is_arabic_dominant_script(" ".join(c.text for c in chunks))
 
     def _parse_batch(data: dict[str, Any], batch: list[TranscriptChunk]) -> tuple[list[ExtractedClaim], dict[str, int]]:
         """Parse one LLM extraction payload; returns (accepted, filter stats)."""
@@ -920,17 +929,6 @@ def extract_claims(
             if len(assertion) > 380:
                 assertion = _truncate(assertion, 380)
 
-            # Script-drift guard: an Arabic-script claim on a chunk with no
-            # Arabic script is replaced by the clean assertion before it can
-            # pollute dedupe keys, search queries, or the rendered trigger.
-            guarded_claim = _guard_claim_script(claim_text, chunk.text, assertion)
-            if guarded_claim != claim_text:
-                if search_query == claim_text:
-                    search_query = _truncate(guarded_claim, 200)
-                claim_text = guarded_claim
-                if len(claim_text) > 280:
-                    claim_text = _truncate(claim_text, 280)
-
             specific_detail = (
                 _clean_text(raw_claim.get("specific_detail"), 320)
                 or _clean_text(raw_claim.get("specific_data"), 320)
@@ -982,6 +980,27 @@ def extract_claims(
                 importance = 5.0
             importance = max(1.0, min(10.0, importance))
 
+            # Script-drift guard (see _guard_claim_script): judged against the
+            # part transcript's dominant script and placed before the dedupe
+            # keys so a drifted claim cannot pollute them or the queries.
+            guard_fallback = (
+                assertion
+                if not _ARABIC_SCRIPT_RE.search(assertion or "")
+                else primary_query_en
+            )
+            guarded_claim = _guard_claim_script(
+                claim_text,
+                chunk.text,
+                guard_fallback,
+                allow_arabic=transcript_arabic_dominant,
+            )
+            if guarded_claim != claim_text:
+                if search_query == claim_text:
+                    search_query = _truncate(guarded_claim, 200)
+                claim_text = guarded_claim
+                if len(claim_text) > 280:
+                    claim_text = _truncate(claim_text, 280)
+
             trigger_sec = round(chunk.end, 3)
             claim_key = (_normalize_for_match(claim_text), trigger_sec)
             assertion_key = (chunk.chunk_id, _normalize_for_match(assertion))
@@ -1011,6 +1030,7 @@ def extract_claims(
                     specific_detail=specific_detail,
                     primary_query_en=primary_query_en,
                     counterevidence_query_en=counterevidence_query_en,
+                    source_arabic_dominant=transcript_arabic_dominant,
                 )
             )
         return accepted, stats
@@ -1620,7 +1640,14 @@ def _trigger_from_verdict_data(
         "verdict": verdict,
         "sticker": VERDICT_TO_STICKER[verdict],
         "headline": headline,
-        "claim": _guard_claim_script(claim.claim, claim.context, claim.assertion),
+        # Transcript-level flag governs: a lone Urdu-script chunk (Whisper
+        # script flip) does not legitimise an Arabic claim.
+        "claim": _guard_claim_script(
+            claim.claim,
+            claim.context,
+            claim.assertion,
+            allow_arabic=claim.source_arabic_dominant,
+        ),
         "explanation": explanation,
         "voice_script": voice_script,
         "sources": sources,
@@ -2477,6 +2504,15 @@ def analyze_text_claims(text: str) -> dict[str, Any]:
             item.get("counterevidence_query") or f"{search_query} fact check", max_length=200
         )
         assertion = _clean_text(item.get("assertion") or claim_text, max_length=320)
+        # Same script-drift guard as the video path, judged on the full text.
+        text_arabic_dominant = _is_arabic_dominant_script(cleaned)
+        guarded_claim = _guard_claim_script(
+            claim_text, cleaned, assertion, allow_arabic=text_arabic_dominant
+        )
+        if guarded_claim != claim_text:
+            if search_query == claim_text:
+                search_query = _truncate(guarded_claim, 200)
+            claim_text = guarded_claim
         claims.append(
             ExtractedClaim(
                 claim=claim_text,
@@ -2490,6 +2526,7 @@ def analyze_text_claims(text: str) -> dict[str, Any]:
                 specific_detail="",
                 primary_query_en=search_query,
                 counterevidence_query_en=counter_query,
+                source_arabic_dominant=text_arabic_dominant,
             )
         )
 
@@ -2549,26 +2586,52 @@ def _truncate(text: str, max_length: int) -> str:
 
 # Arabic / Perso-Arabic blocks: Arabic, Arabic Supplement, Arabic Extended-A.
 _ARABIC_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+_DEVANAGARI_SCRIPT_RE = re.compile(r"[\u0900-\u097F]")
 
 
-def _guard_claim_script(claim_text: str, source_text: str, assertion: str) -> str:
+def _is_arabic_dominant_script(text: str) -> bool:
+    """True when Arabic-script letters at least match Devanagari and Latin
+    letters in ``text``. Judged on a whole transcript/part, not one chunk:
+    Whisper can flip individual Hindi chunks into Urdu script, which must not
+    legitimise an Arabic-script claim for a Hindi/English video."""
+    if not text:
+        return False
+    arabic_count = len(_ARABIC_SCRIPT_RE.findall(text))
+    if not arabic_count:
+        return False
+    devanagari_count = len(_DEVANAGARI_SCRIPT_RE.findall(text))
+    latin_count = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+    return arabic_count >= devanagari_count and arabic_count >= latin_count
+
+
+def _guard_claim_script(
+    claim_text: str,
+    source_text: str,
+    assertion: str,
+    *,
+    allow_arabic: bool | None = None,
+) -> str:
     """Replace an LLM claim that drifted into Arabic/Perso-Arabic script when
-    the matched source chunk contains no such script (e.g. an Arabic
-    "translation" of a Hindi quote). Fallback: clean English assertion, else
-    the verbatim source chunk. Legitimate Arabic claims (Arabic source) pass
+    the source is not Arabic-dominant (e.g. an Arabic "translation" of a Hindi
+    quote, or verbatim Urdu-script text that Whisper flipped from Hindi).
+    ``allow_arabic`` should come from the whole-transcript dominance check;
+    when omitted it falls back to dominance of ``source_text`` itself.
+    Fallback: clean English assertion, else the source chunk with any Arabic
+    script stripped. Legitimate Arabic claims (Arabic-dominant source) pass
     through untouched."""
     if not claim_text or not _ARABIC_SCRIPT_RE.search(claim_text):
         return claim_text
-    if _ARABIC_SCRIPT_RE.search(source_text or ""):
+    if allow_arabic is None:
+        allow_arabic = _is_arabic_dominant_script(source_text or "")
+    if allow_arabic:
         return claim_text
     if assertion and not _ARABIC_SCRIPT_RE.search(assertion):
         replacement = assertion
-    elif source_text and source_text.strip():
-        replacement = _truncate(source_text.strip(), 280)
     else:
-        replacement = assertion or claim_text
+        cleaned_source = " ".join(_ARABIC_SCRIPT_RE.sub(" ", source_text or "").split())
+        replacement = _truncate(cleaned_source, 280) if len(cleaned_source) >= 10 else (assertion or claim_text)
     logger.info(
-        "Script guard replaced Arabic-drifted claim %r with %r (source has no Arabic script).",
+        "Script guard replaced Arabic-drifted claim %r with %r (source is not Arabic-dominant).",
         _truncate(claim_text, 90),
         _truncate(replacement, 90),
     )
