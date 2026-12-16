@@ -22,7 +22,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 
@@ -52,6 +52,7 @@ try:  # Running as a package: uvicorn backend.main:app
         FactCheckConfigError,
         FactCheckError,
         LLMRateLimitError,
+        _skipped_deepfake_analysis,
         build_timeline,
         ensure_llm_configured,
         get_demo_timeline,
@@ -84,6 +85,7 @@ except ImportError:  # Running from inside backend/: uvicorn main:app / python m
         FactCheckConfigError,
         FactCheckError,
         LLMRateLimitError,
+        _skipped_deepfake_analysis,
         build_timeline,
         ensure_llm_configured,
         get_demo_timeline,
@@ -581,6 +583,68 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         all_triggers: list[dict] = []
         timeline: dict | None = None
         duration_sec = 0.0
+
+        # Async forensics: spawned as soon as Part 1 completes (anchored on
+        # Part 1's first claim via analyze_deepfake_video, or the default
+        # [5s, 9s] window when Part 1 produced no claims) while Parts 2-5
+        # keep streaming. forensics_ready is emitted between parts as soon
+        # as the thread finishes, or right after Part 5 if still running.
+        forensics_thread: threading.Thread | None = None
+        forensics_holder: dict[str, Any] = {}
+        forensics_emitted = False
+        deepfake_trigger: dict | None = None
+        deepfake_analysis: dict | None = None
+
+        def _run_forensics(anchor_triggers: list[dict]) -> None:
+            try:
+                forensics_holder["analysis"] = analyze_deepfake_video(url, anchor_triggers)
+            except Exception:
+                logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
+                failed = _skipped_deepfake_analysis()
+                failed.update({"status": "FAILED", "verdict": "UNKNOWN"})
+                forensics_holder["analysis"] = failed
+            finally:
+                forensics_holder["done"] = True
+
+        def _start_forensics(anchor_triggers: list[dict]) -> None:
+            nonlocal forensics_thread
+            forensics_thread = threading.Thread(
+                target=_run_forensics,
+                args=(list(anchor_triggers),),
+                name="doomfilter-forensics",
+                daemon=True,
+            )
+            forensics_thread.start()
+            logger.info(
+                "Deepfake forensics started after Part 1 for %s (anchor triggers=%d).",
+                url, len(anchor_triggers),
+            )
+
+        def _ready_forensics_event() -> dict | None:
+            nonlocal forensics_emitted, deepfake_trigger, deepfake_analysis
+            if forensics_emitted or forensics_thread is None or not forensics_holder.get("done"):
+                return None
+            forensics_emitted = True
+            deepfake_analysis = forensics_holder.get("analysis") or {
+                **_skipped_deepfake_analysis(),
+                "status": "FAILED",
+                "verdict": "UNKNOWN",
+            }
+            raw_trigger = build_deepfake_trigger(deepfake_analysis, len(all_triggers))
+            if raw_trigger is not None:
+                # Stable unique id: at early-emission time later fact
+                # triggers (claim_3, claim_4, ...) are not numbered yet.
+                deepfake_trigger = {**raw_trigger, "id": "claim_deepfake"}
+            logger.info(
+                "Emitting forensics_ready for %s (verdict=%s) after %d trigger(s).",
+                url, deepfake_analysis.get("verdict"), len(all_triggers),
+            )
+            return {
+                "type": "forensics_ready",
+                "deepfake_analysis": deepfake_analysis,
+                "deepfake_trigger": deepfake_trigger,
+            }
+
         try:
             for event in iter_part_timelines(url, segments):
                 kind = event.get("kind")
@@ -595,6 +659,11 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
                 elif kind == "part":
                     part_triggers = list(event.get("triggers") or [])
                     all_triggers = [*all_triggers, *part_triggers]
+                    if event.get("part") == 1 and forensics_thread is None:
+                        _start_forensics(part_triggers)
+                    ready_event = _ready_forensics_event()
+                    if ready_event is not None:
+                        yield emit(ready_event)
                     yield emit({
                         "type": "part_ready",
                         "part": event.get("part"),
@@ -619,18 +688,20 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
             yield emit({"type": "error", "detail": "Fact-check pipeline produced no timeline."})
             return
 
-        try:
-            deepfake_analysis = analyze_deepfake_video(url, all_triggers)
-        except Exception:
-            logger.exception("Deepfake forensics failed for %s; continuing without it.", url)
-            deepfake_analysis = dict(timeline.get("deepfake_analysis") or {})
-            deepfake_analysis.update({"status": "FAILED", "verdict": "UNKNOWN"})
-        deepfake_trigger = build_deepfake_trigger(deepfake_analysis, len(all_triggers))
-        yield emit({
-            "type": "forensics_ready",
-            "deepfake_analysis": deepfake_analysis,
-            "deepfake_trigger": deepfake_trigger,
-        })
+        if not forensics_emitted:
+            if forensics_thread is not None:
+                forensics_thread.join()
+            else:
+                _run_forensics(all_triggers)
+            ready_event = _ready_forensics_event()
+            if ready_event is not None:
+                yield emit(ready_event)
+        if deepfake_analysis is None:
+            deepfake_analysis = forensics_holder.get("analysis") or {
+                **_skipped_deepfake_analysis(),
+                "status": "FAILED",
+                "verdict": "UNKNOWN",
+            }
 
         merged = list(all_triggers)
         if deepfake_trigger is not None:

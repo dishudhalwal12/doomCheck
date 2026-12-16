@@ -699,10 +699,15 @@ def test_english_queries_searched_first(monkeypatch):
         primary_query_en="BR Ambedkar 22 vows 1956 fact check",
         counterevidence_query_en="Ambedkar 22 vows debunked",
     )
+    fs._SEARCH_CACHE_VAR.set(None)
     results = fs._search_claim_evidence(claim)
-    assert recorded[0] == "BR Ambedkar 22 vows 1956 fact check"
-    assert results  # english primary hit, native not needed for primary
-    assert all("अंबेडकर" != q for q in recorded[:1])
+    # Both English angles are searched (in parallel); native-script queries
+    # are only a second wave when English yields nothing, so they never run here.
+    assert "BR Ambedkar 22 vows 1956 fact check" in recorded
+    assert all(q in {
+        "BR Ambedkar 22 vows 1956 fact check", "Ambedkar 22 vows debunked",
+    } for q in recorded)
+    assert results
 
 
 def test_extract_claims_english_fields(monkeypatch):
@@ -738,13 +743,18 @@ def test_ddgs_backend_and_fallback(monkeypatch):
             return []
 
     monkeypatch.setattr(fs, "DDGS", FakeDDGS)
+    monkeypatch.setattr(fs, "_search_google_news", lambda q: [])
+    monkeypatch.setattr(fs, "_search_tavily", lambda q: [])
     monkeypatch.setattr(fs, "_search_wikipedia", lambda q: [
         {"title": "Wiki", "url": "https://en.wikipedia.org/wiki/X", "snippet": "s"}
     ])
+    fs._SEARCH_CACHE_VAR.set(None)
     out = fs.search_web("some query")
-    assert captured["timeout"] == 6
+    assert captured["timeout"] == 5
+    assert captured["backend"] == "brave,yahoo"
+    assert "bing" not in (captured["backend"] or "")
     assert "startpage" not in (captured["backend"] or "")
-    assert "duckduckgo" in (captured["backend"] or "")
+    assert "duckduckgo" not in (captured["backend"] or "")
     assert out and out[0]["title"] == "Wiki"
 
 
@@ -823,7 +833,9 @@ def test_dynamic_max_triggers_and_pacing_default(monkeypatch):
     monkeypatch.setenv("MAX_TRIGGERS", "7")
     assert fs.get_max_triggers(1200) == 7
     monkeypatch.delenv("MAX_TRIGGERS", raising=False)
-    assert fs.get_min_spacing_seconds() == 20.0
+    assert fs.get_min_spacing_seconds() == 18.0
+    monkeypatch.setenv("TRIGGER_MIN_SPACING_SEC", "30")
+    assert fs.get_min_spacing_seconds() == 25.0
 
 
 def test_access_log_filter():
@@ -840,6 +852,399 @@ def test_background_stream_harness():
     if not node:
         pytest.skip("node is required for the background harness")
     harness = REPO_ROOT / "backend" / "tests" / "background_stream_harness.js"
+    result = subprocess.run(
+        [node, str(harness)], cwd=str(REPO_ROOT),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "PASS" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Density upgrade: Phase 1 safety pass, multi-source search guards,
+# batched Phase 2, caption density, async forensics
+# ---------------------------------------------------------------------------
+
+def test_phase1_prompt_density_targets():
+    assert "Target 3-5 checkable claims per 90-second window" in fs.CLAIM_EXTRACTION_SYSTEM
+    assert "at most 10 claims per window" in fs.CLAIM_EXTRACTION_SYSTEM
+    assert "even when they contain no number" in fs.CLAIM_EXTRACTION_SYSTEM
+    assert "Never fabricate a verdict from pure absence" in fs.VERDICT_SYSTEM
+    assert "different canonical figure" in fs.VERDICT_SYSTEM
+
+
+class _SequenceCompletions:
+    """Fake LLM returning queued JSON payloads, recording call count."""
+
+    def __init__(self, payloads):
+        self.payloads = list(payloads)
+        self.calls = 0
+
+    def create(self, **kwargs):
+        self.calls += 1
+        content = self.payloads.pop(0) if self.payloads else '{"claims": []}'
+        return SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content=content))
+        ])
+
+
+def _sequence_client(payloads):
+    completions = _SequenceCompletions(payloads)
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=completions), close=lambda: None,
+    ), completions
+
+
+def test_extract_claims_zero_safety_pass_recovers():
+    chunks = [
+        fs.TranscriptChunk(1, 0.0, 35.0, "Welcome back to the show today friends."),
+        fs.TranscriptChunk(2, 35.0, 70.0, "The WHO ruled out the lab leak for good in 2021."),
+    ]
+    claim_payload = json.dumps({"claims": [{
+        "chunk_id": 2, "claim": "The WHO ruled out the lab leak for good in 2021.",
+        "assertion": "WHO eliminated the lab-leak origin in 2021.",
+        "search_query": "WHO lab leak 2021",
+        "counterevidence_query": "WHO lab leak not ruled out",
+        "importance": 9,
+    }]})
+    client, completions = _sequence_client(['{"claims": []}', claim_payload])
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=30.0)
+    claims = fs.extract_claims(chunks, client, config)
+    assert completions.calls == 2  # primary pass + zero-claim safety pass
+    assert len(claims) == 1
+    # specific_detail was omitted by the model: falls back to the assertion.
+    assert claims[0].specific_detail == "WHO eliminated the lab-leak origin in 2021."
+
+
+def test_extract_claims_no_safety_pass_for_short_window():
+    chunks = [fs.TranscriptChunk(1, 0.0, 10.0, "Hello and welcome back friend.")]
+    client, completions = _sequence_client(['{"claims": []}'])
+    config = fs.LLMConfig(api_key="test", base_url=None, model="fake", timeout=30.0)
+    assert fs.extract_claims(chunks, client, config) == []
+    assert completions.calls == 1
+
+
+def test_ddgs_backend_registered_and_semaphore_bounds():
+    import threading as _threading
+
+    from ddgs.engines import ENGINES
+
+    assert set(fs._DDGS_BACKEND.split(",")) <= set(ENGINES["text"].keys())
+    assert type(fs._DDGS_SEMAPHORE).__name__ == "Semaphore"
+
+    state = {"cur": 0, "max": 0}
+    lock = _threading.Lock()
+
+    class SlowDDGS:
+        def __init__(self, timeout=None, **kwargs):
+            pass
+
+        def text(self, query=None, max_results=None, backend=None, **kwargs):
+            with lock:
+                state["cur"] += 1
+                state["max"] = max(state["max"], state["cur"])
+            time.sleep(0.05)
+            with lock:
+                state["cur"] -= 1
+            return [{"title": "T", "href": "https://example.com/x", "body": "s"}]
+
+    import factcheck_service as _fs
+    original = _fs.DDGS
+    _fs.DDGS = SlowDDGS
+    try:
+        threads = [_threading.Thread(target=_fs._search_ddgs, args=(f"q{i}",)) for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+    finally:
+        _fs.DDGS = original
+    assert state["max"] <= 2
+
+
+def test_search_query_cache_dedupes_within_scan(monkeypatch):
+    calls = []
+    monkeypatch.setattr(fs, "_search_query_multi", lambda q: calls.append(q) or [
+        {"title": "T", "url": "https://example.com/x", "snippet": "s"}
+    ])
+    fs._begin_search_scan(force=True)
+    try:
+        first = fs.search_web("Same Query Here")
+        second = fs.search_web("same   query here")
+    finally:
+        fs._end_search_scan()
+    assert calls == ["Same Query Here"]
+    assert first == second
+
+
+def test_multi_source_runs_even_when_ddgs_hits(monkeypatch):
+    called = []
+
+    def fake(name, results):
+        def _fn(query):
+            called.append(name)
+            return [dict(r) for r in results]
+        return _fn
+
+    monkeypatch.setattr(fs, "_search_ddgs", fake("ddgs", [
+        {"title": "D", "url": "https://example.com/dup", "snippet": "s"},
+    ]))
+    monkeypatch.setattr(fs, "_search_google_news", fake("rss", [
+        {"title": "R", "url": "https://example.com/dup", "snippet": "s"},
+        {"title": "R2", "url": "https://example.com/rss", "snippet": "s"},
+    ]))
+    monkeypatch.setattr(fs, "_search_wikipedia", fake("wiki", [
+        {"title": "W", "url": "https://en.wikipedia.org/wiki/X", "snippet": "s"},
+    ]))
+    monkeypatch.setattr(fs, "_search_tavily", fake("tavily", []))
+    fs._SEARCH_CACHE_VAR.set(None)
+    out = fs.search_web("delimitation 2029 india")
+    assert set(called) == {"ddgs", "rss", "wiki", "tavily"}
+    urls = [row["url"] for row in out]
+    assert urls.count("https://example.com/dup") == 1  # deduped across sources
+    assert "https://example.com/rss" in urls
+    assert "https://en.wikipedia.org/wiki/X" in urls
+
+
+def test_wikipedia_user_agent_and_extracts(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def read(self, _n=-1):
+            return json.dumps({"query": {"pages": [
+                {"index": 2, "title": "Second Page", "extract": "Second extract."},
+                {"index": 1, "title": "Rashtriya Swayamsevak Sangh",
+                 "extract": "Founded in 1925 in Nagpur by K. B. Hedgewar."},
+            ]}}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        captured["headers"] = dict(request.header_items())
+        captured["url"] = request.full_url
+        return FakeResponse()
+
+    monkeypatch.setattr(fs.urllib.request, "urlopen", fake_urlopen)
+    out = fs._search_wikipedia("RSS founded 1925")
+    assert captured["headers"].get("User-agent") == fs.WIKIPEDIA_USER_AGENT
+    assert fs.WIKIPEDIA_USER_AGENT.startswith("DoomFilter/1.1 (+https://")
+    assert out[0]["title"] == "Rashtriya Swayamsevak Sangh"  # generator index order
+    assert "1925" in out[0]["snippet"]
+
+
+def _batch_claims():
+    return [
+        fs.ExtractedClaim("Claim zero text.", "q zero", 5, 20.0, 1, "Claim zero text."),
+        fs.ExtractedClaim("Claim one text.", "q one", 5, 50.0, 2, "Claim one text."),
+    ]
+
+
+def _evidence_stub(monkeypatch):
+    monkeypatch.setattr(fs, "_search_claim_evidence", lambda claim: [
+        {"title": "T", "url": "https://example.com/x", "snippet": "s", "search_angle": "primary"},
+    ])
+    monkeypatch.setenv("VERIFICATION_DELAY_SEC", "0")
+
+
+def test_phase2_batch_verification(monkeypatch):
+    _evidence_stub(monkeypatch)
+
+    class BatchCompletions:
+        def create(self, **kwargs):
+            messages = kwargs.get("messages") or []
+            system = messages[0]["content"] if messages else ""
+            assert "BATCH MODE" in system
+            payload = {"verdicts": [
+                {"claim_index": 0, "evidence_sufficient": True, "verdict": "FALSE",
+                 "confidence": 0.9, "headline": "No Zero", "explanation": "Claimed X. Sources show Y.",
+                 "counterevidence_assessment": "none", "voice_script": "Zero cap.",
+                 "source_indexes": [1]},
+                {"claim_index": 1, "evidence_sufficient": True, "verdict": "VERIFIED",
+                 "confidence": 0.8, "headline": "One Checked", "explanation": "Sources confirm one.",
+                 "counterevidence_assessment": "none", "voice_script": "One checked.",
+                 "source_indexes": [1]},
+            ]}
+            return SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))
+            ])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=BatchCompletions()))
+    config = fs.LLMConfig("k", None, "m", 30)
+    out = fs._verify_claims_sequentially(_batch_claims(), client, config)
+    assert [t["verdict"] for t in out] == ["FALSE", "VERIFIED"]
+    assert [t["id"] for t in out] == ["claim_1", "claim_2"]
+
+
+def test_phase2_batch_omission_falls_back_single(monkeypatch):
+    _evidence_stub(monkeypatch)
+    single_calls = []
+
+    def fake_verify(claim, results, client, config):
+        single_calls.append(claim.claim)
+        return {
+            "trigger_sec": claim.trigger_sec, "verdict": "MISLEADING",
+            "sticker": "TONY_DONT_LIE", "headline": "H", "claim": claim.claim,
+            "explanation": "E", "voice_script": "V", "sources": [],
+        }
+
+    monkeypatch.setattr(fs, "verify_claim", fake_verify)
+
+    class PartialBatchCompletions:
+        def create(self, **kwargs):
+            payload = {"verdicts": [
+                {"claim_index": 0, "evidence_sufficient": True, "verdict": "FALSE",
+                 "confidence": 0.9, "headline": "No Zero", "explanation": "Claimed X. Sources show Y.",
+                 "counterevidence_assessment": "none", "voice_script": "Zero cap.",
+                 "source_indexes": [1]},
+            ]}
+            return SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))
+            ])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=PartialBatchCompletions()))
+    config = fs.LLMConfig("k", None, "m", 30)
+    out = fs._verify_claims_sequentially(_batch_claims(), client, config)
+    assert single_calls == ["Claim one text."]  # only the omitted claim
+    assert [t["verdict"] for t in out] == ["FALSE", "MISLEADING"]
+
+
+def test_phase2_batch_garbage_falls_back_single(monkeypatch):
+    _evidence_stub(monkeypatch)
+    single_calls = []
+
+    def fake_verify(claim, results, client, config):
+        single_calls.append(claim.claim)
+        return {
+            "trigger_sec": claim.trigger_sec, "verdict": "FALSE",
+            "sticker": "HULK_NO_CAP", "headline": "H", "claim": claim.claim,
+            "explanation": "E", "voice_script": "V", "sources": [],
+        }
+
+    monkeypatch.setattr(fs, "verify_claim", fake_verify)
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        create=lambda **kw: SimpleNamespace(choices=[
+            SimpleNamespace(message=SimpleNamespace(content="definitely not json"))
+        ])
+    )))
+    config = fs.LLMConfig("k", None, "m", 30)
+    out = fs._verify_claims_sequentially(_batch_claims(), client, config)
+    assert single_calls == ["Claim zero text.", "Claim one text."]
+    assert len(out) == 2
+
+
+def test_confidence_threshold_is_035():
+    claim = fs.ExtractedClaim("Some claim.", "q", 5, 10.0, 1, "Some claim.")
+    results = [{"title": "T", "url": "https://example.com/x", "snippet": "s"}]
+
+    def payload(confidence):
+        return {"evidence_sufficient": True, "verdict": "FALSE", "confidence": confidence,
+                "headline": "H", "explanation": "Claimed X. Sources show Y.",
+                "counterevidence_assessment": "none", "voice_script": "V.",
+                "source_indexes": [1]}
+
+    assert fs._trigger_from_verdict_data(claim, results, payload(0.4)) is not None
+    assert fs._trigger_from_verdict_data(claim, results, payload(0.34)) is None
+
+
+def _dense_segments(words_per_line=20, span_sec=300, step=5.0):
+    return [
+        {"start": float(start), "end": float(start + step),
+         "text": " ".join(["word"] * words_per_line)}
+        for start in range(0, int(span_sec), int(step))
+    ]
+
+
+def _sparse_segments():
+    return [
+        {"start": float(start), "end": float(start + 2.0), "text": "hello"}
+        for start in range(0, 601, 100)
+    ]
+
+
+def test_caption_density_picks_denser_track(monkeypatch):
+    monkeypatch.delenv("SPARSE_CAPTION_WHISPER_FALLBACK", raising=False)
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", lambda vid: _sparse_segments())
+    monkeypatch.setattr(
+        ts, "_fetch_youtube_captions_for_language",
+        lambda vid, lang: _dense_segments() if lang == "hi" else _sparse_segments(),
+    )
+
+    def unavailable(*args, **kwargs):
+        raise ts.TranscriptUnavailableError("no listing")
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", unavailable)
+    segments, kind = ts.fetch_transcript_with_source(_watch(_uid()))
+    assert kind == "captions_any_language"
+    assert ts._caption_density(segments)["words_per_min"] >= 55.0
+
+
+def test_caption_density_severe_falls_back_to_whisper(monkeypatch):
+    monkeypatch.delenv("SPARSE_CAPTION_WHISPER_FALLBACK", raising=False)
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", lambda vid: _sparse_segments())
+
+    def unavailable(*args, **kwargs):
+        raise ts.TranscriptUnavailableError("nope")
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_for_language", unavailable)
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", unavailable)
+    monkeypatch.setattr(ts, "_fetch_youtube_timedtext", unavailable)
+    monkeypatch.setattr(ts, "_transcribe_media_url", lambda url: _dense_segments())
+    segments, kind = ts.fetch_transcript_with_source(_watch(_uid()))
+    assert kind == "whisper"
+    assert ts._caption_density(segments)["words_per_min"] >= 55.0
+
+    # Gate off: keep the best sparse caption track instead of Whisper.
+    monkeypatch.setenv("SPARSE_CAPTION_WHISPER_FALLBACK", "false")
+    segments, kind = ts.fetch_transcript_with_source(_watch(_uid()))
+    assert kind == "captions"
+    assert ts._caption_density(segments)["words_per_min"] < 35.0
+
+
+def test_async_forensics_anchored_on_part1(monkeypatch):
+    _install_pipeline(monkeypatch, transcript_kind="captions")
+    long_segments = [
+        {"start": float(i * 40), "end": float(i * 40 + 30),
+         "text": f"Lecture sentence number {i} about neural networks."}
+        for i in range(12)
+    ]
+    monkeypatch.setattr(
+        main, "fetch_transcript_with_source",
+        lambda url, fallback_segments=None: (long_segments, "captions"),
+    )
+    recorded = {}
+    real_result = dict(_AUTHENTIC_DEEPFAKE)
+
+    def fake_forensics(url, triggers):
+        recorded["triggers"] = list(triggers)
+        time.sleep(0.05)
+        return dict(real_result)
+
+    monkeypatch.setattr(main, "analyze_deepfake_video", fake_forensics)
+    vid = _uid()
+    with TestClient(main.app) as client:
+        with client.stream("POST", "/analyze/stream", json={"url": _watch(vid)}) as resp:
+            lines = [ln for ln in resp.iter_lines() if ln]
+    events = [json.loads(ln) for ln in lines]
+    part_events = [e for e in events if e["type"] == "part_ready"]
+    first_part = part_events[0]
+    assert first_part["triggers"], "expected a Part 1 trigger to anchor forensics"
+    # Forensics received Part 1 triggers only (spawned after Part 1), not all.
+    assert len(recorded["triggers"]) == len(first_part["triggers"])
+    assert recorded["triggers"][0]["trigger_sec"] == first_part["triggers"][0]["trigger_sec"]
+    types = [e["type"] for e in events]
+    assert "forensics_ready" in types and types[-1] == "done"
+    assert types.index("forensics_ready") < types.index("done")
+
+
+def test_popup_stream_harness():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the popup-stream harness")
+    harness = REPO_ROOT / "backend" / "tests" / "popup_stream_harness.js"
     result = subprocess.run(
         [node, str(harness)], cwd=str(REPO_ROOT),
         capture_output=True, text=True, timeout=60,

@@ -65,9 +65,11 @@ const cut = Math.floor(joined.length / 3);
 const chunks = [joined.slice(0, cut), joined.slice(cut)];
 const encoder = new TextEncoder();
 
+let lastFetchBody = null;
 async function fakeFetch(url, options) {
   if (!String(url).endsWith("/analyze/stream")) throw new Error("unexpected url " + url);
   if (!options.headers["X-API-Key"]) throw new Error("missing api key header");
+  lastFetchBody = JSON.parse(options.body);
   let i = 0;
   return {
     ok: true,
@@ -114,13 +116,18 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 (async function main() {
   const responses = [];
   messageListener(
-    { type: "DOOMFILTER_START_SCAN", tabId: 7, url: "https://www.youtube.com/watch?v=x", forceRefresh: false, apiKey: "k" },
+    { type: "DOOMFILTER_START_SCAN", tabId: 7, url: "https://www.youtube.com/watch?v=x", forceRefresh: false, apiKey: "k", transcript_segments: [{ start: 0, end: 2, text: "hint segment one" }, { start: 2, end: 4, text: "hint segment two" }, { start: 4, end: 6, text: "hint segment three" }], transcript_source: "youtube-timedtext" },
     {},
     (r) => responses.push(r)
   );
   if (!responses.length || !responses[0].ok) fail("START_SCAN not acknowledged");
 
   await sleep(300);
+  if (!lastFetchBody) fail("background fetch did not run");
+  if (!Array.isArray(lastFetchBody.transcript_segments) || lastFetchBody.transcript_segments.length !== 3) {
+    fail("background did not forward transcript hint: " + JSON.stringify(lastFetchBody));
+  }
+  if (lastFetchBody.transcript_source !== "youtube-timedtext") fail("background did not forward transcript source");
   const appends = sentToTab.filter((c) => c.message.type === "DOOMFILTER_APPEND_TRIGGERS");
   if (appends.length < 3) fail("expected >=3 appends, got " + appends.length + ": " + JSON.stringify(sentToTab));
   if (appends[0].message.triggers[0].id !== "claim_1") fail("first append is not part 1 trigger");

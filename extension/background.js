@@ -88,12 +88,20 @@
     }
 
     try {
+      console.log("[DoomFilter] scan transport: background", url);
       var headers = { "Content-Type": "application/json" };
       if (request.apiKey) headers["X-API-Key"] = request.apiKey;
+      var streamBody = { url: url, force_refresh: Boolean(request.forceRefresh) };
+      if (Array.isArray(request.transcript_segments) && request.transcript_segments.length >= 3) {
+        streamBody.transcript_segments = request.transcript_segments;
+      }
+      if (request.transcript_source) {
+        streamBody.transcript_source = String(request.transcript_source);
+      }
       var response = await fetch(BACKEND_URL + "/analyze/stream", {
         method: "POST",
         headers: headers,
-        body: JSON.stringify({ url: url, force_refresh: Boolean(request.forceRefresh) }),
+        body: JSON.stringify(streamBody),
         signal: controller.signal,
         cache: "no-store"
       });

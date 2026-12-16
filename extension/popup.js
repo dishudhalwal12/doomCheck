@@ -1045,20 +1045,34 @@
       setStatus("error", "Open a video first", info.detail || "This tab can't be scanned.");
       return;
     }
+    var extensionTranscript;
     try {
       await ensureContentScript(tab.id);
-      var resp = await ext.runtime.sendMessage({
+      // Collect the rescue transcript once, before choosing a transport, so
+      // the background worker and the popup-stream fallback send the same hint.
+      try {
+        extensionTranscript = await collectExtensionTranscript(tab.id, info.platform);
+      } catch (hintError) {
+        extensionTranscript = null;
+      }
+      var scanMessage = {
         type: "DOOMFILTER_START_SCAN",
         tabId: tab.id,
         url: canonicalizeScanUrl(tab.url),
         forceRefresh: Boolean(forceRefresh),
         apiKey: state.apiKeyValue
-      });
+      };
+      if (extensionTranscript && extensionTranscript.segments && extensionTranscript.segments.length >= 3) {
+        scanMessage.transcript_segments = extensionTranscript.segments;
+        scanMessage.transcript_source = extensionTranscript.source;
+      }
+      var resp = await ext.runtime.sendMessage(scanMessage);
       if (!resp || !resp.ok) {
         throw new Error("background unavailable");
       }
+      console.log("[DoomFilter] scan transport: background", scanMessage.url);
     } catch (bgErr) {
-      return handleScanClickDirect(forceRefresh, false);
+      return handleScanClickDirect(forceRefresh, false, extensionTranscript);
     }
     var seq = ++state.actionSeq;
     clearStatusTimers();
@@ -1083,7 +1097,7 @@
     pollScanState(seq, tab.id);
   }
 
-  async function handleScanClickDirect(forceRefresh, alreadyRunning) {
+  async function handleScanClickDirect(forceRefresh, alreadyRunning, precollectedTranscript) {
     if (state.busy && !alreadyRunning) {
       return;
     }
@@ -1116,7 +1130,7 @@
       var elapsedSec = Math.floor((Date.now() - scanStartedAt) / 1000);
       var suffix = " (" + formatTime(elapsedSec) + ")";
       if (state.streamStatusText) {
-        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 closing this popup won\u2019t stop it.");
+        setStatus("loading", state.streamStatusText, "Live scan in progress" + suffix + " \u2014 keep this popup open until the scan finishes (the packaged Chrome build can scan in the background).");
         return;
       }
       if (elapsedSec < 5) {
@@ -1131,11 +1145,15 @@
     try {
       // Best-effort rescue transcript from the page itself. Backend captions
       // remain primary; trusted timedtext is only a fallback before Whisper.
-      var extensionTranscript = null;
-      try {
-        extensionTranscript = await collectExtensionTranscript(tabId, info.platform);
-      } catch (hintError) {
-        extensionTranscript = null;
+      // Reuse the hint collected before transport selection when provided.
+      var extensionTranscript =
+        typeof precollectedTranscript !== "undefined" ? precollectedTranscript : null;
+      if (typeof precollectedTranscript === "undefined") {
+        try {
+          extensionTranscript = await collectExtensionTranscript(tabId, info.platform);
+        } catch (hintError) {
+          extensionTranscript = null;
+        }
       }
       if (seq !== state.actionSeq) {
         return;
@@ -1145,49 +1163,191 @@
         analyzeBody.transcript_segments = extensionTranscript.segments;
         analyzeBody.transcript_source = extensionTranscript.source;
       }
-      var timeline = await requestJson(
-        "/analyze",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(analyzeBody)
-        },
-        ANALYZE_TIMEOUT_MS
+
+      // Popup-stream transport: this popup owns POST /analyze/stream directly
+      // (used when no background worker is registered, e.g. unpacked Chrome
+      // from source). It NEVER falls back to the blocking sync POST /analyze.
+      // Closing the popup ends this fetch; the packaged Chrome build (with a
+      // service worker) streams via background.js instead.
+      console.log("[DoomFilter] scan transport: popup-stream", requestUrl);
+      state.streamStatusText = "Streaming scan from popup \u2014 keep this popup open\u2026";
+      setStatus(
+        "loading",
+        "Streaming scan...",
+        "Streaming checkpoints in live from the backend \u2014 keep this popup open until it finishes. (0:00)"
       );
+      var streamController = new AbortController();
+      var streamTimedOut = false;
+      var streamTimer = setTimeout(function () {
+        streamTimedOut = true;
+        try {
+          streamController.abort();
+        } catch (error) {
+          /* ignore */
+        }
+      }, ANALYZE_TIMEOUT_MS);
+      var streamedCount = 0;
+      var streamedFirstSec = null;
+      var streamedDoneTotal = null;
+      var sawStreamDone = false;
+      function noteStreamedTrigger(trigger) {
+        streamedCount += 1;
+        var sec = Number(trigger && trigger.trigger_sec);
+        if (Number.isFinite(sec) && (streamedFirstSec === null || sec < streamedFirstSec)) {
+          streamedFirstSec = sec;
+        }
+      }
+      function appendStreamedTriggers(triggers) {
+        triggers.forEach(noteStreamedTrigger);
+        try {
+          var pending = ext.tabs.sendMessage(tabId, {
+            type: "DOOMFILTER_APPEND_TRIGGERS",
+            triggers: triggers
+          });
+          if (pending && typeof pending.catch === "function") {
+            pending.catch(function () {});
+          }
+        } catch (error) {
+          /* content script may attach later; appends also counted locally */
+        }
+      }
+      function streamAbortError() {
+        if (streamTimedOut) {
+          return new RequestError("The backend took too long to respond. Try a shorter video or check the server.", "timeout");
+        }
+        return new RequestError("Cancelled.", "aborted");
+      }
+      try {
+        var streamHeaders = { "Content-Type": "application/json" };
+        if (state.apiKeyValue) {
+          streamHeaders["X-API-Key"] = state.apiKeyValue;
+        }
+        var streamResponse;
+        try {
+          streamResponse = await fetch(BACKEND_URL + "/analyze/stream", {
+            method: "POST",
+            headers: streamHeaders,
+            body: JSON.stringify(analyzeBody),
+            signal: streamController.signal,
+            cache: "no-store"
+          });
+        } catch (fetchError) {
+          if (fetchError && fetchError.name === "AbortError") {
+            throw streamAbortError();
+          }
+          throw new RequestError("Can't reach the DoomFilter backend. Start it with: cd backend && python main.py", "offline");
+        }
+        if (!streamResponse.ok || !streamResponse.body || typeof streamResponse.body.getReader !== "function") {
+          var streamDetail = "Backend returned HTTP " + streamResponse.status + ".";
+          try {
+            var errBody = await streamResponse.json();
+            if (errBody && errBody.detail) {
+              streamDetail = String(errBody.detail);
+            }
+          } catch (error) {
+            /* non-JSON error body; keep the HTTP status detail */
+          }
+          throw new RequestError(streamDetail, "bad_response");
+        }
+        var streamReader = streamResponse.body.getReader();
+        var streamDecoder = new TextDecoder();
+        var streamBuffer = "";
+        for (;;) {
+          var streamChunk;
+          try {
+            streamChunk = await streamReader.read();
+          } catch (readError) {
+            if (readError && readError.name === "AbortError") {
+              throw streamAbortError();
+            }
+            throw new RequestError("The backend response was interrupted.", "bad_response");
+          }
+          if (streamChunk.done) {
+            break;
+          }
+          if (seq !== state.actionSeq) {
+            try {
+              streamController.abort();
+            } catch (error) {
+              /* ignore */
+            }
+            throw new RequestError("Cancelled.", "aborted");
+          }
+          streamBuffer += streamDecoder.decode(streamChunk.value, { stream: true });
+          var newlineAt;
+          while ((newlineAt = streamBuffer.indexOf("\n")) >= 0) {
+            var streamLine = streamBuffer.slice(0, newlineAt).trim();
+            streamBuffer = streamBuffer.slice(newlineAt + 1);
+            if (!streamLine) {
+              continue;
+            }
+            var streamEvent;
+            try {
+              streamEvent = JSON.parse(streamLine);
+            } catch (error) {
+              continue;
+            }
+            if (streamEvent.type === "cached" && streamEvent.payload) {
+              var cachedTriggers = Array.isArray(streamEvent.payload.triggers)
+                ? streamEvent.payload.triggers
+                : [];
+              appendStreamedTriggers(cachedTriggers);
+              if (streamEvent.payload.deepfake_analysis) {
+                renderForensics(streamEvent.payload.deepfake_analysis);
+              }
+              streamedDoneTotal = cachedTriggers.length;
+              sawStreamDone = true;
+            } else if (streamEvent.type === "meta") {
+              state.streamStatusText =
+                "Streaming scan: " + (streamEvent.total_parts || "?") +
+                " parts \u2014 checkpoints appear live (keep popup open)\u2026";
+            } else if (streamEvent.type === "part_ready") {
+              var partTriggers = Array.isArray(streamEvent.triggers) ? streamEvent.triggers : [];
+              appendStreamedTriggers(partTriggers);
+              state.streamStatusText =
+                "Part " + streamEvent.part + "/" + (streamEvent.total_parts || "?") +
+                " armed (" + streamedCount + " checkpoints) \u2014 keep this popup open\u2026";
+            } else if (streamEvent.type === "forensics_ready") {
+              if (streamEvent.deepfake_analysis) {
+                renderForensics(streamEvent.deepfake_analysis);
+              }
+              if (streamEvent.deepfake_trigger) {
+                appendStreamedTriggers([streamEvent.deepfake_trigger]);
+              }
+            } else if (streamEvent.type === "done") {
+              streamedDoneTotal = Number(streamEvent.total_triggers);
+              sawStreamDone = true;
+            } else if (streamEvent.type === "error") {
+              throw new RequestError(String(streamEvent.detail || "Scan failed."), "stream_error");
+            }
+          }
+        }
+      } finally {
+        clearTimeout(streamTimer);
+      }
       if (seq !== state.actionSeq) {
         return;
       }
-      if (!timeline || !Array.isArray(timeline.triggers)) {
-        throw new RequestError("Backend returned an unexpected timeline.", "bad_response");
+      if (!sawStreamDone) {
+        throw new RequestError("Stream ended unexpectedly. Try Force Rescan.", "bad_response");
       }
-      renderForensics(timeline.deepfake_analysis);
-
+      var streamedFinalCount =
+        streamedDoneTotal !== null && Number.isFinite(Number(streamedDoneTotal))
+          ? Number(streamedDoneTotal)
+          : streamedCount;
       clearStatusTimers();
-      setStatus("loading", "Arming checkpoints...", "Attaching DoomFilter to the video player.");
-      var arm = await armTab(tabId, timeline, false);
-      if (seq !== state.actionSeq) {
-        return;
-      }
-
-      var count = Number.isFinite(Number(arm.checkpoints)) ? Number(arm.checkpoints) : timeline.triggers.length;
-      var first = firstTriggerSec(timeline);
-      if (count <= 0) {
+      if (streamedFinalCount <= 0) {
         setStatus(
           "success",
           "Armed: 0 checkpoints ready",
           "No checkable factual claims were found in this video, so playback will not be interrupted."
         );
-      } else if (!arm.videoFound) {
-        setStatus(
-          "success",
-          "Armed: " + count + " checkpoints ready",
-          "No video detected yet. Start a video on this page; DoomFilter attaches automatically once one appears."
-        );
       } else {
         setStatus(
           "success",
-          "Armed: " + count + " checkpoints ready",
-          "Close this popup and keep watching." + (first !== null ? " First checkpoint at " + formatTime(first) + "." : "")
+          "Armed: " + streamedFinalCount + " checkpoints ready",
+          "Streamed live from this popup \u2014 close it and keep watching." +
+            (streamedFirstSec !== null ? " First checkpoint at " + formatTime(streamedFirstSec) + "." : "")
         );
       }
     } catch (error) {

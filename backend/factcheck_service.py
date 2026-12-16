@@ -5,7 +5,7 @@ Pipeline (two-phase, adapted from live-fact-checker batch analysis):
 2. Phase 1 - make overlapping time windows and ask an OpenAI-compatible LLM to
    identify concrete, specifically anchored claims in each window, anchoring
    every claim to the exact ``end`` time of the chunk it came from.
-3. Apply a minimum-spacing pacing filter (default 14s, enforced within 12-20s).
+3. Apply a minimum-spacing pacing filter (default 18s, enforced within 12-25s).
 4. Phase 2 - verify claims sequentially through a rate-limit-aware queue: live
    ``ddgs`` primary search plus a dedicated counterevidence search per claim,
    then an LLM verdict comparing claimed vs. found data/context. Rate-limited
@@ -18,6 +18,7 @@ from ``deepfake_service``); fact-check-only fallbacks report it as SKIPPED.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import json
 import logging
@@ -35,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from ddgs import DDGS
 from dotenv import load_dotenv
@@ -69,8 +70,8 @@ DEFAULT_EXPLANATIONS = {
 }
 
 MIN_SPACING_FLOOR = 12.0
-MAX_SPACING_CEILING = 20.0
-DEFAULT_MIN_SPACING = 20.0
+MAX_SPACING_CEILING = 25.0
+DEFAULT_MIN_SPACING = 18.0
 DEFAULT_MAX_TRIGGERS = 20
 DEFAULT_LLM_MODEL_OPENAI = "gpt-4o-mini"
 LOCAL_LLM_HOSTS = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
@@ -180,7 +181,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def get_min_spacing_seconds() -> float:
-    """Minimum gap between triggers, clamped to the required 12-20s range."""
+    """Minimum gap between triggers, clamped to the required 12-25s range."""
     value = _env_float("TRIGGER_MIN_SPACING_SEC", DEFAULT_MIN_SPACING)
     return max(MIN_SPACING_FLOOR, min(MAX_SPACING_CEILING, value))
 
@@ -382,26 +383,27 @@ def group_transcript(segments: Sequence[dict[str, Any]]) -> list[TranscriptChunk
 # Prompting / JSON parsing
 # ---------------------------------------------------------------------------
 
-CLAIM_EXTRACTION_SYSTEM = """You are DoomFilter Phase 1: a rigorous claim identifier for short-form and long-form video.
-You receive timestamped transcript chunks from one analysis window. Identify claims a viewer could repeat or be misled by AND that live sources can confirm or refute with specific data.
+CLAIM_EXTRACTION_SYSTEM = """You are DoomFilter Phase 1: a claim identifier for short-form and long-form video.
+You receive timestamped transcript chunks from one analysis window. Identify every statement a viewer could repeat, be misled by, or want checked AND that live sources can confirm, refute, or contextualise: factual statements, attributions ("X said Y"), historical/event references, statistics, comparisons, policy claims, and viral or out-of-context quotes. Named-person, named-event, and named-place claims are checkable even when they contain no number.
 
-Extract a claim ONLY when all hold: it can be rewritten as a precise testable assertion without adding unspoken facts; it has a specific anchor (number/percentage/date, named person/organisation/event/study, named place/population, scoped comparison, or attributed quote); and "specific_detail" names the exact data point, name, date, or quote fragment sources must contain.
+Extract a claim when it can be rewritten as a precise testable assertion without adding unspoken facts. It needs a descriptive anchor (number/percentage/date, named person/organisation/event/place, scoped comparison, or attributed quote/topic); valid claims in Hindi, Hinglish, or conversational English must not be dropped merely for lacking a number.
 
 Rules:
+- Target 3-5 checkable claims per 90-second window whenever factual, historical, political, scientific, or attributed statements appear; at most 10 claims per window.
 - Include approximate/hedged figures when period, population, or event is identifiable; preserve hedges (about/at least/more than) in claim and assertion.
-- Include sweeping historical/comparative claims only when the assertion states scope, period, and population; skip undefined slogans ("best ever", "everyone knows", "studies show" with no study/date/number).
-- Skip opinions, predictions, jokes, greetings, sponsorships, personal anecdotes, calls to action, and vague generalisations with no specific data point.
+- Include sweeping historical/comparative claims when the assertion can state the scope, period, and population actually spoken; skip undefined slogans with nothing checkable behind them ("best ever", "everyone knows").
+- Skip pure opinions, predictions, jokes, greetings, sponsorships, personal anecdotes, calls to action, applause/music cues, and filler with no factual, historical, or attributed content.
 - Prioritise surprising, viral, politically consequential, or context-sensitive claims, especially quotes that may be cropped, old, or attributed to the wrong person.
 - "claim" must be a SHORT near-verbatim quote (max 30 words) taken from ONE chunk. Never invent or merge facts.
 - For quotes, preserve the exact wording and include any attribution spoken in the chunk.
 - "assertion" is a precise paraphrase of the testable proposition, including speaker/date/scope/denominator when spoken; never strengthen hedges or drop qualifiers.
-- "specific_detail" is the exact number/name/date/quote fragment that must be found in sources. If you cannot fill it, do not extract the claim.
+- "specific_detail" is descriptive: the exact number/name/date/event/quote fragment or central topic sources should contain. It may simply name the person/event/place/topic of the assertion when there is no number; fill it with the best available anchor instead of dropping the claim.
 - "search_query" must be a neutral concise 3-10 word query (names, dates, numbers, key fragments) likely to find data confirming OR denying the claim. Do not use site: operators.
 - "counterevidence_query" is a SEPARATE concise query designed to find contrary evidence: add fact check/debunked/criticism/original context/full quote/correct figure/original date or speaker terms. For quotes, search speaker + distinctive fragment + date/full-speech terms.
 - "primary_query_en" and "counterevidence_query_en" are ALWAYS concise ENGLISH versions of the two queries above (3-10 words), even when the transcript/claim is Hindi, Hinglish, or another language: translate names/places/numbers faithfully (e.g. claim "वो 22 शपथ अंबेडकर ने ली थी" -> primary_query_en "BR Ambedkar 22 vows 1956"). English queries are searched first because live sources index English far better on non-English videos.
 - "importance" is an integer from 1 (filler) to 10 (must-check, likely misleading or viral).
 - "chunk_id" and "end_sec" MUST come from the chunk where the quote finishes. Use the exact end_sec value shown in brackets.
-- Prefer quality over quantity: at most 8 claims per window, aiming for roughly 1-2 concrete checkable claims per minute of transcript. Return an empty list if nothing is specifically checkable.
+- Return an empty list ONLY when the window contains no factual, historical, or attributed statements at all (greetings, music, applause, or pure opinion).
 
 Return ONLY valid JSON in this exact shape:
 {"claims": [{"chunk_id": 3, "end_sec": 18.4, "claim": "...", "assertion": "...", "specific_detail": "...", "search_query": "...", "counterevidence_query": "...", "primary_query_en": "...", "counterevidence_query_en": "...", "importance": 7}]}"""
@@ -421,6 +423,7 @@ Context and rigor rules:
 - For every quote, check WHO said it, WHEN, and what came immediately before/after. Wrong speaker/date or missing qualifier is OUT_OF_CONTEXT; if evidence establishes the person never said it, use FALSE.
 - Watch for old footage/statements presented as new, and numbers missing timeframe, population, denominator, or comparison.
 - Vague generalisations with no single verifiable data point/scope ("100 years of decline", "worst ever", "studies show") are NOT verifiable triggers: set "evidence_sufficient": false and "verdict": null, even if related sources exist.
+- Bold specific claims: when a speaker presents a specific figure, date, quote attribution, or named event as fact and the supplied sources DIRECTLY address that proposition but show a different canonical figure/date/speaker/context, or establish no record of the attributed quote/event, classify it MISLEADING (unsupported or distorted as presented) or FALSE per the hierarchy above, with a claimed-vs-found explanation. Never fabricate a verdict from pure absence: if the results are merely irrelevant or thin and do not address the proposition, set "evidence_sufficient": false and "verdict": null.
 - If primary and counterevidence results conflict without a clear winner, or results are missing/irrelevant/thin, set "evidence_sufficient": false and "verdict": null. Absence of contrary evidence is not proof.
 - Hierarchy: core proposition false -> FALSE; core true but material context missing -> OUT_OF_CONTEXT; core partly true but distorted/cherry-picked -> MISLEADING.
 
@@ -570,6 +573,30 @@ def _reasoning_effort_for(config: LLMConfig) -> str | None:
     return None
 
 
+def _finish_reason_of(response: Any) -> str:
+    try:
+        return str(response.choices[0].finish_reason or "?")
+    except Exception:  # noqa: BLE001 - diagnostics must never break the call
+        return "?"
+
+
+def _usage_summary_of(response: Any) -> str:
+    """Compact token-usage summary (incl. reasoning tokens) for LLM logs."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return "usage=n/a"
+    parts: list[str] = []
+    for attr in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = getattr(usage, attr, None)
+        if isinstance(value, (int, float)):
+            parts.append(f"{attr}={int(value)}")
+    details = getattr(usage, "completion_tokens_details", None)
+    reasoning = getattr(details, "reasoning_tokens", None) if details is not None else None
+    if isinstance(reasoning, (int, float)):
+        parts.append(f"reasoning_tokens={int(reasoning)}")
+    return " ".join(parts) if parts else "usage=n/a"
+
+
 def _chat_json(
     client: OpenAI,
     config: LLMConfig,
@@ -613,15 +640,41 @@ def _chat_json(
                 messages=messages,
                 **variant,
             )
-            content = _extract_message_content(response)
+            # Empty/malformed content is retryable like a parse failure: the
+            # next variant omits reasoning_effort (and escalates the token
+            # budget on the last variant) instead of failing the whole scan.
+            content: Any = None
             try:
-                return _parse_json_object(content)
+                content = _extract_message_content(response)
+                parsed = _parse_json_object(content)
             except FactCheckError as parse_exc:
                 last_parse_error = parse_exc
+                reason = (
+                    "empty_llm_content"
+                    if content is None or not str(content).strip()
+                    else "json_parse_error"
+                )
+                logger.info(
+                    "LLM variant %d unusable (%s: %s); finish_reason=%s usage=%s content_chars=%d; "
+                    "retrying with a simpler request format.",
+                    index + 1,
+                    reason,
+                    _truncate(str(parse_exc), 160),
+                    _finish_reason_of(response),
+                    _usage_summary_of(response),
+                    len(str(content or "")),
+                )
                 if index + 1 < len(variants):
-                    logger.info("LLM returned non-JSON content; retrying with a simpler request format.")
                     continue
-                raise
+                break
+            logger.debug(
+                "LLM variant %d ok finish_reason=%s usage=%s content_chars=%d",
+                index + 1,
+                _finish_reason_of(response),
+                _usage_summary_of(response),
+                len(str(content or "")),
+            )
+            return parsed
         except FactCheckError:
             raise
         except Exception as exc:
@@ -777,45 +830,35 @@ def extract_claims(
     by (claim text, trigger second).
     """
 
-    per_batch = max(1, min(12, _env_int("CLAIMS_PER_BATCH", 8)))
+    per_batch = max(1, min(12, _env_int("CLAIMS_PER_BATCH", 10)))
     claims: list[ExtractedClaim] = []
     seen_claim_triggers: set[tuple[str, float]] = set()
     seen_chunk_assertions: set[tuple[int, str]] = set()
 
-    for batch in _batch_chunks(chunks):
-        batch_by_id = {chunk.chunk_id: chunk for chunk in batch}
-        transcript_text = "\n".join(_chunk_prompt_line(chunk) for chunk in batch)
-        messages = [
-            {"role": "system", "content": CLAIM_EXTRACTION_SYSTEM},
-            {
-                "role": "user",
-                "content": (
-                    f"Transcript window {batch[0].start:.2f}s-{batch[-1].end:.2f}s "
-                    f"(chunk_ids {batch[0].chunk_id}-{batch[-1].chunk_id}; timestamps in seconds):\n\n"
-                    f"{transcript_text}\n\n"
-                    f"Extract up to {per_batch} specifically anchored, checkable claims from this window. "
-                    "For each, include assertion, specific_detail, search_query, counterevidence_query, primary_query_en, and counterevidence_query_en per the rules. "
-                    "Return JSON only."
-                ),
-            },
-        ]
-        # Generous cap: reasoning models (e.g. OpenCode Go Ember at default
-        # reasoning) spend much of the completion budget thinking before
-        # emitting JSON; 1800 starved real Phase-1 prompts into empty replies.
-        data = _chat_json(client, config, messages, max_tokens=16000, temperature=0.1)
+    def _parse_batch(data: dict[str, Any], batch: list[TranscriptChunk]) -> tuple[list[ExtractedClaim], dict[str, int]]:
+        """Parse one LLM extraction payload; returns (accepted, filter stats)."""
         raw_claims = data.get("claims")
         if not isinstance(raw_claims, list):
+            logger.warning(
+                "Phase 1 schema_mismatch: expected 'claims' list, got %s (window %.2fs-%.2fs).",
+                type(raw_claims).__name__, batch[0].start, batch[-1].end,
+            )
             raise FactCheckError("LLM claim extraction did not return a 'claims' list.")
-
+        batch_by_id = {chunk.chunk_id: chunk for chunk in batch}
+        accepted: list[ExtractedClaim] = []
+        stats = {"raw": len(raw_claims), "filtered": 0}
         for raw_claim in raw_claims[: per_batch * 2]:
             if not isinstance(raw_claim, dict):
+                stats["filtered"] += 1
                 continue
             chunk = _resolve_chunk(raw_claim, batch, batch_by_id)
             if chunk is None:
+                stats["filtered"] += 1
                 continue
 
             claim_text = _clean_text(raw_claim.get("claim"), 320)
             if not claim_text:
+                stats["filtered"] += 1
                 continue
             # Trim overlong quotes on a word boundary while keeping them verbatim.
             if len(claim_text) > 280:
@@ -847,6 +890,10 @@ def extract_claims(
             )
             if len(specific_detail) > 280:
                 specific_detail = _truncate(specific_detail, 280)
+            if not specific_detail:
+                # Descriptive anchor is optional in the prompt; fall back to
+                # the assertion topic so Phase 2 always has something specific.
+                specific_detail = _truncate(assertion, 280)
 
             counterevidence_query = (
                 _clean_text(raw_claim.get("counterevidence_query"), 220)
@@ -894,11 +941,12 @@ def extract_claims(
                 or claim_key in seen_claim_triggers
                 or assertion_key in seen_chunk_assertions
             ):
+                stats["filtered"] += 1
                 continue
             seen_claim_triggers.add(claim_key)
             seen_chunk_assertions.add(assertion_key)
 
-            claims.append(
+            accepted.append(
                 ExtractedClaim(
                     claim=claim_text,
                     search_query=search_query,
@@ -915,6 +963,90 @@ def extract_claims(
                     counterevidence_query_en=counterevidence_query_en,
                 )
             )
+        return accepted, stats
+
+    for batch in _batch_chunks(chunks):
+        transcript_text = "\n".join(_chunk_prompt_line(chunk) for chunk in batch)
+        batch_span_sec = float(batch[-1].end - batch[0].start) if batch else 0.0
+        messages = [
+            {"role": "system", "content": CLAIM_EXTRACTION_SYSTEM},
+            {
+                "role": "user",
+                "content": (
+                    f"Transcript window {batch[0].start:.2f}s-{batch[-1].end:.2f}s "
+                    f"(chunk_ids {batch[0].chunk_id}-{batch[-1].chunk_id}; timestamps in seconds):\n\n"
+                    f"{transcript_text}\n\n"
+                    f"Extract up to {per_batch} checkable claims from this window (target 3-5 when factual, "
+                    "historical, political, scientific, or attributed statements appear). "
+                    "For each, include assertion, specific_detail, search_query, counterevidence_query, primary_query_en, and counterevidence_query_en per the rules. "
+                    "Return JSON only."
+                ),
+            },
+        ]
+        # Generous cap: reasoning models (e.g. OpenCode Go Ember at default
+        # reasoning) spend much of the completion budget thinking before
+        # emitting JSON; 1800 starved real Phase-1 prompts into empty replies.
+        data = _chat_json(client, config, messages, max_tokens=16000, temperature=0.1)
+        accepted, stats = _parse_batch(data, list(batch))
+        if not accepted:
+            reason = "llm_returned_empty_list" if stats["raw"] == 0 else "all_filtered"
+            logger.info(
+                "Phase 1 window %.2fs-%.2fs yielded 0 claims (reason=%s, raw=%d, filtered=%d, "
+                "chars=%d, span=%.1fs).",
+                batch[0].start, batch[-1].end, reason, stats["raw"], stats["filtered"],
+                len(transcript_text), batch_span_sec,
+            )
+            if batch_span_sec >= 60.0:
+                # Zero-claim safety pass: one concise retry for the top
+                # checkable assertions/quotes in this window. Fail-soft: a
+                # failed safety pass never discards the primary result.
+                logger.info(
+                    "Phase 1 zero-claim safety pass for window %.2fs-%.2fs (span %.1fs).",
+                    batch[0].start, batch[-1].end, batch_span_sec,
+                )
+                fallback_messages = [
+                    {"role": "system", "content": CLAIM_EXTRACTION_SYSTEM},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Transcript window {batch[0].start:.2f}s-{batch[-1].end:.2f}s "
+                            f"(chunk_ids {batch[0].chunk_id}-{batch[-1].chunk_id}; timestamps in seconds):\n\n"
+                            f"{transcript_text}\n\n"
+                            "A first pass found no checkable claims in this window. Re-read it for the "
+                            "top 3 most checkable assertions, attributed statements, or context-worthy "
+                            "quotes (named people/events/places, figures, dates, or notable claims a "
+                            "viewer could repeat). Extract at most 3, with chunk_id, end_sec, claim, "
+                            "assertion, specific_detail, search_query, counterevidence_query, "
+                            "primary_query_en, and counterevidence_query_en per the rules. "
+                            "If the window truly contains none, return an empty claims list. Return JSON only."
+                        ),
+                    },
+                ]
+                try:
+                    fallback_data = _chat_json(client, config, fallback_messages, max_tokens=16000, temperature=0.1)
+                    fallback_accepted, fallback_stats = _parse_batch(fallback_data, list(batch))
+                    if fallback_accepted:
+                        logger.info(
+                            "Phase 1 safety pass recovered %d claim(s) for window %.2fs-%.2fs "
+                            "(raw=%d, filtered=%d).",
+                            len(fallback_accepted), batch[0].start, batch[-1].end,
+                            fallback_stats["raw"], fallback_stats["filtered"],
+                        )
+                        accepted = fallback_accepted
+                    else:
+                        logger.info(
+                            "Phase 1 safety pass still 0 claims for window %.2fs-%.2fs (raw=%d, filtered=%d).",
+                            batch[0].start, batch[-1].end,
+                            fallback_stats["raw"], fallback_stats["filtered"],
+                        )
+                except LLMRateLimitError:
+                    raise
+                except FactCheckError as safety_exc:
+                    logger.warning(
+                        "Phase 1 safety pass failed for window %.2fs-%.2fs: %s",
+                        batch[0].start, batch[-1].end, _truncate(str(safety_exc), 200),
+                    )
+        claims.extend(accepted)
 
     claims.sort(key=lambda item: (item.trigger_sec, -item.importance, item.chunk_id))
     return claims
@@ -968,7 +1100,60 @@ def select_paced_claims(claims: Sequence[ExtractedClaim], min_spacing_sec: float
 # Step 3: live web search
 # ---------------------------------------------------------------------------
 
-_DDGS_BACKEND = "duckduckgo,bing,yahoo,wikipedia"
+# Verified live on this machine (ddgs 9.x text ENGINES): brave/yahoo answer
+# in ~1s and fall through to each other; duckduckgo times out every call,
+# startpage/mojeek return nothing, and "bing" has no text engine at all
+# (it only logs "backends do not exist"). Never re-add those names here.
+_DDGS_BACKEND = "brave,yahoo"
+_DDGS_TIMEOUT_SEC = 5
+# Cap simultaneous ddgs connections so parallel claim searches do not fire
+# a burst of scraped-engine requests and get the IP throttled. The direct
+# RSS/Wikipedia/Tavily sources below run unthrottled in parallel.
+_DDGS_SEMAPHORE = threading.Semaphore(2)
+WIKIPEDIA_USER_AGENT = "DoomFilter/1.1 (+https://github.com/dishudhalwal12/doomCheck)"
+
+# Per-scan normalized-query cache: identical queries inside one scan never
+# hit the network twice. The owner (iter_part_timelines) keeps one cache
+# across parts; standalone queue calls get a fresh cache they reset after.
+_SEARCH_CACHE_VAR: contextvars.ContextVar[tuple[dict[str, list[dict[str, str]]], threading.Lock] | None] = (
+    contextvars.ContextVar("doomfilter_search_cache", default=None)
+)
+_SEARCH_SCAN_OWNER_VAR: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "doomfilter_search_scan_owner", default=False
+)
+
+
+def _begin_search_scan(force: bool = False) -> None:
+    if force or _SEARCH_CACHE_VAR.get() is None:
+        _SEARCH_CACHE_VAR.set(({}, threading.Lock()))
+
+
+def _end_search_scan() -> None:
+    _SEARCH_CACHE_VAR.set(None)
+    _SEARCH_SCAN_OWNER_VAR.set(False)
+
+
+def _normalized_query_key(query: str) -> str:
+    return " ".join(query.lower().split())
+
+
+def _query_cache_get(query: str) -> list[dict[str, str]] | None:
+    active = _SEARCH_CACHE_VAR.get()
+    if active is None:
+        return None
+    data, lock = active
+    with lock:
+        hit = data.get(_normalized_query_key(query))
+    return list(hit) if hit is not None else None
+
+
+def _query_cache_put(query: str, results: list[dict[str, str]]) -> None:
+    active = _SEARCH_CACHE_VAR.get()
+    if active is None:
+        return
+    data, lock = active
+    with lock:
+        data[_normalized_query_key(query)] = list(results)
 
 
 def _external_result(title: Any, url: Any, snippet: Any) -> dict[str, str] | None:
@@ -995,32 +1180,67 @@ def _dedupe_results(results: list[dict[str, str]], limit: int = 4) -> list[dict[
     return out
 
 
+def _search_ddgs(query: str) -> list[dict[str, str]]:
+    """One ddgs call over the verified brave,yahoo backends (semaphore-guarded)."""
+    with _DDGS_SEMAPHORE:
+        raw_results = DDGS(timeout=_DDGS_TIMEOUT_SEC).text(
+            query=query, max_results=4, backend=_DDGS_BACKEND
+        ) or []
+    results: list[dict[str, str]] = []
+    for item in raw_results:
+        normalized = _normalize_search_result(item)
+        if normalized is not None:
+            results.append(normalized)
+    return _dedupe_results(results)
+
+
 def _search_wikipedia(query: str) -> list[dict[str, str]]:
-    params = urlencode({"action": "opensearch", "search": query, "limit": 5, "namespace": 0, "format": "json"})
+    """Wikipedia API: generator=search + introductory extracts per hit.
+
+    Uses the Wikimedia-compliant User-Agent (generic agents get silent 403s).
+    """
+    params = urlencode({
+        "action": "query",
+        "generator": "search",
+        "gsrsearch": query,
+        "gsrlimit": 5,
+        "prop": "extracts",
+        "exintro": 1,
+        "explaintext": 1,
+        "exchars": 1200,
+        "format": "json",
+        "formatversion": 2,
+    })
     request = urllib.request.Request(
         f"https://en.wikipedia.org/w/api.php?{params}",
-        headers={"User-Agent": "doomfilter/1.0"},
+        headers={"User-Agent": WIKIPEDIA_USER_AGENT},
     )
-    with urllib.request.urlopen(request, timeout=6) as response:
+    with urllib.request.urlopen(request, timeout=5) as response:
         data = json.loads(response.read().decode("utf-8", "ignore"))
-    titles = data[1] if len(data) > 1 else []
-    snippets = data[2] if len(data) > 2 else []
-    urls = data[3] if len(data) > 3 else []
+    pages = []
+    query_block = data.get("query") if isinstance(data, dict) else None
+    if isinstance(query_block, dict) and isinstance(query_block.get("pages"), list):
+        pages = [page for page in query_block["pages"] if isinstance(page, dict)]
+    pages.sort(key=lambda page: page.get("index", 0))
     out = []
-    for title, snippet, url in zip(titles, snippets, urls):
-        result = _external_result(title, url, snippet)
+    for page in pages:
+        title = str(page.get("title") or "")
+        if not title:
+            continue
+        url = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"), safe="/:-()")
+        result = _external_result(title, url, page.get("extract") or "")
         if result:
             out.append(result)
     return _dedupe_results(out)
 
 
 def _search_google_news(query: str) -> list[dict[str, str]]:
-    params = urlencode({"q": query, "hl": "en", "gl": "US", "ceid": "US:en"})
+    params = urlencode({"q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en"})
     request = urllib.request.Request(
         f"https://news.google.com/rss/search?{params}",
-        headers={"User-Agent": "doomfilter/1.0"},
+        headers={"User-Agent": "doomfilter/1.1"},
     )
-    with urllib.request.urlopen(request, timeout=6) as response:
+    with urllib.request.urlopen(request, timeout=5) as response:
         body = response.read().decode("utf-8", "ignore")
     root = ET.fromstring(body.encode("utf-8"))
     out = []
@@ -1042,9 +1262,9 @@ def _search_tavily(query: str) -> list[dict[str, str]]:
     request = urllib.request.Request(
         "https://api.tavily.com/search",
         data=body,
-        headers={"Content-Type": "application/json", "User-Agent": "doomfilter/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "doomfilter/1.1"},
     )
-    with urllib.request.urlopen(request, timeout=8) as response:
+    with urllib.request.urlopen(request, timeout=5) as response:
         data = json.loads(response.read().decode("utf-8", "ignore"))
     out = []
     for item in data.get("results") or []:
@@ -1055,21 +1275,46 @@ def _search_tavily(query: str) -> list[dict[str, str]]:
     return _dedupe_results(out)
 
 
-def _fallback_search_results(query: str) -> list[dict[str, str]]:
-    """Zero-key fallbacks (Wikipedia, Google News RSS, optional Tavily)."""
-    for fn in (_search_wikipedia, _search_google_news, _search_tavily):
-        try:
-            results = fn(query)
-        except Exception as exc:
-            logger.debug("Fallback search %s failed for %r: %s", fn.__name__, query, _clean_text(exc, 160))
-            continue
-        if results:
-            return results
-    return []
+def _search_query_multi(query: str) -> list[dict[str, str]]:
+    """Query every source in parallel (tight per-source timeouts, fail-soft).
+
+    Sources are merged back in a fixed priority order (ddgs, Google News
+    RSS, Wikipedia, Tavily) and de-duplicated by URL. This ALWAYS runs all
+    sources - it never waits for a 0-result ddgs answer before falling back.
+    """
+    sources = [
+        ("ddgs", _search_ddgs),
+        ("google_news_rss", _search_google_news),
+        ("wikipedia", _search_wikipedia),
+        ("tavily", _search_tavily),
+    ]
+    collected: dict[str, list[dict[str, str]]] = {}
+    workers = max(1, min(len(sources), _env_int("SEARCH_SOURCE_CONCURRENCY", 4)))
+    if workers == 1:
+        for name, fn in sources:
+            try:
+                collected[name] = fn(query) or []
+            except Exception as exc:  # noqa: BLE001 - fail-soft per source
+                logger.debug("Search source %s failed for %r: %s", name, query, _clean_text(exc, 160))
+                collected[name] = []
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-source") as pool:
+            future_to_name = {pool.submit(fn, query): name for name, fn in sources}
+            for future in as_completed(future_to_name):
+                name = future_to_name[future]
+                try:
+                    collected[name] = future.result() or []
+                except Exception as exc:  # noqa: BLE001 - fail-soft per source
+                    logger.debug("Search source %s failed for %r: %s", name, query, _clean_text(exc, 160))
+                    collected[name] = []
+    merged: list[dict[str, str]] = []
+    for name, _fn in sources:
+        merged.extend(collected.get(name) or [])
+    return _dedupe_results(merged, limit=4)
 
 
 def search_web(query: str) -> list[dict[str, str]]:
-    """Search live web via ddgs (reliable backends, tight timeout), then fallbacks."""
+    """Multi-source live search for one query, with the per-scan query cache."""
 
     cleaned_query = _clean_text(query, 220)
     if len(cleaned_query) > 200:
@@ -1077,45 +1322,40 @@ def search_web(query: str) -> list[dict[str, str]]:
     if not cleaned_query:
         return []
 
-    last_error: Exception | None = None
-    for attempt in range(2):
-        try:
-            raw_results = DDGS(timeout=6).text(
-                query=cleaned_query, max_results=4, backend=_DDGS_BACKEND
-            ) or []
-            results: list[dict[str, str]] = []
-            for item in raw_results:
-                normalized = _normalize_search_result(item)
-                if normalized is not None:
-                    results.append(normalized)
-            results = _dedupe_results(results)
-            if results:
-                return results
-            last_error = RuntimeError("ddgs returned no results")
-        except Exception as exc:
-            last_error = exc
-        if attempt < 1:
-            time.sleep(0.4)
+    cached = _query_cache_get(cleaned_query)
+    if cached is not None:
+        return cached
 
-    fallback = _fallback_search_results(cleaned_query)
-    if fallback:
-        return fallback
+    results = _search_query_multi(cleaned_query)
+    if not results:
+        logger.warning(
+            "Live web search returned no results for %r across ddgs/google-news/wikipedia/tavily.",
+            cleaned_query,
+        )
+    _query_cache_put(cleaned_query, results)
+    return results
 
-    logger.warning(
-        "Live web search failed for %r after retries: %s",
-        cleaned_query,
-        _clean_text(last_error, 200),
-    )
-    return []
 
 def _search_claims(claims: Sequence[ExtractedClaim]) -> list[list[dict[str, str]]]:
     """Search primary queries for claims (kept as a helper/seam).
 
-    ``/analyze`` Phase 2 deliberately calls this with one claim at a time
-    from the sequential verification queue instead of parallelising searches.
+    ``/analyze`` Phase 2 fetches evidence for all claims in parallel via
+    ``_search_claim_evidence``; this helper remains as a simpler seam.
+    Identical normalized queries inside the call hit the network once.
     """
     if not claims:
         return []
+    owns_cache = not _SEARCH_SCAN_OWNER_VAR.get()
+    if owns_cache:
+        _begin_search_scan(force=True)
+    try:
+        return _search_claims_inner(claims)
+    finally:
+        if owns_cache:
+            _SEARCH_CACHE_VAR.set(None)
+
+
+def _search_claims_inner(claims: Sequence[ExtractedClaim]) -> list[list[dict[str, str]]]:
     workers = max(1, min(4, _env_int("SEARCH_CONCURRENCY", 3), len(claims)))
     results: list[list[dict[str, str]]] = [[] for _ in claims]
     if workers == 1:
@@ -1123,9 +1363,10 @@ def _search_claims(claims: Sequence[ExtractedClaim]) -> list[list[dict[str, str]
             results[index] = search_web(claim.search_query)
         return results
 
+    ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-search") as pool:
         future_to_index = {
-            pool.submit(search_web, claim.search_query): index for index, claim in enumerate(claims)
+            pool.submit(ctx.run, search_web, claim.search_query): index for index, claim in enumerate(claims)
         }
         for future in as_completed(future_to_index):
             index = future_to_index[future]
@@ -1153,6 +1394,36 @@ def _normalize_search_result(item: Any) -> dict[str, str] | None:
 # Step 4: verdict + context check
 # ---------------------------------------------------------------------------
 
+VERDICT_BATCH_SYSTEM = VERDICT_SYSTEM + """
+
+BATCH MODE: You receive several independent claims below, numbered CLAIM 0, CLAIM 1, ... (numbering is local to this batch). Judge each claim ONLY against its own listed search results, applying every rule above independently per claim. Return ONLY a JSON object {"verdicts": [...]} with exactly one entry per claim, in order. Each entry has the same keys as the single-verdict object above PLUS "claim_index": the claim's batch-local number (0-based). When evidence is insufficient for a claim, still include its entry with "evidence_sufficient": false, "verdict": null, and "confidence": 0.0."""
+
+CONFIDENCE_SKIP_THRESHOLD = 0.35
+
+
+def _format_search_results(results: Sequence[dict[str, str]]) -> str:
+    formatted_parts: list[str] = []
+    for index, result in enumerate(results, start=1):
+        angle = _clean_text(result.get("search_angle"), 40)
+        angle_label = f" ({angle})" if angle else ""
+        formatted_parts.append(
+            f"[{index}]{angle_label} {result['title']}\nURL: {result['url']}\nSnippet: "
+            f"{_truncate(result.get('snippet') or '(no snippet)', 450)}"
+        )
+    return "\n\n".join(formatted_parts)
+
+
+def _claim_verdict_block(claim: ExtractedClaim, results: Sequence[dict[str, str]]) -> str:
+    return (
+        f'Claim spoken in the video: "{claim.claim}"\n'
+        f"Testable assertion: \"{_truncate(getattr(claim, 'assertion', '') or claim.claim, 420)}\"\n"
+        f"Specific data to find: \"{_truncate(getattr(claim, 'specific_detail', ''), 280) or '(from claim text)'}\"\n"
+        f'Surrounding transcript line: "{_truncate(claim.context, 500)}"\n'
+        f"Claim finishes at: {claim.trigger_sec:.2f}s\n\n"
+        f"Live web search results (primary and counterevidence angles):\n{_format_search_results(results)}"
+    )
+
+
 def verify_claim(
     claim: ExtractedClaim,
     results: Sequence[dict[str, str]],
@@ -1166,50 +1437,59 @@ def verify_claim(
     """
 
     if not results:
+        logger.info("Skipping claim with no live search results (no_live_evidence): %r", _truncate(claim.claim, 90))
         return None
 
-    formatted_parts: list[str] = []
-    for index, result in enumerate(results, start=1):
-        angle = _clean_text(result.get("search_angle"), 40)
-        angle_label = f" ({angle})" if angle else ""
-        formatted_parts.append(
-            f"[{index}]{angle_label} {result['title']}\nURL: {result['url']}\nSnippet: "
-            f"{_truncate(result.get('snippet') or '(no snippet)', 450)}"
-        )
-    formatted_results = "\n\n".join(formatted_parts)
     messages = [
         {"role": "system", "content": VERDICT_SYSTEM},
         {
             "role": "user",
             "content": (
-                f'Claim spoken in the video: "{claim.claim}"\n'
-                f"Testable assertion: \"{_truncate(getattr(claim, 'assertion', '') or claim.claim, 420)}\"\n"
-                f"Specific data to find: \"{_truncate(getattr(claim, 'specific_detail', ''), 280) or '(from claim text)'}\"\n"
-                f'Surrounding transcript line: "{_truncate(claim.context, 500)}"\n'
-                f"Claim finishes at: {claim.trigger_sec:.2f}s\n\n"
-                f"Live web search results (primary and counterevidence angles):\n{formatted_results}\n\n"
+                f"{_claim_verdict_block(claim, results)}\n\n"
                 "Compare claimed vs. found data/context, weigh counterevidence, and return the verdict JSON only."
             ),
         },
     ]
 
     data = _chat_json(client, config, messages, max_tokens=12000, temperature=0.0)
+    return _trigger_from_verdict_data(claim, results, data)
 
+
+def _trigger_from_verdict_data(
+    claim: ExtractedClaim,
+    results: Sequence[dict[str, str]],
+    data: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Shared single/batch verdict guards: turn one verdict payload into a
+    trigger, or skip it with a distinct reason log."""
     sufficient = _as_bool(data.get("evidence_sufficient"))
     verdict = _normalize_verdict(data.get("verdict"))
     if sufficient is False:
-        logger.info("Skipping claim with insufficient live evidence: %r", _truncate(claim.claim, 90))
+        logger.info(
+            "Skipping claim with insufficient live evidence (evidence_sufficient_false): %r",
+            _truncate(claim.claim, 90),
+        )
         return None
     if verdict is None:
         if sufficient is None and data.get("verdict") in (None, ""):
+            logger.info(
+                "Skipping claim with invalid verdict %r (invalid_verdict): %r",
+                data.get("verdict"),
+                _truncate(claim.claim, 90),
+            )
             return None
         logger.info(
-            "Skipping claim with invalid verdict %r: %r",
+            "Skipping claim with invalid verdict %r (invalid_verdict): %r",
             data.get("verdict"),
             _truncate(claim.claim, 90),
         )
         return None
     if sufficient is None and not data.get("verdict"):
+        logger.info(
+            "Skipping claim with invalid verdict %r (invalid_verdict): %r",
+            data.get("verdict"),
+            _truncate(claim.claim, 90),
+        )
         return None
 
     headline = _clean_headline(data.get("headline")) or DEFAULT_HEADLINES[verdict]
@@ -1222,9 +1502,9 @@ def verify_claim(
         confidence_value = float(data.get("confidence")) if data.get("confidence") is not None else None
     except (TypeError, ValueError):
         confidence_value = None
-    if confidence_value is not None and (not math.isfinite(confidence_value) or confidence_value < 0.5):
+    if confidence_value is not None and (not math.isfinite(confidence_value) or confidence_value < CONFIDENCE_SKIP_THRESHOLD):
         logger.info(
-            "Skipping claim with low verdict confidence %r: %r",
+            "Skipping claim with low verdict confidence %r (low_confidence): %r",
             data.get("confidence"),
             _truncate(claim.claim, 90),
         )
@@ -1391,28 +1671,52 @@ def _merge_search_results(
 
 
 def _search_claim_evidence(claim: ExtractedClaim) -> list[dict[str, str]]:
-    """Search English queries first (live sources index English far better),
-    falling back to native-script queries only when English yields nothing."""
+    """Search primary + counterevidence English queries in parallel.
+
+    English queries run first as one wave (live sources index English far
+    better); native-script queries run only afterwards, and only for an
+    angle whose English wave returned nothing across all sources. Results
+    are merged/deduped and capped at the top 6 richest snippets.
+    """
     primary_en = _clean_text(getattr(claim, "primary_query_en", "") or claim.search_query, 220)
     native = _clean_text(claim.search_query, 220)
-    primary = search_web(primary_en) if primary_en else []
-    if not primary and native and native != primary_en:
-        primary = search_web(native)
-
     counter_en = _clean_text(
         getattr(claim, "counterevidence_query_en", "") or getattr(claim, "counterevidence_query", ""), 220
     )
     counter_native = _clean_text(getattr(claim, "counterevidence_query", ""), 220)
-    counterevidence: list[dict[str, str]] = []
+
+    wave: list[str] = []
+    for candidate in (primary_en or native, counter_en or counter_native):
+        if candidate and candidate not in wave:
+            wave.append(candidate)
+
+    by_query: dict[str, list[dict[str, str]]] = {}
+    if len(wave) > 1:
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="doomfilter-evidence") as pool:
+            futures = {pool.submit(ctx.run, search_web, query): query for query in wave}
+            for future in as_completed(futures):
+                query = futures[future]
+                try:
+                    by_query[query] = future.result() or []
+                except Exception as exc:  # noqa: BLE001 - search_web already fails soft
+                    logger.debug("Evidence search failed for %r: %s", query, _clean_text(exc, 160))
+                    by_query[query] = []
+    elif wave:
+        by_query[wave[0]] = search_web(wave[0])
+
     primary_query_used = primary_en if primary_en else native
+    primary = by_query.get(primary_query_used, [])
+    if not primary and native and native != primary_query_used:
+        primary = search_web(native)
+
     counter_query_used = counter_en or counter_native
-    if counter_query_used and counter_query_used not in {primary_query_used, native}:
-        counterevidence = search_web(counter_query_used)
-        if not counterevidence and counter_native and counter_native != counter_query_used:
-            counterevidence = search_web(counter_native)
-    elif counter_native and counter_native not in {primary_query_used, native}:
+    counterevidence = by_query.get(counter_query_used, []) if counter_query_used else []
+    if counter_query_used and counter_query_used == primary_query_used:
+        counterevidence = []
+    if not counterevidence and counter_native and counter_native not in {counter_query_used, primary_query_used, native}:
         counterevidence = search_web(counter_native)
-    return _merge_search_results(primary, counterevidence)
+    return _merge_search_results(primary, counterevidence, limit=6)
 
 class _Phase2Pacer:
     """Shared adaptive pacing/backoff state across Phase-2 workers (locked)."""
@@ -1441,16 +1745,13 @@ class _Phase2Pacer:
         return wait
 
 
-def _verify_one_claim(
+def _verify_one_claim_with_results(
     claim: ExtractedClaim,
+    results: Sequence[dict[str, str]],
     client: OpenAI,
     config: LLMConfig,
     pacer: _Phase2Pacer,
 ) -> dict[str, Any] | None:
-    results = _search_claim_evidence(claim)
-    if not results:
-        logger.info("Skipping claim with no live search results: %r", _truncate(claim.claim, 90))
-        return None
     attempt = 0
     while True:
         try:
@@ -1473,53 +1774,274 @@ def _verify_one_claim(
             raise
 
 
+def _verify_one_claim(
+    claim: ExtractedClaim,
+    client: OpenAI,
+    config: LLMConfig,
+    pacer: _Phase2Pacer,
+) -> dict[str, Any] | None:
+    results = _search_claim_evidence(claim)
+    if not results:
+        logger.info(
+            "Skipping claim with no live search results (no_live_evidence): %r",
+            _truncate(claim.claim, 90),
+        )
+        return None
+    return _verify_one_claim_with_results(claim, results, client, config, pacer)
+
+
+def _batch_entries_from_data(data: dict[str, Any], batch_len: int) -> dict[int, dict[str, Any]]:
+    """Map a batch LLM payload to {batch-local index: verdict entry}.
+
+    Accepts the documented {"verdicts": [...]} shape (entries keyed by
+    claim_index, positional when claim_index is absent but the count lines
+    up) and, for batch size 1, a bare single-verdict object.
+    """
+    raw = data.get("verdicts")
+    if not isinstance(raw, list):
+        if batch_len == 1 and ("verdict" in data or "evidence_sufficient" in data):
+            return {0: data}
+        return {}
+    entries: dict[int, dict[str, Any]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        raw_index = entry.get("claim_index", entry.get("index"))
+        try:
+            local_index = int(raw_index)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if 0 <= local_index < batch_len:
+            entries[local_index] = entry
+    if not entries and len(raw) == batch_len and all(isinstance(item, dict) for item in raw):
+        entries = {index: item for index, item in enumerate(raw)}
+    return entries
+
+
+def _verify_batch_singles(
+    items: list[tuple[int, ExtractedClaim, list[dict[str, str]]]],
+    client: OpenAI,
+    config: LLMConfig,
+    pacer: _Phase2Pacer,
+) -> tuple[dict[int, dict[str, Any] | None], dict[int, BaseException]]:
+    out: dict[int, dict[str, Any] | None] = {}
+    errs: dict[int, BaseException] = {}
+    for global_index, claim, results in items:
+        try:
+            out[global_index] = _verify_one_claim_with_results(claim, results, client, config, pacer)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below in order
+            errs[global_index] = exc
+    return out, errs
+
+
+def _verify_claim_batch(
+    items: list[tuple[int, ExtractedClaim, list[dict[str, str]]]],
+    client: OpenAI,
+    config: LLMConfig,
+    pacer: _Phase2Pacer,
+) -> tuple[dict[int, dict[str, Any] | None], dict[int, BaseException]]:
+    """Verify one batch of claims in a single structured LLM call.
+
+    Fail-soft: a batch call that fails JSON/schema validation (or errors
+    non-rate-limit) falls back to single-claim verification for the whole
+    batch; a batch that omits a claim falls back for only that claim.
+    Rate limits retry through the shared pacer first.
+    """
+    blocks = []
+    for local_index, (_global_index, claim, results) in enumerate(items):
+        blocks.append(f"=== CLAIM {local_index} ===\n{_claim_verdict_block(claim, results)}")
+    messages = [
+        {"role": "system", "content": VERDICT_BATCH_SYSTEM},
+        {
+            "role": "user",
+            "content": (
+                "Judge each claim below independently against its own search results.\n\n"
+                + "\n\n".join(blocks)
+                + "\n\nReturn ONLY the verdicts JSON object with one entry per claim "
+                "(claim_index = batch-local CLAIM number)."
+            ),
+        },
+    ]
+    max_tokens = min(32000, max(12000, 4000 * len(items)))
+    attempt = 0
+    data: dict[str, Any]
+    while True:
+        try:
+            data = _chat_json(client, config, messages, max_tokens=max_tokens, temperature=0.0)
+            pacer.on_success(attempt > 0)
+            break
+        except FactCheckError as exc:
+            if _is_rate_limit_error(exc) and attempt < pacer.max_retries:
+                wait = pacer.on_rate_limit(attempt)
+                logger.warning(
+                    "LLM rate limit verifying batch starting with %r (attempt %d/%d); waiting %.1fs before retry.",
+                    _truncate(items[0][1].claim, 70),
+                    attempt + 1,
+                    pacer.max_retries + 1,
+                    wait,
+                )
+                time.sleep(wait)
+                attempt += 1
+                continue
+            if _is_rate_limit_error(exc):
+                # Retries exhausted inside the batch call: let the singles
+                # path surface the error per claim through the pacer instead
+                # of silently dropping the batch.
+                logger.warning(
+                    "Phase 2 batch of %d exhausted rate-limit retries (%s); falling back to single-claim verification.",
+                    len(items), _truncate(str(exc), 160),
+                )
+            else:
+                logger.warning(
+                    "Phase 2 batch of %d failed (%s); falling back to single-claim verification.",
+                    len(items), _truncate(str(exc), 160),
+                )
+            return _verify_batch_singles(items, client, config, pacer)
+
+    entries = _batch_entries_from_data(data, len(items))
+    if not entries:
+        logger.warning(
+            "Phase 2 batch of %d returned no usable verdicts; falling back to single-claim verification.",
+            len(items),
+        )
+        return _verify_batch_singles(items, client, config, pacer)
+
+    out: dict[int, dict[str, Any] | None] = {}
+    errs: dict[int, BaseException] = {}
+    for local_index, (global_index, claim, results) in enumerate(items):
+        entry = entries.get(local_index)
+        if entry is None:
+            logger.info(
+                "Phase 2 batch omitted claim_index %d (%r); single-claim fallback.",
+                local_index, _truncate(claim.claim, 90),
+            )
+            try:
+                out[global_index] = _verify_one_claim_with_results(claim, results, client, config, pacer)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below in order
+                errs[global_index] = exc
+            continue
+        try:
+            out[global_index] = _trigger_from_verdict_data(claim, results, entry)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below in order
+            errs[global_index] = exc
+    return out, errs
+
+
+def get_phase2_batch_size() -> int:
+    """Claims per batched Phase-2 LLM call (default 4, clamped 1-8)."""
+    return max(1, min(8, _env_int("PHASE2_BATCH_SIZE", 4)))
+
+
 def _verify_claims_sequentially(
     selected: Sequence[ExtractedClaim],
     client: OpenAI,
     config: LLMConfig,
 ) -> list[dict[str, Any]]:
-    """Phase 2: verify claims with bounded concurrency (default 3 workers).
+    """Phase 2: parallel evidence fetch, then batched LLM verification.
 
-    Name/signature retained for compatibility. Workers share one adaptive
-    pacing/backoff state; results are reassembled in claim order and trigger
-    ids are chronological. The chronologically-first worker error (incl.
-    exhausted rate-limit retries) propagates after the pool drains.
+    Name/signature retained for compatibility. Search evidence for all
+    claims is fetched first (parallel, query-cached); verdicts then run in
+    batches of ``PHASE2_BATCH_SIZE`` claims per LLM call (default 4) with
+    single-claim fallback per batch/omission. Workers share one adaptive
+    pacing/backoff state; results are reassembled in claim order and
+    trigger ids are chronological. The chronologically-first worker error
+    (incl. exhausted rate-limit retries) propagates after the pool drains.
     """
     if not selected:
         return []
+    owns_cache = not _SEARCH_SCAN_OWNER_VAR.get()
+    if owns_cache:
+        _begin_search_scan(force=True)
+    try:
+        return _verify_claims_inner(list(selected), client, config)
+    finally:
+        if owns_cache:
+            _SEARCH_CACHE_VAR.set(None)
 
+
+def _verify_claims_inner(
+    selected: list[ExtractedClaim],
+    client: OpenAI,
+    config: LLMConfig,
+) -> list[dict[str, Any]]:
     pacer = _Phase2Pacer()
-    workers = max(1, min(5, _env_int("PHASE2_CONCURRENCY", 3), len(selected)))
+    workers = max(1, min(5, _env_int("PHASE2_CONCURRENCY", 4), len(selected)))
+    batch_size = min(get_phase2_batch_size(), len(selected))
     logger.info(
-        "Phase 2 verification queue: %d claim(s), base delay %.2fs, max rate-limit retries %d, workers %d.",
-        len(selected), pacer.base_delay, pacer.max_retries, workers,
+        "Phase 2 verification queue: %d claim(s), base delay %.2fs, max rate-limit retries %d, workers %d, batch size %d.",
+        len(selected), pacer.base_delay, pacer.max_retries, workers, batch_size,
     )
 
     results_by_index: dict[int, dict[str, Any] | None] = {}
     errors: dict[int, BaseException] = {}
 
+    # Phase A: fetch multi-source evidence for every claim in parallel.
+    evidence_by_index: dict[int, list[dict[str, str]]] = {}
     if workers == 1:
         for index, claim in enumerate(selected):
             try:
-                results_by_index[index] = _verify_one_claim(claim, client, config, pacer)
+                evidence_by_index[index] = _search_claim_evidence(claim)
             except BaseException as exc:  # noqa: BLE001 - re-raised below in order
                 errors[index] = exc
                 break
-            if index < len(selected) - 1 and pacer.snapshot_delay() > 0:
+    else:
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-evidence") as pool:
+            futures = {
+                pool.submit(ctx.run, _search_claim_evidence, claim): index
+                for index, claim in enumerate(selected)
+            }
+            for future in as_completed(futures):
+                index = futures[future]
+                try:
+                    evidence_by_index[index] = future.result() or []
+                except BaseException as exc:  # noqa: BLE001 - re-raised below in order
+                    errors[index] = exc
+
+    runnable: list[tuple[int, ExtractedClaim, list[dict[str, str]]]] = []
+    for index, claim in enumerate(selected):
+        if index in errors:
+            continue
+        evidence = evidence_by_index.get(index) or []
+        if not evidence:
+            logger.info(
+                "Skipping claim with no live search results (no_live_evidence): %r",
+                _truncate(claim.claim, 90),
+            )
+            results_by_index[index] = None
+        else:
+            runnable.append((index, claim, evidence))
+
+    # Phase B: verify in batches (one structured LLM call per batch).
+    batches = [runnable[i : i + batch_size] for i in range(0, len(runnable), batch_size)]
+    if workers == 1:
+        for batch_index, batch in enumerate(batches):
+            try:
+                batch_out, batch_errs = _verify_claim_batch(batch, client, config, pacer)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below in order
+                errors[batch[0][0]] = exc
+                break
+            results_by_index.update(batch_out)
+            if batch_errs:
+                errors.update(batch_errs)
+                break
+            if batch_index < len(batches) - 1 and pacer.snapshot_delay() > 0:
                 time.sleep(pacer.snapshot_delay())
     else:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="doomfilter-verify") as pool:
-            futures: dict[Any, int] = {}
-            for index, claim in enumerate(selected):
-                if index > 0 and pacer.snapshot_delay() > 0:
+            futures = {}
+            for batch_index, batch in enumerate(batches):
+                if batch_index > 0 and pacer.snapshot_delay() > 0:
                     time.sleep(pacer.snapshot_delay())
-                futures[pool.submit(_verify_one_claim, claim, client, config, pacer)] = index
+                futures[pool.submit(_verify_claim_batch, batch, client, config, pacer)] = batch
             for future in as_completed(futures):
-                idx = futures[future]
+                batch = futures[future]
                 try:
-                    results_by_index[idx] = future.result()
+                    batch_out, batch_errs = future.result()
+                    results_by_index.update(batch_out)
+                    errors.update(batch_errs)
                 except BaseException as exc:  # noqa: BLE001 - re-raised below in order
-                    errors[idx] = exc
+                    errors[batch[0][0]] = exc
 
     if errors:
         raise errors[min(errors)]
@@ -1530,6 +2052,7 @@ def _verify_claims_sequentially(
         if trigger is not None:
             triggers.append({"id": f"claim_{len(triggers) + 1}", **trigger})
     return triggers
+
 
 # Timeline builder
 # ---------------------------------------------------------------------------
@@ -1618,6 +2141,9 @@ def iter_part_timelines(url: str, segments: Sequence[dict[str, Any]]):
     last_kept_sec: float | None = None
 
     client = _make_client(config)
+    # One normalized-query search cache for the whole scan (all parts).
+    _begin_search_scan(force=True)
+    _SEARCH_SCAN_OWNER_VAR.set(True)
     try:
         yield {"kind": "meta", "total_parts": total_parts, "duration_sec": round(duration, 3)}
         for part_index, part_chunks in enumerate(parts, start=1):
@@ -1659,6 +2185,7 @@ def iter_part_timelines(url: str, segments: Sequence[dict[str, Any]]):
             },
         }
     finally:
+        _end_search_scan()
         try:
             client.close()
         except Exception:

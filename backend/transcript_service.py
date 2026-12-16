@@ -145,6 +145,128 @@ def fetch_transcript(
     return segments
 
 
+def _caption_density(segments: Sequence[TranscriptSegment]) -> dict[str, float]:
+    """Speech-density metrics for a caption track.
+
+    ``words_per_min`` is total words over the track span; ``max_gap_sec`` is
+    the largest silence between consecutive segments (using the running max
+    segment end, so rolling/overlapping ASR lines do not fake gaps).
+    """
+    if not segments:
+        return {"words": 0.0, "words_per_min": 0.0, "max_gap_sec": 0.0, "duration_sec": 0.0, "segments": 0.0}
+    words = 0
+    max_gap = 0.0
+    prev_end: float | None = None
+    duration = 0.0
+    for seg in sorted(segments, key=lambda item: float(item.get("start") or 0.0)):
+        words += len(str(seg.get("text") or "").split())
+        start = float(seg.get("start") or 0.0)
+        end = float(seg.get("end") or start)
+        duration = max(duration, end)
+        if prev_end is not None:
+            max_gap = max(max_gap, start - prev_end)
+        prev_end = end if prev_end is None else max(prev_end, end)
+    words_per_min = words / (duration / 60.0) if duration > 0 else 0.0
+    return {
+        "words": float(words),
+        "words_per_min": words_per_min,
+        "max_gap_sec": max_gap,
+        "duration_sec": duration,
+        "segments": float(len(segments)),
+    }
+
+
+def _is_sparse_caption_track(metrics: dict[str, float]) -> bool:
+    """Sparse gate: only meaningful on longer videos (>120s)."""
+    return float(metrics.get("duration_sec") or 0.0) > 120.0 and (
+        float(metrics.get("words_per_min") or 0.0) < 55.0
+        or float(metrics.get("max_gap_sec") or 0.0) > 45.0
+    )
+
+
+def _is_severely_sparse_caption_track(metrics: dict[str, float]) -> bool:
+    """Severe gate for the Whisper rescue: almost no words at all."""
+    return float(metrics.get("duration_sec") or 0.0) > 120.0 and float(metrics.get("words_per_min") or 0.0) < 35.0
+
+
+def _sparse_whisper_fallback_enabled() -> bool:
+    raw = os.getenv("SPARSE_CAPTION_WHISPER_FALLBACK", "true").strip().lower()
+    return raw not in {"false", "0", "no", "off", ""}
+
+
+def _log_caption_density(url: str, kind: str, metrics: dict[str, float]) -> None:
+    logger.info(
+        "Caption density for %s (%s): words_per_min=%.1f max_gap_sec=%.1f duration_sec=%.1f segments=%d words=%d.",
+        url, kind,
+        float(metrics.get("words_per_min") or 0.0),
+        float(metrics.get("max_gap_sec") or 0.0),
+        float(metrics.get("duration_sec") or 0.0),
+        int(metrics.get("segments") or 0),
+        int(metrics.get("words") or 0),
+    )
+
+
+def _fetch_youtube_captions_for_language(video_id: str, language: str) -> list[TranscriptSegment]:
+    """Fetch one specific caption language track (for density comparisons)."""
+    try:
+        ytt_api = YouTubeTranscriptApi()
+        segments = ytt_api.fetch(video_id, languages=[language]).to_raw_data()
+    except Exception as exc:  # The library has several exception types.
+        raise TranscriptUnavailableError(_friendly_youtube_error(exc)) from exc
+    return _ytt_snippets_to_segments(segments)
+
+
+def _transcript_hint_or_whisper(
+    url: str,
+    caption_error: TranscriptUnavailableError | None,
+    fallback_segments: Sequence[dict[str, Any]] | None,
+) -> tuple[list[TranscriptSegment], str]:
+    """Extension-supplied trusted hint, else yt-dlp + faster-whisper."""
+    trusted_fallback = sanitize_transcript_segments(fallback_segments)
+    if trusted_fallback:
+        logger.info(
+            "Using %d extension-supplied transcript segment(s) for %s before Whisper fallback.",
+            len(trusted_fallback),
+            url,
+        )
+        _log_caption_density(url, "extension_hint", _caption_density(trusted_fallback))
+        return trusted_fallback, "extension_hint"
+
+    try:
+        segments = _transcribe_media_url(url)
+        _log_caption_density(url, "whisper", _caption_density(segments))
+        return segments, "whisper"
+    except TranscriptUnavailableError as exc:
+        if caption_error is not None:
+            raise TranscriptUnavailableError(
+                f"{exc} YouTube captions were also unavailable: {caption_error}"
+            ) from exc
+        raise
+
+
+def _fetch_youtube_transcript_fallbacks(
+    url: str,
+    video_id: str,
+    caption_error: TranscriptUnavailableError | None,
+    fallback_segments: Sequence[dict[str, Any]] | None,
+) -> tuple[list[TranscriptSegment], str]:
+    """Signed timedtext track, then trusted hint, then Whisper."""
+    try:
+        segments = _fetch_youtube_timedtext(video_id)
+        _log_caption_density(url, "timedtext", _caption_density(segments))
+        return segments, "timedtext"
+    except TranscriptUnavailableError as exc:
+        logger.info(
+            "YouTube timedtext fallback unavailable for %s (%s); checking extension-supplied transcript.",
+            video_id,
+            exc,
+        )
+        caption_error = TranscriptUnavailableError(
+            f"{caption_error}; timedtext fallback also failed: {exc}"
+        )
+    return _transcript_hint_or_whisper(url, caption_error, fallback_segments)
+
+
 def fetch_transcript_with_source(
     url: str, fallback_segments: Sequence[dict[str, Any]] | None = None
 ) -> tuple[list[TranscriptSegment], str]:
@@ -158,8 +280,61 @@ def fetch_transcript_with_source(
     caption_error: TranscriptUnavailableError | None = None
 
     if platform == "youtube" and video_id:
+        skip_any_language = False
         try:
-            return _fetch_youtube_captions(video_id), "captions"
+            primary_segments = _fetch_youtube_captions(video_id)
+            primary_metrics = _caption_density(primary_segments)
+            _log_caption_density(url, "captions", primary_metrics)
+            if not _is_sparse_caption_track(primary_metrics):
+                return primary_segments, "captions"
+            # Sparse first track: inspect other en/hi tracks (plus the
+            # any-language listing) and keep whichever carries the most
+            # speech per minute instead of truncating the scan.
+            logger.info(
+                "Sparse captions for %s (words_per_min=%.1f, max_gap_sec=%.1f); inspecting other caption tracks.",
+                url,
+                float(primary_metrics.get("words_per_min") or 0.0),
+                float(primary_metrics.get("max_gap_sec") or 0.0),
+            )
+            candidates: list[tuple[str, list[TranscriptSegment], dict[str, float]]] = [
+                ("captions", primary_segments, primary_metrics)
+            ]
+            for language in ("hi", "en"):
+                try:
+                    alt_segments = _fetch_youtube_captions_for_language(video_id, language)
+                except Exception as exc:  # noqa: BLE001 - try remaining tracks
+                    logger.info(
+                        "Caption track %s unavailable for %s (%s).", language, video_id, exc,
+                    )
+                    continue
+                if alt_segments:
+                    alt_metrics = _caption_density(alt_segments)
+                    _log_caption_density(url, f"captions_{language}", alt_metrics)
+                    candidates.append(("captions_any_language", alt_segments, alt_metrics))
+            try:
+                any_segments = _fetch_youtube_captions_any_language(video_id)
+                if any_segments:
+                    any_metrics = _caption_density(any_segments)
+                    _log_caption_density(url, "captions_any_language", any_metrics)
+                    candidates.append(("captions_any_language", any_segments, any_metrics))
+            except Exception as exc:  # noqa: BLE001 - listing is best-effort here
+                logger.info("Any-language caption listing unavailable for %s (%s).", video_id, exc)
+            best_kind, best_segments, best_metrics = max(
+                candidates, key=lambda item: float(item[2].get("words_per_min") or 0.0)
+            )
+            if _is_severely_sparse_caption_track(best_metrics) and _sparse_whisper_fallback_enabled():
+                caption_error = TranscriptUnavailableError(
+                    "all caption tracks severely sparse "
+                    f"(best words_per_min={float(best_metrics.get('words_per_min') or 0.0):.1f})"
+                )
+                skip_any_language = True
+                logger.info(
+                    "All caption tracks severely sparse for %s; trying timedtext/extension "
+                    "hint, then yt-dlp + Whisper (SPARSE_CAPTION_WHISPER_FALLBACK=true).",
+                    url,
+                )
+            else:
+                return best_segments, best_kind
         except TranscriptUnavailableError as exc:
             caption_error = exc
             logger.info(
@@ -168,8 +343,15 @@ def fetch_transcript_with_source(
                 exc,
             )
 
+        if skip_any_language:
+            return _fetch_youtube_transcript_fallbacks(
+                url, video_id, caption_error, fallback_segments
+            )
+
         try:
-            return _fetch_youtube_captions_any_language(video_id), "captions_any_language"
+            any_language_segments = _fetch_youtube_captions_any_language(video_id)
+            _log_caption_density(url, "captions_any_language", _caption_density(any_language_segments))
+            return any_language_segments, "captions_any_language"
         except TranscriptUnavailableError as exc:
             logger.info(
                 "No usable alternate-language caption track for %s (%s); trying signed timedtext fallback.",
@@ -180,36 +362,11 @@ def fetch_transcript_with_source(
                 f"{caption_error}; alternate caption tracks also failed: {exc}"
             )
 
-        try:
-            return _fetch_youtube_timedtext(video_id), "timedtext"
-        except TranscriptUnavailableError as exc:
-            timedtext_error = exc
-            logger.info(
-                "YouTube timedtext fallback unavailable for %s (%s); checking extension-supplied transcript.",
-                video_id,
-                exc,
-            )
-            caption_error = TranscriptUnavailableError(
-                f"{caption_error}; timedtext fallback also failed: {timedtext_error}"
-            )
-
-    trusted_fallback = sanitize_transcript_segments(fallback_segments)
-    if trusted_fallback:
-        logger.info(
-            "Using %d extension-supplied transcript segment(s) for %s before Whisper fallback.",
-            len(trusted_fallback),
-            url,
+        return _fetch_youtube_transcript_fallbacks(
+            url, video_id, caption_error, fallback_segments
         )
-        return trusted_fallback, "extension_hint"
 
-    try:
-        return _transcribe_media_url(url), "whisper"
-    except TranscriptUnavailableError as exc:
-        if caption_error is not None:
-            raise TranscriptUnavailableError(
-                f"{exc} YouTube captions were also unavailable: {caption_error}"
-            ) from exc
-        raise
+    return _transcript_hint_or_whisper(url, caption_error, fallback_segments)
 
 
 def _fetch_youtube_captions(video_id: str) -> list[TranscriptSegment]:
