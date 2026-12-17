@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -48,6 +49,25 @@ DEFAULT_AI_IMAGE_MODEL = "Ateeqq/ai-vs-human-image-detector"
 DEFAULT_AUDIO_MODEL = "MelodyMachine/Deepfake-audio-detection-V2"
 _ENSEMBLE_SUSPICIOUS_THRESHOLD = 0.50
 _ENSEMBLE_DEEPFAKE_THRESHOLD = 0.78
+# Consensus guardrail (from teammate branch): a single signal family spiking
+# high is never enough for DEEPFAKE_DETECTED; two families must agree.
+_CONSENSUS_WVOLF_MIN = 0.70
+_CONSENSUS_SIGLIP2_MIN = 0.65
+_CONSENSUS_STRONG_VISUAL_MIN = 0.85
+_CONSENSUS_FFT_MIN = 0.35
+_VERIFIED_WVOLF_MIN = 0.78
+_VERIFIED_SIGLIP2_MIN = 0.75
+# FF++ EfficientNet-B0 (Xicor9) local face-swap signal, added as an extra
+# family beside Wvolf/SigLIP2 — never a replacement for the calibrated core.
+FFPP_MODEL_ID = "Xicor9/efficientnet-b0-ffpp-c23"
+FFPP_MODEL_FILE = "efficientnet_b0_ffpp_c23.pth"
+_FFPP_INPUT_SIZE = 224
+_FFPP_MIN_FACE_WIDTH = 100
+_FFPP_BLUR_VAR_MIN = 60.0
+_FFPP_MIN_SHARP_FRAMES = 3
+# RAIW (wiltodelta/raiw-source-classify) is intentionally NOT wired in yet:
+# its package is undeclared upstream, so it stays out until pinned in
+# requirements and verified on Apple Silicon (see plan).
 _MODEL_DISABLE_VALUES = {"off", "false", "none", "0"}
 _MAX_FRAME_BASE64_BYTES = 500 * 1024
 _AUDIO_MAX_BYTES = 15 * 1024 * 1024
@@ -76,13 +96,18 @@ _FACELANDMARKER_URL = (
 
 _VIT_LOCK = threading.Lock()
 _VIT_PIPELINES: dict[str, Any] = {}
-_VIT_FAILED_MODELS: set[str] = set()
+# Failure registries map model -> monotonic failure time. A failed model is
+# retried after the cooldown instead of being dead until process restart.
+_VIT_FAILED_MODELS: dict[str, float] = {}
 _IMAGE_MODEL_LOCK = threading.Lock()
 _IMAGE_PIPELINES: dict[str, Any] = {}
-_IMAGE_FAILED_MODELS: set[str] = set()
+_IMAGE_FAILED_MODELS: dict[str, float] = {}
 _AUDIO_MODEL_LOCK = threading.Lock()
 _AUDIO_PIPELINES: dict[str, Any] = {}
-_AUDIO_FAILED_MODELS: set[str] = set()
+_AUDIO_FAILED_MODELS: dict[str, float] = {}
+_FFPP_MODEL_LOCK = threading.Lock()
+_FFPP_MODEL: Any | None = None
+_FFPP_MODEL_FAILED_AT: float | None = None
 _FACE_CASCADE: Any | None = None
 _FACE_CASCADE_TRIED = False
 _YUNET_DETECTORS: dict[str, Any] = {}
@@ -198,6 +223,59 @@ def _module_available(name: str) -> bool:
         return importlib.util.find_spec(name) is not None
     except Exception:
         return False
+
+
+def _model_failure_cooldown_sec() -> float:
+    return max(10.0, _env_float("DEEPFAKE_MODEL_FAILURE_COOLDOWN_SEC", 300.0))
+
+
+def _model_in_failure_cooldown(failed: dict[str, float], model_id: str) -> bool:
+    """True while a failed model should not be retried yet."""
+    failed_at = failed.get(model_id)
+    if failed_at is None:
+        return False
+    if time.monotonic() - failed_at >= _model_failure_cooldown_sec():
+        failed.pop(model_id, None)
+        return False
+    return True
+
+
+def _mark_model_failed(failed: dict[str, float], model_id: str) -> None:
+    failed[model_id] = time.monotonic()
+
+
+def _classifier_id2label(classifier: Any) -> dict[str, str]:
+    """Read ``model.config.id2label`` dynamically; never assume class indexes."""
+    model = getattr(classifier, "model", None)
+    config = getattr(model, "config", None) or getattr(classifier, "config", None)
+    mapping = getattr(config, "id2label", None)
+    if not isinstance(mapping, dict):
+        return {}
+    return {str(key): str(value) for key, value in mapping.items()}
+
+
+def _relabel_outputs_from_id2label(raw: Any, id2label: dict[str, str]) -> Any:
+    """Resolve LABEL_n / numeric labels through the model's id2label mapping."""
+    if not id2label:
+        return raw
+    if isinstance(raw, list):
+        return [_relabel_outputs_from_id2label(item, id2label) for item in raw]
+    if isinstance(raw, tuple):
+        return tuple(_relabel_outputs_from_id2label(item, id2label) for item in raw)
+    if isinstance(raw, dict):
+        label = str(raw.get("label") or "")
+        mapped = id2label.get(label)
+        if mapped is None and label.lower().startswith("label_"):
+            mapped = id2label.get(label.rsplit("_", 1)[-1])
+        if mapped and mapped != label:
+            return {**raw, "label": mapped}
+    return raw
+
+
+def _cached_id2label(model_id: str | None, registry: dict[str, Any]) -> dict[str, str]:
+    if not model_id:
+        return {}
+    return _classifier_id2label(registry.get(model_id))
 
 
 # ---------------------------------------------------------------------------
@@ -559,9 +637,13 @@ def fuse_deepfake_scores(
     score = _clamp01(sum(weight * value for weight, value in components) / total_weight)
 
     threshold = get_detection_threshold()
-    strong_threshold = max(threshold, 0.65)
-    visual_strong = visual_prob is not None and float(visual_prob) >= max(0.80, threshold)
-    if score >= strong_threshold or visual_strong:
+    deepfake_threshold = max(threshold, _ENSEMBLE_DEEPFAKE_THRESHOLD)
+    # Never let one visual signal alone trigger DEEPFAKE_DETECTED: the fused
+    # score must clear the deepfake bar AND the visual family must be
+    # corroborated by FFT (second independent family in this legacy helper).
+    visual_ok = visual_prob is not None and float(visual_prob) >= _CONSENSUS_WVOLF_MIN
+    fft_ok = fft_score is not None and float(fft_score) >= _CONSENSUS_FFT_MIN
+    if score >= deepfake_threshold and visual_ok and fft_ok:
         return "DEEPFAKE_DETECTED", score
     if score >= threshold or (
         lip_status == "LIP_SYNC_MISMATCH" and score >= max(0.35, threshold - 0.15)
@@ -836,7 +918,7 @@ def _local_vit_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | N
 
     for model in get_vit_models():
         with _VIT_LOCK:
-            if model in _VIT_FAILED_MODELS:
+            if _model_in_failure_cooldown(_VIT_FAILED_MODELS, model):
                 continue
             classifier = _VIT_PIPELINES.get(model)
             if classifier is None:
@@ -845,14 +927,15 @@ def _local_vit_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | N
                     _VIT_PIPELINES[model] = classifier
                 except Exception as exc:
                     logger.warning("Could not load ViT model %s: %s", model, exc)
-                    _VIT_FAILED_MODELS.add(model)
+                    _mark_model_failed(_VIT_FAILED_MODELS, model)
                     continue
             try:
                 raw = classifier(images)
             except Exception as exc:
                 logger.warning("ViT model %s inference failed: %s", model, exc)
-                _VIT_FAILED_MODELS.add(model)
+                _mark_model_failed(_VIT_FAILED_MODELS, model)
                 continue
+        raw = _relabel_outputs_from_id2label(raw, _classifier_id2label(classifier))
         if isinstance(raw, dict):
             raw = [raw]
         results = [_fake_prob_from_label_scores(item) for item in raw]
@@ -951,7 +1034,8 @@ def _ai_generated_prob_from_labels(items: Any) -> float | None:
             or "artificial" in label or "synthetic" in label or "generated" in label
         ):
             ai_score = score if ai_score is None else max(ai_score, score)
-        elif "human" in label or "real" in label or "authentic" in label or "genuine" in label:
+        elif "human" in label or label.startswith("hum") or "real" in label or "authentic" in label or "genuine" in label:
+            # Ateeqq's human class is literally labelled "hum" in its config.
             human_score = score if human_score is None else max(human_score, score)
     if ai_score is not None and human_score is not None and (ai_score + human_score) > 0:
         return _clamp01(ai_score / (ai_score + human_score))
@@ -1002,7 +1086,7 @@ def _image_pipeline_raw(model_id: str, images_bgr: Sequence[Any]) -> list[Any]:
         except Exception:
             return none_results
     with _IMAGE_MODEL_LOCK:
-        if model_id in _IMAGE_FAILED_MODELS:
+        if _model_in_failure_cooldown(_IMAGE_FAILED_MODELS, model_id):
             return none_results
         classifier = _IMAGE_PIPELINES.get(model_id)
         if classifier is None:
@@ -1011,14 +1095,15 @@ def _image_pipeline_raw(model_id: str, images_bgr: Sequence[Any]) -> list[Any]:
                 _IMAGE_PIPELINES[model_id] = classifier
             except Exception as exc:
                 logger.warning("Could not load image model %s: %s", model_id, exc)
-                _IMAGE_FAILED_MODELS.add(model_id)
+                _mark_model_failed(_IMAGE_FAILED_MODELS, model_id)
                 return none_results
         try:
             raw = classifier(images)
         except Exception as exc:
             logger.warning("Image model %s inference failed: %s", model_id, exc)
-            _IMAGE_FAILED_MODELS.add(model_id)
+            _mark_model_failed(_IMAGE_FAILED_MODELS, model_id)
             return none_results
+        raw = _relabel_outputs_from_id2label(raw, _classifier_id2label(classifier))
     if isinstance(raw, dict):
         raw = [raw]
     if not isinstance(raw, list):
@@ -1051,12 +1136,112 @@ def _ai_image_probabilities(images_bgr: Sequence[Any]) -> list[float | None]:
     return [_ai_generated_prob_from_labels(item) if item is not None else None for item in raw]
 
 
-def _ensemble_verdict(score: float) -> str:
-    if score >= _ENSEMBLE_DEEPFAKE_THRESHOLD:
-        return "DEEPFAKE_DETECTED"
-    if score >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
-        return "SUSPICIOUS_MANIPULATION"
-    return "AUTHENTIC"
+def _is_verified_account(page_metadata: dict[str, Any] | None) -> bool:
+    return isinstance(page_metadata, dict) and bool(page_metadata.get("is_verified_account"))
+
+
+def _siglip2_fake_probability(siglip_scores: dict[str, float] | None) -> float | None:
+    """Combined SigLIP2 fake probability (deepfake + AI-generated classes)."""
+    if not isinstance(siglip_scores, dict):
+        return None
+    deepfake = siglip_scores.get("deepfake")
+    ai_generated = siglip_scores.get("ai_generated")
+    if deepfake is None and ai_generated is None:
+        return None
+    return _clamp01(float(deepfake or 0.0) + float(ai_generated or 0.0))
+
+
+def _has_deepfake_consensus(
+    face_swap_fake: float | None,
+    siglip2_fake: float | None,
+    fft_score: float | None,
+    *,
+    is_verified_account: bool,
+) -> bool:
+    if is_verified_account:
+        return (
+            face_swap_fake is not None
+            and siglip2_fake is not None
+            and float(face_swap_fake) >= _VERIFIED_WVOLF_MIN
+            and float(siglip2_fake) >= _VERIFIED_SIGLIP2_MIN
+        )
+    both_visual_models = (
+        face_swap_fake is not None
+        and siglip2_fake is not None
+        and float(face_swap_fake) >= _CONSENSUS_WVOLF_MIN
+        and float(siglip2_fake) >= _CONSENSUS_SIGLIP2_MIN
+    )
+    visual_plus_fft = (
+        fft_score is not None
+        and float(fft_score) >= _CONSENSUS_FFT_MIN
+        and (
+            (face_swap_fake is not None and float(face_swap_fake) >= _CONSENSUS_STRONG_VISUAL_MIN)
+            or (siglip2_fake is not None and float(siglip2_fake) >= _CONSENSUS_STRONG_VISUAL_MIN)
+        )
+    )
+    return both_visual_models or visual_plus_fft
+
+
+def _ensemble_verdict_with_note(
+    score: float,
+    *,
+    face_swap_fake: float | None = None,
+    siglip2_fake: float | None = None,
+    fft_score: float | None = None,
+    page_metadata: dict[str, Any] | None = None,
+) -> tuple[str, str | None]:
+    """Score thresholds plus the two-family consensus guardrail.
+
+    Callers that pass no per-model signals keep the legacy score-only
+    behaviour (backwards compatible with score_image_ensemble callers and
+    the boundary unit tests). With signals, a high fused score without
+    corroboration caps at SUSPICIOUS_MANIPULATION and never arms a
+    checkpoint (only DEEPFAKE_DETECTED does, via build_deepfake_trigger).
+    """
+    score = _clamp01(score)
+    has_signals = any(v is not None for v in (face_swap_fake, siglip2_fake, fft_score))
+    if not has_signals:
+        if score >= _ENSEMBLE_DEEPFAKE_THRESHOLD:
+            return "DEEPFAKE_DETECTED", None
+        if score >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+            return "SUSPICIOUS_MANIPULATION", None
+        return "AUTHENTIC", None
+    if score < _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+        return "AUTHENTIC", None
+    if score < _ENSEMBLE_DEEPFAKE_THRESHOLD:
+        return "SUSPICIOUS_MANIPULATION", None
+    verified = _is_verified_account(page_metadata)
+    if _has_deepfake_consensus(face_swap_fake, siglip2_fake, fft_score, is_verified_account=verified):
+        return "DEEPFAKE_DETECTED", None
+    if verified:
+        note = (
+            "Verified account requires face-swap >= 0.78 and SigLIP2 >= 0.75; "
+            "checkpoint withheld."
+        )
+    else:
+        note = (
+            "High fused score without two-family consensus "
+            "(face-swap+SigLIP2, or strong visual+FFT); checkpoint withheld."
+        )
+    return "SUSPICIOUS_MANIPULATION", note
+
+
+def _ensemble_verdict(
+    score: float,
+    *,
+    face_swap_fake: float | None = None,
+    siglip2_fake: float | None = None,
+    fft_score: float | None = None,
+    page_metadata: dict[str, Any] | None = None,
+) -> str:
+    verdict, _note = _ensemble_verdict_with_note(
+        score,
+        face_swap_fake=face_swap_fake,
+        siglip2_fake=siglip2_fake,
+        fft_score=fft_score,
+        page_metadata=page_metadata,
+    )
+    return verdict
 
 
 def fuse_ensemble_frame(
@@ -1092,6 +1277,197 @@ def fuse_ensemble_frame(
     return _clamp01(sum(weight * value for weight, value in components) / total_weight)
 
 
+def _ffpp_model_path() -> Path:
+    configured = os.getenv("DEEPFAKE_FFPP_MODEL_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    from huggingface_hub import hf_hub_download
+
+    cache_dir = os.getenv("DEEPFAKE_MODEL_CACHE_DIR", "").strip() or None
+    return Path(hf_hub_download(FFPP_MODEL_ID, FFPP_MODEL_FILE, cache_dir=cache_dir))
+
+
+def _ffpp_enabled() -> bool:
+    raw = os.getenv("DEEPFAKE_FFPP_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", ""}
+
+
+def _get_ffpp_model() -> Any | None:
+    """Lazy-load EfficientNet-B0 FF++ C23 once on CPU (bounded-retry on failure)."""
+    global _FFPP_MODEL, _FFPP_MODEL_FAILED_AT
+    if _FFPP_MODEL is not None:
+        return _FFPP_MODEL
+    if _FFPP_MODEL_FAILED_AT is not None and (
+        time.monotonic() - _FFPP_MODEL_FAILED_AT < _model_failure_cooldown_sec()
+    ):
+        return None
+    with _FFPP_MODEL_LOCK:
+        if _FFPP_MODEL is not None:
+            return _FFPP_MODEL
+        if _FFPP_MODEL_FAILED_AT is not None and (
+            time.monotonic() - _FFPP_MODEL_FAILED_AT < _model_failure_cooldown_sec()
+        ):
+            return None
+        try:
+            import torch
+            from torchvision import models as tv_models
+
+            model_path = _ffpp_model_path()
+            model = tv_models.efficientnet_b0(weights=None)
+            in_features = model.classifier[1].in_features
+            model.classifier[1] = torch.nn.Linear(in_features, 2)
+            state = torch.load(str(model_path), map_location="cpu", weights_only=True)
+            if isinstance(state, dict) and any(str(k).startswith("module.") for k in state):
+                state = {str(k).removeprefix("module."): v for k, v in state.items()}
+            model.load_state_dict(state)
+            model.to("cpu")
+            model.eval()
+            _FFPP_MODEL = model
+            _FFPP_MODEL_FAILED_AT = None
+            logger.info("Loaded local FF++ face-swap model %s on CPU", FFPP_MODEL_ID)
+        except Exception as exc:
+            logger.warning("Could not load local FF++ model %s: %s", FFPP_MODEL_ID, exc)
+            _FFPP_MODEL_FAILED_AT = time.monotonic()
+            _FFPP_MODEL = None
+    return _FFPP_MODEL
+
+
+def _is_sharp_crop(crop: Any) -> bool:
+    """OpenCV Laplacian-variance blur gate for FF++ face crops."""
+    try:
+        import cv2
+
+        if crop is None or getattr(crop, "size", 0) == 0:
+            return False
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if getattr(crop, "ndim", 2) == 3 else crop
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var()) >= _FFPP_BLUR_VAR_MIN
+    except Exception:
+        return False
+
+
+def _ffpp_face_crop(frame_bgr: Any, box: tuple[int, int, int, int]) -> Any | None:
+    """Validate >=100px-wide face box, 15%-pad crop, reject blur (branch gate)."""
+    try:
+        _x, _y, w, _h = box
+    except Exception:
+        return None
+    if int(w) < _FFPP_MIN_FACE_WIDTH:
+        return None
+    try:
+        crop = _crop_face(frame_bgr, box)
+    except Exception:
+        return None
+    if crop is None or getattr(crop, "size", 0) == 0 or not _is_sharp_crop(crop):
+        return None
+    return crop
+
+
+def _ffpp_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
+    """Per-crop fake probability from local CPU EfficientNet-B0 FF++ C23."""
+    if not crops_bgr or not _ffpp_enabled():
+        return [None] * len(crops_bgr)
+    model = _get_ffpp_model()
+    if model is None:
+        return [None] * len(crops_bgr)
+    try:
+        import cv2
+        import numpy as np
+        import torch
+    except Exception as exc:
+        logger.warning("FF++ preprocessing deps unavailable: %s", exc)
+        return [None] * len(crops_bgr)
+    tensors = []
+    for crop in crops_bgr:
+        if crop is None or getattr(crop, "size", 0) == 0:
+            return [None] * len(crops_bgr)
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB) if getattr(crop, "ndim", 2) == 3 else cv2.cvtColor(crop, cv2.COLOR_GRAY2RGB)
+        if rgb.shape[0] != _FFPP_INPUT_SIZE or rgb.shape[1] != _FFPP_INPUT_SIZE:
+            rgb = cv2.resize(rgb, (_FFPP_INPUT_SIZE, _FFPP_INPUT_SIZE))
+        arr = np.ascontiguousarray(rgb, dtype=np.float32) / 255.0
+        tensors.append(np.transpose(arr, (2, 0, 1)))
+    try:
+        batch = torch.from_numpy(np.stack(tensors))
+        with _FFPP_MODEL_LOCK, torch.no_grad():
+            logits = model(batch)
+            probs = torch.softmax(logits, dim=1)[:, 1].detach().cpu().tolist()
+        return [_clamp01(float(v)) for v in probs]
+    except Exception as exc:
+        logger.warning("Local FF++ model inference failed: %s", exc)
+        return [None] * len(crops_bgr)
+
+
+def _local_landmarker_model_path() -> Path | None:
+    """Landmarker model path only when already present locally (no download)."""
+    configured = os.getenv("DEEPFAKE_FACELANDMARKER_MODEL_PATH", "").strip()
+    if configured:
+        path = Path(configured).expanduser()
+        return path if path.is_file() else None
+    cache_dir = Path(
+        os.getenv("DEEPFAKE_MODEL_CACHE_DIR", "").strip()
+        or str(Path(__file__).resolve().parent / "model_cache")
+    )
+    candidate = cache_dir / "face_landmarker.task"
+    return candidate if candidate.is_file() and candidate.stat().st_size > 100_000 else None
+
+
+def _new_frame_tracker() -> Any | None:
+    """Tracker for the browser-frame path without forcing a model download.
+
+    The yt-dlp windows path keeps the historic auto-download behaviour;
+    the frame path uses MediaPipe whenever the model is already cached,
+    and otherwise falls back to OpenCV detection for this process.
+    """
+    if _local_landmarker_model_path() is None or not _module_available("mediapipe"):
+        return None
+    try:
+        return _LipLandmarkTracker()
+    except Exception as exc:
+        logger.warning("MediaPipe frame tracker unavailable: %s", exc)
+        return None
+
+
+def _face_box_with_tracker(
+    frame_bgr: Any,
+    tracker: Any | None,
+    timestamp_sec: float,
+) -> tuple[tuple[int, int, int, int] | None, list[Any] | None]:
+    """MediaPipe landmark box first, then the OpenCV detector fallback."""
+    landmarks = None
+    if tracker is not None and getattr(tracker, "available", False):
+        landmarks = tracker.landmarks(frame_bgr, timestamp_sec)
+    if landmarks:
+        height_px, width_px = frame_bgr.shape[:2]
+        box = _landmark_bbox(landmarks, width_px, height_px)
+        if box is not None:
+            return box, landmarks
+    return _detect_face_box(frame_bgr), None
+
+
+def extract_panels(frame_bgr: Any, min_area_ratio: float = 0.12) -> list[dict[str, Any]]:
+    """Detect distinct rectangular sub-panels in split-screen/collage frames."""
+    import cv2
+    import numpy as np
+
+    h, w = frame_bgr.shape[:2]
+    frame_area = max(1, h * w)
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if frame_bgr.ndim == 3 else frame_bgr
+    edges = cv2.Canny(gray, 50, 150)
+    kernel = np.ones((5, 5), np.uint8)
+    edges = cv2.dilate(edges, kernel, iterations=1)
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    panels: list[dict[str, Any]] = []
+    for cnt in contours:
+        x, y, cw, ch = cv2.boundingRect(cnt)
+        area_ratio = (cw * ch) / frame_area
+        if min_area_ratio <= area_ratio <= 0.85:
+            crop = frame_bgr[y : y + ch, x : x + cw]
+            if crop.size > 0 and float(np.std(crop)) > 25.0:
+                panels.append({"box": (int(x), int(y), int(cw), int(ch)), "image": crop})
+    if not panels:
+        panels.append({"box": (0, 0, int(w), int(h)), "image": frame_bgr})
+    return panels
+
+
 def _median_or_none(values: Sequence[float]) -> float | None:
     clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
     if not clean:
@@ -1122,13 +1498,17 @@ def analyze_video_frames_base64(
     video_frames: Sequence[str],
     frame_timestamps_sec: Sequence[float] | None = None,
     capture_source: str | None = None,
+    page_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Analyze browser-captured JPEG frames in memory (zero yt-dlp/ffmpeg).
 
-    Ensemble: Wvolf ViT on face crops + SigLIP2 (real/deepfake/ai) +
-    FFT, fused per frame and aggregated by median. Verdict thresholds
-    0.50/0.78; SUSPICIOUS never arms a checkpoint (build_deepfake_trigger
-    only arms DEEPFAKE_DETECTED).
+    Ensemble: Wvolf ViT on MediaPipe-first face crops + SigLIP2
+    (real/deepfake/ai) + FFT, with the local FF++ model as an extra
+    face-swap family member, fused per frame and aggregated by median.
+    Verdict thresholds 0.50/0.78 plus the two-family consensus guardrail;
+    SUSPICIOUS never arms a checkpoint (build_deepfake_trigger only arms
+    DEEPFAKE_DETECTED). Frames decoded but no face found is an honest
+    COMPLETED/NO_FACE_DETECTED — never AUTHENTIC on missing evidence.
     """
     if not deepfake_enabled():
         return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0), capture_source=capture_source)
@@ -1162,6 +1542,12 @@ def analyze_video_frames_base64(
         if frame_bgr is None:
             logger.warning("Dropping browser frame %s: cv2 could not decode", index)
             continue
+        try:
+            if float(frame_bgr.mean()) < 2.0:
+                logger.warning("Dropping black browser frame %s", index)
+                continue
+        except Exception:
+            pass
         decoded_frames.append(frame_bgr)
         decoded_timestamps.append(timestamps[index] if index < len(timestamps) else 0.0)
 
@@ -1170,18 +1556,27 @@ def analyze_video_frames_base64(
 
     window: tuple[float, float] = (min(decoded_timestamps), max(decoded_timestamps))
     face_entries: list[dict[str, Any]] = []
-    for frame_bgr, ts in zip(decoded_frames, decoded_timestamps, strict=False):
-        box = _detect_face_box(frame_bgr)
-        if box is None:
-            continue
-        try:
-            crop = _crop_face(frame_bgr, box)
-        except Exception:
-            x, y, w, h = box
-            crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
-        if crop is None or getattr(crop, "size", 0) == 0:
-            continue
-        face_entries.append({"crop": crop, "timestamp": float(ts)})
+    tracker = _new_frame_tracker()
+    try:
+        for frame_bgr, ts in zip(decoded_frames, decoded_timestamps, strict=False):
+            box, _landmarks = _face_box_with_tracker(frame_bgr, tracker, float(ts))
+            if box is None:
+                continue
+            try:
+                crop = _crop_face(frame_bgr, box)
+            except Exception:
+                x, y, w, h = box
+                crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
+            if crop is None or getattr(crop, "size", 0) == 0:
+                continue
+            face_entries.append({
+                "crop": crop,
+                "timestamp": float(ts),
+                "ffpp_crop": _ffpp_face_crop(frame_bgr, box),
+            })
+    finally:
+        if tracker is not None:
+            tracker.close()
 
     if not face_entries:
         return _base_analysis(
@@ -1207,20 +1602,45 @@ def analyze_video_frames_base64(
         logger.warning("SigLIP2 scoring failed for browser frames: %s", exc)
         siglip_results = [None] * len(crops)
 
+    # FF++ only counts with enough sharp faces (branch gate); probs are
+    # index-aligned back onto face_entries so per-frame fusion can average
+    # FFPP into the face-swap family alongside Wvolf.
+    sharp_indexes = [i for i, e in enumerate(face_entries) if e.get("ffpp_crop") is not None]
+    ffpp_aligned: list[float | None] = [None] * len(face_entries)
+    if len(sharp_indexes) >= _FFPP_MIN_SHARP_FRAMES:
+        try:
+            sharp_probs = _ffpp_fake_probabilities([face_entries[i]["ffpp_crop"] for i in sharp_indexes])
+        except Exception as exc:
+            logger.warning("FF++ scoring failed for browser frames: %s", exc)
+            sharp_probs = [None] * len(sharp_indexes)
+        for pos, prob in zip(sharp_indexes, sharp_probs, strict=False):
+            ffpp_aligned[pos] = prob
     fused_scores: list[float] = []
     face_timestamps: list[float] = []
     wvolf_values: list[float] = []
+    ffpp_values: list[float] = []
+    siglip_fake_values: list[float] = []
     ai_values: list[float] = []
-    for entry, wvolf, siglip, fft in zip(face_entries, wvolf_probs, siglip_results, fft_scores, strict=False):
-        fused = fuse_ensemble_frame(wvolf, siglip, fft)
+    for idx, (entry, wvolf, siglip, fft) in enumerate(
+        zip(face_entries, wvolf_probs, siglip_results, fft_scores, strict=False)
+    ):
+        ffpp_prob = ffpp_aligned[idx] if idx < len(ffpp_aligned) else None
+        family_vals = [float(v) for v in (wvolf, ffpp_prob) if v is not None]
+        face_swap_prob = (sum(family_vals) / len(family_vals)) if family_vals else None
+        fused = fuse_ensemble_frame(face_swap_prob, siglip, fft)
         if fused is None:
             continue
         fused_scores.append(fused)
         face_timestamps.append(float(entry["timestamp"]))
         if wvolf is not None:
             wvolf_values.append(float(wvolf))
+        if ffpp_prob is not None:
+            ffpp_values.append(float(ffpp_prob))
         if siglip is not None:
             ai_values.append(float(siglip.get("ai_generated", 0.0)))
+            siglip_fake = _siglip2_fake_probability(siglip)
+            if siglip_fake is not None:
+                siglip_fake_values.append(float(siglip_fake))
     if not fused_scores:
         return _base_analysis(
             "FAILED", "UNKNOWN", window, frames=len(face_entries),
@@ -1228,29 +1648,55 @@ def analyze_video_frames_base64(
         )
     median_score = _median_or_none(fused_scores) or 0.0
     median_wvolf = _median_or_none(wvolf_values)
+    median_ffpp = _median_or_none(ffpp_values)
+    family_medians = [v for v in (median_wvolf, median_ffpp) if v is not None]
+    face_swap_family = _median_or_none(family_medians)
     median_ai = _median_or_none(ai_values)
+    median_siglip_fake = _median_or_none(siglip_fake_values)
     median_fft = _median_or_none(fft_scores)
     trigger_sec = _median_or_none(face_timestamps)
-    verdict = _ensemble_verdict(median_score)
+    verdict, guardrail_note = _ensemble_verdict_with_note(
+        median_score,
+        face_swap_fake=face_swap_family,
+        siglip2_fake=median_siglip_fake,
+        fft_score=median_fft,
+        page_metadata=page_metadata,
+    )
+    logger.info(
+        "Browser-frame deepfake: frames=%d faces=%d sharp_ffpp=%d wvolf=%s ffpp=%s "
+        "siglip_fake=%s fft=%s score=%s verdict=%s source=%s",
+        len(decoded_frames), len(face_entries), len(sharp_indexes),
+        median_wvolf, median_ffpp, median_siglip_fake, median_fft,
+        round(median_score, 4), verdict, capture_source,
+    )
     models_used: list[str] = []
     if wvolf_values:
         models_used.append(get_vit_models()[0])
+    if ffpp_values:
+        models_used.append(FFPP_MODEL_ID)
     if ai_values:
         secondary = get_secondary_model()
         if secondary:
             models_used.append(secondary)
     if fft_scores:
         models_used.append("FFT")
-    return _base_analysis(
+    result = _base_analysis(
         "COMPLETED", verdict, window,
         score=median_score, visual=median_wvolf, fft=median_fft,
         frames=len(fused_scores),
         windows_analyzed=[[round(window[0], 3), round(window[1], 3)]],
         trigger_sec=trigger_sec,
-        ai_generated=median_ai, face_swap=median_wvolf,
+        ai_generated=median_ai, face_swap=face_swap_family,
         models_used=models_used, capture_source=capture_source,
         face_detected=True,
     )
+    if median_ffpp is not None:
+        result["ffpp_score"] = round(_clamp01(float(median_ffpp)), 4)
+    result["sharp_face_frames"] = len(sharp_indexes)
+    if guardrail_note:
+        result["guardrail_note"] = guardrail_note
+        result["reason"] = f"{result['reason']} {guardrail_note}"
+    return result
 
 
 def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
@@ -1270,7 +1716,12 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
             "face_swap_score": None, "visual_vit_prob": None, "fft_artifact_score": None,
             "face_detected": False, "models_used": [],
         }
-    box = _detect_face_box(arr)
+    tracker = _new_frame_tracker()
+    try:
+        box, _landmarks = _face_box_with_tracker(arr, tracker, 0.0)
+    finally:
+        if tracker is not None:
+            tracker.close()
     face_detected = box is not None
     models_used: list[str] = []
     try:
@@ -1284,6 +1735,7 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
     face_swap: float | None = None
     visual_prob: float | None = None
     fft_score: float | None = None
+    ffpp_prob: float | None = None
     if face_detected:
         import cv2
 
@@ -1299,9 +1751,24 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
             logger.warning("Wvolf scoring failed for image: %s", exc)
             vit_probs = [None]
         visual_prob = next((p for p in vit_probs if p is not None), None)
-        if visual_prob is not None:
-            face_swap = _clamp01(0.85 * float(visual_prob) + 0.15 * float(fft_score))
-            models_used.append(get_vit_models()[0])
+        # FF++ joins the face-swap family when the single crop passes the
+        # sharpness gate (video paths additionally require >=3 sharp frames).
+        ffpp_crop = _ffpp_face_crop(arr, box) if box is not None else None
+        if ffpp_crop is not None:
+            try:
+                ffpp_probs = _ffpp_fake_probabilities([ffpp_crop])
+            except Exception as exc:
+                logger.warning("FF++ scoring failed for image: %s", exc)
+                ffpp_probs = [None]
+            ffpp_prob = next((p for p in ffpp_probs if p is not None), None)
+            if ffpp_prob is not None:
+                models_used.append(FFPP_MODEL_ID)
+        family_vals = [float(v) for v in (visual_prob, ffpp_prob) if v is not None]
+        family_prob = (sum(family_vals) / len(family_vals)) if family_vals else None
+        if family_prob is not None:
+            face_swap = _clamp01(0.85 * float(family_prob) + 0.15 * float(fft_score))
+            if visual_prob is not None:
+                models_used.append(get_vit_models()[0])
         else:
             face_swap = _clamp01(float(fft_score))
         models_used.append("FFT")
@@ -1311,9 +1778,13 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
             "deepfake_score": 0.0, "verdict": "UNKNOWN", "ai_generated_score": None,
             "face_swap_score": round(face_swap, 4) if face_swap is not None else None,
             "visual_vit_prob": round(float(visual_prob), 4) if visual_prob is not None else None,
+            "ffpp_score": round(float(ffpp_prob), 4) if ffpp_prob is not None else None,
             "fft_artifact_score": round(float(fft_score), 4) if fft_score is not None else None,
             "face_detected": face_detected, "models_used": models_used,
         }
+    # NOTE: the two-family consensus guardrail is a video-path rule. Still
+    # images keep max() fusion because Ateeqq (AI-generated) and face-swap
+    # are distinct fake types a single detector must be able to catch alone.
     score = max(float(v) for v in present)
     return {
         "deepfake_score": round(_clamp01(score), 4),
@@ -1321,6 +1792,7 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
         "ai_generated_score": round(float(ai_generated), 4) if ai_generated is not None else None,
         "face_swap_score": round(float(face_swap), 4) if face_swap is not None else None,
         "visual_vit_prob": round(float(visual_prob), 4) if visual_prob is not None else None,
+        "ffpp_score": round(float(ffpp_prob), 4) if ffpp_prob is not None else None,
         "fft_artifact_score": round(float(fft_score), 4) if fft_score is not None else None,
         "face_detected": face_detected,
         "models_used": models_used,
@@ -1405,7 +1877,7 @@ def _audio_fake_probabilities(samples: Any) -> tuple[float | None, float | None,
         logger.debug("transformers unavailable for audio scoring: %s", exc)
         return None, None, model_id
     with _AUDIO_MODEL_LOCK:
-        if model_id in _AUDIO_FAILED_MODELS:
+        if _model_in_failure_cooldown(_AUDIO_FAILED_MODELS, model_id):
             return None, None, model_id
         classifier = _AUDIO_PIPELINES.get(model_id)
         if classifier is None:
@@ -1414,14 +1886,15 @@ def _audio_fake_probabilities(samples: Any) -> tuple[float | None, float | None,
                 _AUDIO_PIPELINES[model_id] = classifier
             except Exception as exc:
                 logger.warning("Could not load audio model %s: %s", model_id, exc)
-                _AUDIO_FAILED_MODELS.add(model_id)
+                _mark_model_failed(_AUDIO_FAILED_MODELS, model_id)
                 return None, None, model_id
         try:
             raw = classifier({"raw": samples, "sampling_rate": _AUDIO_SAMPLE_RATE})
         except Exception as exc:
             logger.warning("Audio model %s inference failed: %s", model_id, exc)
-            _AUDIO_FAILED_MODELS.add(model_id)
+            _mark_model_failed(_AUDIO_FAILED_MODELS, model_id)
             return None, None, model_id
+        raw = _relabel_outputs_from_id2label(raw, _classifier_id2label(classifier))
     fake, real = _audio_probs_from_labels(raw)
     return fake, real, model_id
 
@@ -1529,7 +2002,7 @@ def _ensure_landmarker_model() -> Path | None:
         model_path.write_bytes(data)
         return model_path
     except Exception as exc:
-        logger.debug("FaceLandmarker model download failed: %s", exc)
+        logger.warning("FaceLandmarker model download failed: %s", exc)
         return None
 
 
@@ -2055,6 +2528,7 @@ def _analyze_windows(
     url: str,
     windows: Sequence[Sequence[float]],
     resolved_info: dict[str, Any] | None = None,
+    page_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run face/FFT/lip-sync forensics over one or more sampled windows."""
     windows = [list(window) for window in windows] or [choose_sampling_window()]
@@ -2193,6 +2667,25 @@ def _analyze_windows(
             visual_values = [float(v) for v in visual_probs if v is not None and math.isfinite(float(v))]
             visual_mean = sum(visual_values) / len(visual_values) if visual_values else None
             fft_mean = sum(all_fft) / len(all_fft) if all_fft else None
+            # FF++ extra family member over sharp crops (same gates as frames).
+            ffpp_mean: float | None = None
+            sharp_crops = [
+                c for c in all_crops
+                if getattr(c, "shape", (0, 0))[1] >= _FFPP_MIN_FACE_WIDTH and _is_sharp_crop(c)
+            ]
+            if len(sharp_crops) >= _FFPP_MIN_SHARP_FRAMES:
+                try:
+                    ffpp_values = [
+                        float(v) for v in _ffpp_fake_probabilities(sharp_crops)
+                        if v is not None and math.isfinite(float(v))
+                    ]
+                except Exception as exc:
+                    logger.warning("FF++ scoring failed for windows: %s", exc)
+                    ffpp_values = []
+                if ffpp_values:
+                    ffpp_mean = sum(ffpp_values) / len(ffpp_values)
+            family_values = [v for v in (visual_mean, ffpp_mean) if v is not None]
+            visual_family = (sum(family_values) / len(family_values)) if family_values else None
 
             # Pick the highest-risk window for the overlay trigger timestamp.
             best_window = fallback_window
@@ -2230,9 +2723,22 @@ def _analyze_windows(
                     corr = sum(valid_corrs) / len(valid_corrs)
 
             verdict, score = fuse_deepfake_scores(
-                visual_mean, fft_mean, corr, lip_status, len(all_crops)
+                visual_family, fft_mean, corr, lip_status, len(all_crops)
             )
-            return _base_analysis(
+            guardrail_note: str | None = None
+            if verdict == "DEEPFAKE_DETECTED" and _is_verified_account(page_metadata):
+                if visual_family is None or float(visual_family) < _VERIFIED_WVOLF_MIN:
+                    verdict = "SUSPICIOUS_MANIPULATION"
+                    guardrail_note = (
+                        "Verified account requires face-swap >= 0.78; checkpoint withheld."
+                    )
+            logger.info(
+                "Window deepfake: url=%s crops=%d sharp_ffpp=%d visual=%s ffpp=%s fft=%s "
+                "lip=%s score=%s verdict=%s",
+                url, len(all_crops), len(sharp_crops), visual_mean, ffpp_mean, fft_mean,
+                lip_status, round(score, 4) if score is not None else None, verdict,
+            )
+            result = _base_analysis(
                 "COMPLETED",
                 verdict,
                 best_window,
@@ -2246,6 +2752,13 @@ def _analyze_windows(
                 windows_analyzed=windows_analyzed,
                 trigger_sec=float(best_window[1]),
             )
+            if ffpp_mean is not None:
+                result["ffpp_score"] = round(_clamp01(float(ffpp_mean)), 4)
+                result["face_swap_score"] = round(_clamp01(float(visual_family)), 4)
+            if guardrail_note:
+                result["guardrail_note"] = guardrail_note
+                result["reason"] = f"{result['reason']} {guardrail_note}"
+            return result
     except Exception as exc:
         logger.warning("Deepfake forensics failed for %s windows %s: %s", url, windows, exc)
         return _base_analysis("FAILED", "UNKNOWN", fallback_window)
@@ -2255,6 +2768,7 @@ def analyze_video(
     url: str,
     triggers: Sequence[dict[str, Any]] | None = None,
     window_sec: float | None = None,
+    page_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run claim-guided multimodal forensics (single 4s window).
 
@@ -2262,10 +2776,14 @@ def analyze_video(
     errors): those degrade to FAILED/UNKNOWN signals.
     """
     window = choose_sampling_window(triggers, window_sec)
-    return _analyze_windows(url, [window])
+    return _analyze_windows(url, [window], page_metadata=page_metadata)
 
 
-def analyze_video_full(url: str, window_sec: float | None = None) -> dict[str, Any]:
+def analyze_video_full(
+    url: str,
+    window_sec: float | None = None,
+    page_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Standalone deepfake pipeline: sample several windows across the whole video.
 
     Unlike the claim-guided helper, this does not need a fact-check timeline;
@@ -2279,7 +2797,7 @@ def analyze_video_full(url: str, window_sec: float | None = None) -> dict[str, A
         "Deepfake full scan for %s: duration=%s windows=%s",
         url, duration, windows,
     )
-    return _analyze_windows(url, windows, resolved_info=info)
+    return _analyze_windows(url, windows, resolved_info=info, page_metadata=page_metadata)
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
@@ -2354,6 +2872,8 @@ def get_deepfake_runtime_status() -> dict[str, Any]:
             "enabled": False,
             "hf_token_configured": hf_token_configured,
             "missing_modules": [],
+            "landmarker_model_present": _local_landmarker_model_path() is not None,
+            "ffpp_enabled": _ffpp_enabled(),
         }
     missing: list[str] = []
     if not _module_available("cv2"):
@@ -2365,6 +2885,8 @@ def get_deepfake_runtime_status() -> dict[str, Any]:
             "enabled": True,
             "hf_token_configured": True,
             "missing_modules": missing,
+            "landmarker_model_present": _local_landmarker_model_path() is not None,
+            "ffpp_enabled": _ffpp_enabled(),
         }
     for module in ("torch", "transformers", "mediapipe"):
         if not _module_available(module):
@@ -2374,4 +2896,6 @@ def get_deepfake_runtime_status() -> dict[str, Any]:
         "enabled": True,
         "hf_token_configured": False,
         "missing_modules": missing,
+        "landmarker_model_present": _local_landmarker_model_path() is not None,
+        "ffpp_enabled": _ffpp_enabled(),
     }

@@ -2045,7 +2045,15 @@
       if (pending && typeof pending.catch === "function") {
         pending.catch(function () {});
       }
+      var pendingDeepfake = ext.runtime.sendMessage({
+        type: "DOOMFILTER_CANCEL_DEEPFAKE",
+        tabId: state.activeTab && state.activeTab.id
+      });
+      if (pendingDeepfake && typeof pendingDeepfake.catch === "function") {
+        pendingDeepfake.catch(function () {});
+      }
     } catch (error) { /* background may be asleep; local cancel still applies */ }
+    stopDeepfakePoll();
     state.streamStatusText = "";
     setBusy(false, null);
     setStatus("idle", "Scan cancelled.", "The scan was stopped. Click Scan This Video to try again.");
@@ -2438,6 +2446,12 @@
           var sy = Math.max(0, Math.round((Number(rect.top) || 0) * dpr));
           var sw = Math.max(1, Math.round((Number(rect.width) || 0) * dpr));
           var sh = Math.max(1, Math.round((Number(rect.height) || 0) * dpr));
+          // Clamp to the actual screenshot bounds: rect*DPR can overshoot
+          // when the browser captures at a different scale than CSS DPR.
+          sx = Math.min(sx, Math.max(0, img.width - 1));
+          sy = Math.min(sy, Math.max(0, img.height - 1));
+          sw = Math.max(1, Math.min(sw, img.width - sx));
+          sh = Math.max(1, Math.min(sh, img.height - sy));
           var canvas = document.createElement("canvas");
           var maxW = 480;
           var scale = Math.min(1, maxW / sw);
@@ -2488,37 +2502,140 @@
   }
 
   async function collectDeepfakeFrames(tab) {
-    var empty = { frames_base64: [], timestamps_sec: [], capture_source: null };
+    var empty = { frames_base64: [], timestamps_sec: [], capture_source: null, page_metadata: null, capture_error: null };
     if (!tab || typeof tab.id !== "number" || !ext.tabs || typeof ext.tabs.sendMessage !== "function") {
-      return empty;
+      return Object.assign({}, empty, { capture_error: "page messaging unavailable" });
     }
     var response = null;
+    var timedOut = false;
     try {
       var messagePromise = ext.tabs.sendMessage(tab.id, {
         type: "DOOMFILTER_CAPTURE_FRAMES",
-        count: 6,
-        intervalMs: 250,
-        maxWidth: 480,
-        quality: 0.82
+        count: 4,
+        intervalMs: 800,
+        maxWidth: 960,
+        quality: 0.85
       });
+      // Content capture budget is 2.4 s; race at 4 s so slow devices do not
+      // lose frames to an early timeout (the old 2.6 s race vs a 2.9 s
+      // content deadline silently fell through to the yt-dlp path).
       var timeoutPromise = new Promise(function (resolve) {
-        setTimeout(function () { resolve(null); }, 2600);
+        setTimeout(function () { timedOut = true; resolve(null); }, 4000);
       });
       response = await Promise.race([messagePromise, timeoutPromise]);
     } catch (error) {
-      return empty;
+      return Object.assign({}, empty, { capture_error: "no content script on this tab" });
     }
     if (response && response.ok && Array.isArray(response.frames_base64) && response.frames_base64.length) {
       return {
         frames_base64: response.frames_base64.slice(0, 8),
         timestamps_sec: Array.isArray(response.timestamps_sec) ? response.timestamps_sec.slice(0, 8) : [],
-        capture_source: "canvas"
+        capture_source: "canvas",
+        page_metadata: response.page_metadata || null,
+        capture_error: null
       };
     }
     if (response && response.tainted) {
-      return captureFramesViaTab(tab, response);
+      var tabFrames = await captureFramesViaTab(tab, response);
+      tabFrames.page_metadata = response.page_metadata || null;
+      tabFrames.capture_error = tabFrames.frames_base64.length ? null : "screenshot capture returned no frames";
+      return tabFrames;
     }
-    return empty;
+    return Object.assign({}, empty, {
+      page_metadata: (response && response.page_metadata) || null,
+      capture_error: timedOut
+        ? "capture timed out"
+        : String((response && response.error) || "no frames")
+    });
+  }
+
+  // Deepfake execution lives in the background worker so closing this popup
+  // does not abort the scan; the worker persists the result for reopen.
+  // Falls back to a direct popup fetch when the worker is unreachable.
+  async function requestDeepfakeViaBackground(tabId, payload) {
+    if (ext.runtime && typeof ext.runtime.sendMessage === "function") {
+      try {
+        var resp = await ext.runtime.sendMessage({
+          type: "DOOMFILTER_DEEPFAKE_SCAN",
+          tabId: tabId,
+          url: payload.url,
+          payload: payload,
+          apiKey: state.apiKeyValue || ""
+        });
+        if (resp && resp.ok && resp.data) {
+          return resp.data;
+        }
+        if (resp && resp.error) {
+          throw new RequestError(String(resp.error), resp.errorCode || "bad_response");
+        }
+        // No listener answered usefully: fall through to direct fetch.
+      } catch (error) {
+        if (error instanceof RequestError) {
+          throw error;
+        }
+        /* runtime unavailable (e.g. context invalidated): direct fetch below */
+      }
+    }
+    return requestJson(
+      "/analyze-deepfake",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      },
+      ANALYZE_TIMEOUT_MS
+    );
+  }
+
+  function stopDeepfakePoll() {
+    if (state.deepfakePollTimer) {
+      clearInterval(state.deepfakePollTimer);
+      state.deepfakePollTimer = null;
+    }
+  }
+
+  async function restoreDeepfakeState(tab) {
+    if (!tab || typeof tab.id !== "number" || state.busy) {
+      return;
+    }
+    if (!ext.runtime || typeof ext.runtime.sendMessage !== "function") {
+      return;
+    }
+    var resp = null;
+    try {
+      resp = await ext.runtime.sendMessage({ type: "DOOMFILTER_GET_DEEPFAKE_STATE", tabId: tab.id });
+    } catch (error) {
+      return;
+    }
+    var saved = resp && resp.state;
+    if (!saved || saved.url !== canonicalizeScanUrl(tab.url) || state.busy) {
+      return;
+    }
+    if (saved.status === "running") {
+      setStatus("loading", "Detecting deepfake\u2026", "A deepfake scan is running in the background for this video\u2026");
+      stopDeepfakePoll();
+      state.deepfakePollTimer = setInterval(function () {
+        if (!state.activeTab || state.activeTab.id !== tab.id) {
+          stopDeepfakePoll();
+          return;
+        }
+        restoreDeepfakeState(tab).catch(function () {});
+      }, 2000);
+      return;
+    }
+    stopDeepfakePoll();
+    if (saved.status === "complete" && saved.data && saved.data.deepfake_analysis) {
+      var analysis = saved.data.deepfake_analysis;
+      state.lastDeepfakeAnalysis = analysis;
+      renderForensics(analysis);
+      setStatus(
+        "success",
+        "Deepfake check ready: " + String(analysis.verdict || "UNKNOWN").replace(/_/g, " "),
+        analysis.reason || "Background deepfake scan completed."
+      );
+    } else if (saved.status === "error" && saved.error) {
+      setStatus("error", "Deepfake scan failed", String(saved.error));
+    }
   }
 
   async function handleDeepfakeClick() {
@@ -2577,24 +2694,27 @@
       if (seq !== state.actionSeq) {
         return;
       }
+      if (!captured.frames_base64.length) {
+        // Explicit failure instead of a silent yt-dlp download (which 403s
+        // on YouTube and login-walls on X/Instagram).
+        throw new RequestError(
+          "No frames could be captured from the playing video (" +
+            (captured.capture_error || "unknown") +
+            "). Play the video, keep this tab visible, and try Detect Deepfake again.",
+          "no_frames"
+        );
+      }
       var deepfakePayload = {
         url: requestUrl,
         video_title: cleanVideoTitle(tab) || undefined
       };
-      if (captured.frames_base64.length) {
-        deepfakePayload.video_frames = captured.frames_base64.slice(0, 8);
-        deepfakePayload.frame_timestamps_sec = captured.timestamps_sec.slice(0, 8);
-        deepfakePayload.capture_source = captured.capture_source || undefined;
+      deepfakePayload.video_frames = captured.frames_base64.slice(0, 8);
+      deepfakePayload.frame_timestamps_sec = captured.timestamps_sec.slice(0, 8);
+      deepfakePayload.capture_source = captured.capture_source || undefined;
+      if (captured.page_metadata) {
+        deepfakePayload.page_metadata = captured.page_metadata;
       }
-      var data = await requestJson(
-        "/analyze-deepfake",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(deepfakePayload)
-        },
-        ANALYZE_TIMEOUT_MS
-      );
+      var data = await requestDeepfakeViaBackground(tabId, deepfakePayload);
       if (seq !== state.actionSeq) {
         return;
       }
@@ -2721,6 +2841,7 @@
     if (changed) {
       // Cancel any request that belonged to a previous tab/URL.
       state.actionSeq += 1;
+      stopDeepfakePoll();
       clearStatusTimers();
       if (state.abortController) {
         try {
@@ -2745,6 +2866,9 @@
     } else {
       syncControls();
     }
+    // Surface a background deepfake scan persisted for this tab (e.g. the
+    // popup was closed mid-scan and reopened).
+    restoreDeepfakeState(tab).catch(function () {});
   }
 
   function updateSettingInStorage(enabled) {

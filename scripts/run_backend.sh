@@ -14,6 +14,12 @@ BACKEND_DIR="$ROOT_DIR/backend"
 
 export PATH="/opt/homebrew/bin:$PATH"
 
+# Tee all server output to the canonical backend log so deepfake/analyze
+# requests are auditable after the fact (override: DOOMFILTER_BACKEND_LOG).
+LOG_FILE="${DOOMFILTER_BACKEND_LOG:-/tmp/doomfilter-backend.log}"
+echo "[run_backend] logging to $LOG_FILE"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
 if [ -x "$BACKEND_DIR/.venv/bin/python" ]; then
   PY="$BACKEND_DIR/.venv/bin/python"
 else

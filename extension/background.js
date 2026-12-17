@@ -33,7 +33,11 @@
       var v = parsed.searchParams.get("v");
       if (v) return v;
       var m = /\/(?:shorts|live|embed)\/([^/]+)/.exec(parsed.pathname || "");
-      return m ? m[1] : null;
+      if (m) return m[1];
+      var xm = /\/status(?:es)?\/([^/]+)/.exec(parsed.pathname || "");
+      if (xm) return xm[1];
+      var im = /^\/(?:reel|reels|p|tv)\/([^/]+)/.exec(parsed.pathname || "");
+      return im ? im[1] : null;
     } catch (error) {
       return null;
     }
@@ -318,8 +322,162 @@
     return state;
   }
 
+  // ---------------------------------------------------------------------------
+  // Standalone deepfake scan: owned by this worker (like the fact-check
+  // stream) so closing the popup cannot abort it. The result is persisted
+  // in session storage for the popup to render on reopen, and any overlay
+  // trigger is forwarded straight to the tab's content script.
+  // ---------------------------------------------------------------------------
+
+  var activeDeepfakes = new Map(); // tabId -> AbortController
+  var DEEPFAKE_TIMEOUT_MS = 15 * 60 * 1000;
+
+  function deepfakeKey(tabId) {
+    return "doomfilterDeepfake_" + tabId;
+  }
+
+  async function persistDeepfake(state, controller) {
+    if (controller && state && state.tabId && activeDeepfakes.get(state.tabId) !== controller) {
+      return;
+    }
+    var store = sessionStorage();
+    if (!store || !state) return;
+    try {
+      var record = {};
+      record[deepfakeKey(state.tabId)] = state;
+      await store.set(record);
+    } catch (error) {
+      /* storage is best-effort; the fetch continues regardless */
+    }
+  }
+
+  async function readDeepfakeState(tabId) {
+    var store = sessionStorage();
+    if (!store) return null;
+    try {
+      var key = deepfakeKey(tabId);
+      var defaults = {};
+      defaults[key] = null;
+      var stored = await store.get(defaults);
+      var state = stored && stored[key];
+      return state && state.tabId === tabId ? state : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  async function startDeepfakeScan(request) {
+    var tabId = request.tabId;
+    var url = String(request.url || (request.payload && request.payload.url) || "");
+    var payload = request.payload && typeof request.payload === "object" ? request.payload : { url: url };
+    if (activeDeepfakes.has(tabId)) {
+      try { activeDeepfakes.get(tabId).abort(); } catch (error) {}
+    }
+    var controller = new AbortController();
+    activeDeepfakes.set(tabId, controller);
+    var heartbeatTimer = null;
+    var timeoutTimer = null;
+    var state = {
+      tabId: tabId,
+      url: url,
+      status: "running",
+      data: null,
+      error: "",
+      startedAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    await persistDeepfake(state, controller);
+    try {
+      // MV3 keepalive: periodic storage writes reset the idle timer while
+      // the (non-streaming) fetch is outstanding. No stall abort here:
+      // deepfake responses legitimately have no bytes until completion.
+      heartbeatTimer = setInterval(function () {
+        if (activeDeepfakes.get(tabId) === controller) {
+          state.updatedAt = Date.now();
+          persistDeepfake(state, controller).catch(function () {});
+        }
+      }, 20000);
+      timeoutTimer = setTimeout(function () {
+        try { controller.abort(); } catch (error) {}
+      }, DEEPFAKE_TIMEOUT_MS);
+      var headers = { "Content-Type": "application/json" };
+      if (request.apiKey) headers["X-API-Key"] = request.apiKey;
+      var response = await fetch(BACKEND_URL + "/analyze-deepfake", {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+        cache: "no-store"
+      });
+      var data = null;
+      try { data = await response.json(); } catch (error) { data = null; }
+      if (!response.ok || !data || typeof data !== "object") {
+        var detail = data && data.detail ? String(data.detail) : "Backend returned HTTP " + response.status + ".";
+        throw new Error(detail);
+      }
+      state.status = "complete";
+      state.data = data;
+      state.updatedAt = Date.now();
+      await persistDeepfake(state, controller);
+      var triggers = Array.isArray(data.triggers) ? data.triggers : [];
+      if (triggers.length) {
+        notifyTab(tabId, {
+          type: "DOOMFILTER_APPEND_TRIGGERS",
+          triggers: triggers,
+          deepfake_analysis: data.deepfake_analysis || null,
+          videoId: videoIdFromUrl(url)
+        });
+      }
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        if (activeDeepfakes.get(tabId) !== controller) {
+          state.status = "superseded";
+          state.error = "";
+        } else {
+          state.status = "error";
+          state.error = "Deepfake scan cancelled.";
+        }
+      } else {
+        state.status = "error";
+        state.error = error && error.message ? String(error.message) : "Can't reach the DoomFilter backend.";
+      }
+      state.updatedAt = Date.now();
+    } finally {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      await persistDeepfake(state, controller);
+      if (activeDeepfakes.get(tabId) === controller) activeDeepfakes.delete(tabId);
+    }
+    return state;
+  }
+
   ext.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || typeof message !== "object") return false;
+    if (message.type === "DOOMFILTER_DEEPFAKE_SCAN") {
+      startDeepfakeScan(message).then(function (state) {
+        sendResponse({
+          ok: state.status === "complete",
+          data: state.data || null,
+          error: state.status === "complete" ? null : (state.error || "Deepfake scan failed."),
+          errorCode: state.status === "complete" ? null : "bad_response"
+        });
+      }, function (error) {
+        sendResponse({ ok: false, data: null, error: String((error && error.message) || error), errorCode: "bad_response" });
+      });
+      return true;
+    }
+    if (message.type === "DOOMFILTER_GET_DEEPFAKE_STATE") {
+      readDeepfakeState(message.tabId).then(function (state) {
+        sendResponse({ ok: true, state: state });
+      }, function () { sendResponse({ ok: true, state: null }); });
+      return true;
+    }
+    if (message.type === "DOOMFILTER_CANCEL_DEEPFAKE") {
+      var deepfakeController = activeDeepfakes.get(message.tabId);
+      if (deepfakeController) { try { deepfakeController.abort(); } catch (error) {} }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (message.type === "DOOMFILTER_START_SCAN") {
       startScan(message).then(function () {}, function () {});
       sendResponse({ ok: true });

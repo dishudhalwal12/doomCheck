@@ -249,6 +249,13 @@
         }
       }
 
+      if (host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am" || host.endsWith(".instagr.am")) {
+        var igMatch = path.match(/^\/(?:reel|reels|p|tv)\/([^/]+)/);
+        if (igMatch) {
+          return "ig:" + igMatch[1];
+        }
+      }
+
       return "url:" + host + path;
     } catch (error) {
       return "url:unknown";
@@ -1442,6 +1449,14 @@
         }
         var m = /\/(?:shorts|live|embed)\/([^/]+)/.exec(window.location.pathname || "");
         return m ? m[1] : null;
+      }
+      if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) {
+        var xm = /\/status(?:es)?\/([^/]+)/.exec(window.location.pathname || "");
+        return xm ? xm[1] : null;
+      }
+      if (host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am" || host.endsWith(".instagr.am")) {
+        var im = /^\/(?:reel|reels|p|tv)\/([^/]+)/.exec(window.location.pathname || "");
+        return im ? im[1] : null;
       }
     } catch (error) { /* ignore */ }
     return null;
@@ -2644,15 +2659,28 @@
   }
 
   function pickCaptureVideo() {
-    if (state.video && state.video.isConnected) {
-      return state.video;
-    }
+    // Largest *visible* (viewport-clipped) ready video wins — essential on
+    // virtualised X/IG feeds with several stacked <video> elements. The
+    // attached video keeps a small hysteresis nudge against layout shifts.
     var videos = document.querySelectorAll("video");
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
     var best = null;
     var bestArea = 0;
     videos.forEach(function (candidate) {
+      if (!candidate || candidate.readyState < 2) {
+        return;
+      }
       var rect = candidate.getBoundingClientRect();
-      var area = Math.max(0, rect.width) * Math.max(0, rect.height);
+      if (rect.width < 180 || rect.height < 180) {
+        return;
+      }
+      var visibleWidth = Math.max(0, Math.min(viewportWidth, rect.right) - Math.max(0, rect.left));
+      var visibleHeight = Math.max(0, Math.min(viewportHeight, rect.bottom) - Math.max(0, rect.top));
+      var area = visibleWidth * visibleHeight;
+      if (candidate === state.video) {
+        area *= 1.04;
+      }
       if (area > bestArea) {
         bestArea = area;
         best = candidate;
@@ -2661,16 +2689,47 @@
     return best;
   }
 
+  function extractPageAuthenticityMetadata() {
+    var host = String((window.location && window.location.hostname) || "").toLowerCase();
+    var platform = "other";
+    var isVerified = false;
+    var author = "";
+    try {
+      if (host.indexOf("youtube.com") !== -1 || host.indexOf("youtu.be") !== -1) {
+        platform = "youtube";
+        isVerified = Boolean(document.querySelector(
+          "ytd-badge-supported-renderer .badge-style-type-verified, ytd-badge-supported-renderer [aria-label*='Verified'], #channel-name [aria-label*='Verified']"
+        ));
+        var ytAuthor = document.querySelector("#owner #channel-name a, ytd-video-owner-renderer #channel-name a");
+        if (ytAuthor && ytAuthor.textContent) author = ytAuthor.textContent.trim().slice(0, 80);
+      } else if (host.indexOf("x.com") !== -1 || host.indexOf("twitter.com") !== -1) {
+        platform = "x";
+        isVerified = Boolean(document.querySelector("[data-testid='icon-verified']"));
+        var xAuthor = document.querySelector("[data-testid='User-Name'] span");
+        if (xAuthor && xAuthor.textContent) author = xAuthor.textContent.trim().slice(0, 80);
+      } else if (host.indexOf("instagram.com") !== -1 || host.indexOf("instagr.am") !== -1) {
+        platform = "instagram";
+        isVerified = Boolean(document.querySelector("svg[aria-label='Verified']"));
+      }
+    } catch (error) {
+      /* metadata is best-effort; never break capture */
+    }
+    return { platform: platform, is_verified_account: isVerified, author_name: author };
+  }
+
   async function captureVideoFrames(message) {
     var video = pickCaptureVideo();
     if (!video) {
       return { ok: false, error: "no-video" };
     }
-    var count = Math.max(1, Math.min(6, Number(message.count) || 6));
-    var intervalMs = Math.max(50, Number(message.intervalMs) || 250);
-    var maxWidth = Math.max(64, Number(message.maxWidth) || 480);
-    var quality = Math.max(0.1, Math.min(1, Number(message.quality) || 0.82));
-    var deadline = Date.now() + 2000;
+    // Locked capture budget (must stay inside the popup race timeout and
+    // the backend 500 KB/frame cap): 4 frames, 800 ms apart, <=960px long
+    // edge, q0.85 with step-down re-encode, 2.4 s total deadline.
+    var count = Math.max(1, Math.min(4, Number(message.count) || 4));
+    var intervalMs = 800;
+    var maxLongEdge = Math.max(480, Math.min(960, Number(message.maxWidth) || 960));
+    var quality = Math.max(0.5, Math.min(0.85, Number(message.quality) || 0.85));
+    var deadline = Date.now() + 2400;
     var paused = Boolean(video.paused || video.ended || !(video.duration > 0));
     var wanted = paused ? 1 : count;
     var frames = [];
@@ -2699,12 +2758,36 @@
         stallCount = 0;
       }
       lastTimestamp = stamp;
-      var scale = Math.min(1, maxWidth / Math.max(1, video.videoWidth));
+      var scale = Math.min(1, maxLongEdge / Math.max(1, video.videoWidth, video.videoHeight));
       canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
       canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      var dataUrl = null;
       try {
         context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        var dataUrl = canvas.toDataURL("image/jpeg", quality);
+        // Black/poster-frame rejection: sample mean luminance (also throws
+        // on a CORS-tainted canvas, sharing the taint fallback below).
+        var pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        var luminance = 0;
+        var samples = 0;
+        for (var p = 0; p < pixels.length; p += 64) {
+          luminance += pixels[p] * 0.299 + pixels[p + 1] * 0.587 + pixels[p + 2] * 0.114;
+          samples += 1;
+        }
+        if (samples > 0 && luminance / samples < 2) {
+          if (paused) break;
+          continue;
+        }
+        // Step quality down until the frame fits the backend 500 KB cap
+        // (approx decoded bytes from base64 length) instead of being
+        // silently dropped server-side.
+        var qualities = [quality, 0.7, 0.55];
+        for (var qi = 0; qi < qualities.length; qi++) {
+          dataUrl = canvas.toDataURL("image/jpeg", qualities[qi]);
+          var approxBytes = Math.floor(dataUrl.length * 0.75);
+          if (approxBytes <= 480000 || qi === qualities.length - 1) {
+            break;
+          }
+        }
       } catch (error) {
         var rect = video.getBoundingClientRect();
         return {
@@ -2713,17 +2796,27 @@
           video_rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
           device_pixel_ratio: window.devicePixelRatio || 1,
           paused: paused,
-          current_time: stamp
+          current_time: stamp,
+          page_metadata: extractPageAuthenticityMetadata()
         };
+      }
+      if (!dataUrl) {
+        continue;
       }
       var comma = dataUrl.indexOf(",");
       frames.push(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
       timestamps.push(stamp);
     }
     if (!frames.length) {
-      return { ok: false, error: "no-frames" };
+      return { ok: false, error: "no-frames", page_metadata: extractPageAuthenticityMetadata() };
     }
-    return { ok: true, frames_base64: frames, timestamps_sec: timestamps, capture_source: "canvas" };
+    return {
+      ok: true,
+      frames_base64: frames,
+      timestamps_sec: timestamps,
+      capture_source: "canvas",
+      page_metadata: extractPageAuthenticityMetadata()
+    };
   }
 
   function registerMessageListener() {

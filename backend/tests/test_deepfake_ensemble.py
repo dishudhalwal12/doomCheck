@@ -487,3 +487,188 @@ def test_extension_audit_fixes_v13():
             if "innerHTML" in line:
                 stripped = line.strip()
                 assert stripped.startswith("//") or stripped.startswith("*"), (rel, line)
+
+
+# ---------------------------------------------------------------------------
+# Unified pipeline: consensus guardrail, FF++ family, MediaPipe-first, labels
+# ---------------------------------------------------------------------------
+
+def test_ateeqq_hum_label_maps_to_human():
+    import deepfake_service as svc
+
+    # Ateeqq config labels its human class "hum" (not "human").
+    assert svc._ai_generated_prob_from_labels([
+        {"label": "ai", "score": 0.3}, {"label": "hum", "score": 0.7},
+    ]) == pytest.approx(0.3)
+
+
+def test_consensus_guardrail_and_verified_bar():
+    import deepfake_service as svc
+
+    # Two families agree -> DEEPFAKE.
+    verdict, note = svc._ensemble_verdict_with_note(
+        0.9, face_swap_fake=0.9, siglip2_fake=0.8, fft_score=0.1)
+    assert verdict == "DEEPFAKE_DETECTED" and note is None
+    # Strong visual + FFT corroboration -> DEEPFAKE.
+    verdict, _ = svc._ensemble_verdict_with_note(
+        0.9, face_swap_fake=0.9, siglip2_fake=None, fft_score=0.5)
+    assert verdict == "DEEPFAKE_DETECTED"
+    # High fused score, single family only -> capped, with explanation.
+    verdict, note = svc._ensemble_verdict_with_note(
+        0.9, face_swap_fake=0.95, siglip2_fake=0.2, fft_score=0.0)
+    assert verdict == "SUSPICIOUS_MANIPULATION" and note
+    # Verified accounts need BOTH stricter bars.
+    verified = {"is_verified_account": True, "platform": "x"}
+    verdict, _ = svc._ensemble_verdict_with_note(
+        0.9, face_swap_fake=0.9, siglip2_fake=0.8, fft_score=0.1, page_metadata=verified)
+    assert verdict == "DEEPFAKE_DETECTED"
+    verdict, note = svc._ensemble_verdict_with_note(
+        0.9, face_swap_fake=0.9, siglip2_fake=0.7, fft_score=0.5, page_metadata=verified)
+    assert verdict == "SUSPICIOUS_MANIPULATION" and "Verified" in note
+    # Score-only legacy behaviour is unchanged.
+    assert svc._ensemble_verdict(0.9) == "DEEPFAKE_DETECTED"
+    assert svc._ensemble_verdict(0.6) == "SUSPICIOUS_MANIPULATION"
+
+
+def test_frames_verified_metadata_withholds_checkpoint(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frames = [_jpeg_frame_b64(cv2, np) for _ in range(3)]
+    siglip = {"real": 0.26, "deepfake": 0.74, "ai_generated": 0.0}
+    _patch_frame_signals(monkeypatch, svc, vit=[0.95] * 3, siglip=[siglip] * 3, fft=0.9)
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    plain = svc.analyze_video_frames_base64(frames, [1.0, 2.0, 3.0], "canvas")
+    assert plain["verdict"] == "DEEPFAKE_DETECTED"
+    verified = svc.analyze_video_frames_base64(
+        frames, [1.0, 2.0, 3.0], "canvas",
+        page_metadata={"is_verified_account": True, "platform": "youtube"})
+    assert verified["verdict"] == "SUSPICIOUS_MANIPULATION"
+    assert verified.get("guardrail_note")
+    assert svc.build_deepfake_trigger(verified, 0) is None
+
+
+def test_ffpp_family_lifts_face_swap_when_sharp(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frames = [_jpeg_frame_b64(cv2, np) for _ in range(3)]
+    _patch_frame_signals(monkeypatch, svc, vit=[0.1] * 3, siglip=[None] * 3, fft=0.0)
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 150, 150))
+    monkeypatch.setattr(svc, "_is_sharp_crop", lambda crop: True)
+    monkeypatch.setattr(svc, "_ffpp_fake_probabilities", lambda crops: [0.95] * len(crops))
+    result = svc.analyze_video_frames_base64(frames, [1.0, 2.0, 3.0], "canvas")
+    assert result["ffpp_score"] == pytest.approx(0.95)
+    assert result["face_swap_score"] == pytest.approx((0.1 + 0.95) / 2)
+    assert svc.FFPP_MODEL_ID in result["models_used"]
+    assert result["sharp_face_frames"] == 3
+
+
+def test_ffpp_sharp_gate_rejects_small_and_blurry():
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.full((200, 200, 3), 128, dtype=np.uint8)
+    assert svc._ffpp_face_crop(frame, (10, 10, 50, 50)) is None  # <100px box
+    assert svc._ffpp_face_crop(frame, (10, 10, 150, 150)) is None  # blurry (flat)
+
+
+def test_frames_mediapipe_tracker_preferred_over_haar(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    class FakeTracker:
+        available = True
+
+        def landmarks(self, frame, ts):
+            pts = []
+            for i in range(300):
+                pts.append({"x": 0.1 + (i % 10) * 0.05, "y": 0.1 + (i % 7) * 0.07})
+            return pts
+
+        def close(self):
+            pass
+
+    _patch_frame_signals(monkeypatch, svc, vit=[0.2], siglip=[None], fft=0.1)
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: FakeTracker())
+    monkeypatch.setattr(svc, "_detect_face_box",
+                        lambda frame: (_ for _ in ()).throw(AssertionError("Haar ran despite landmarks")))
+    frame = _jpeg_frame_b64(cv2, np)
+    result = svc.analyze_video_frames_base64([frame], [0.0], "canvas")
+    assert result["status"] == "COMPLETED" and result["face_detected"] is True
+
+
+def test_model_failure_cooldown_allows_retry():
+    import time
+
+    import deepfake_service as svc
+
+    failed: dict[str, float] = {}
+    svc._mark_model_failed(failed, "m")
+    assert svc._model_in_failure_cooldown(failed, "m") is True
+    failed["m"] = time.monotonic() - 100_000
+    assert svc._model_in_failure_cooldown(failed, "m") is False
+    assert "m" not in failed
+
+
+def test_extract_panels_splits_collage():
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.zeros((300, 400, 3), dtype=np.uint8)
+    frame[20:280, 20:180] = 255
+    frame[20:280, 220:380] = 200
+    panels = svc.extract_panels(frame)
+    assert len(panels) >= 2
+
+
+def test_analyze_deepfake_endpoint_passes_page_metadata(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "0")
+    seen: dict = {}
+
+    def fake_frames(frames, timestamps, source=None, page_metadata=None):
+        seen["page_metadata"] = page_metadata
+        return {"status": "COMPLETED", "verdict": "AUTHENTIC", "deepfake_score": 0.1}
+
+    monkeypatch.setattr(main, "analyze_video_frames_base64", fake_frames)
+    client = TestClient(main.app)
+    tiny = base64.b64encode(b"\xff\xd8\xff\xe0tiny-jpeg").decode("ascii")
+    resp = client.post("/analyze-deepfake", json={
+        "url": VIDEO_URL, "video_frames": [tiny],
+        "page_metadata": {"is_verified_account": True, "platform": "x", "author_name": "Some Author"},
+    })
+    assert resp.status_code == 200
+    assert seen["page_metadata"] == {"is_verified_account": True, "platform": "x", "author_name": "Some Author"}
+
+
+def test_extension_deepfake_contract_v14():
+    popup = _read("extension/popup.js")
+    content = _read("extension/content.js")
+    background = _read("extension/background.js")
+
+    # Background-owned deepfake scan survives popup close.
+    assert "DOOMFILTER_DEEPFAKE_SCAN" in background
+    assert "DOOMFILTER_GET_DEEPFAKE_STATE" in background
+    assert "DOOMFILTER_CANCEL_DEEPFAKE" in background
+    assert '"/analyze-deepfake"' in background
+    assert "requestDeepfakeViaBackground" in popup
+    assert "restoreDeepfakeState" in popup
+
+    # Capture contract: 4 frames, 4 s race, page metadata, explicit no-frames.
+    assert "count: 4" in popup and "}, 4000);" in popup
+    assert "capture_error" in popup and "page_metadata" in popup
+    assert "extractPageAuthenticityMetadata" in content
+    assert "480000" in content
+    assert "luminance / samples < 2" in content
+    # X/IG SPA identity.
+    assert 'return "ig:"' in content
+    assert "status(?:es)?" in content
