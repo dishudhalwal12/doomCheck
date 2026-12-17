@@ -99,8 +99,19 @@ jobs:
   publish-package:
     name: Publish GHCR Docker package
     needs: verify
-    runs-on: ubuntu-latest
+    # Pin to 24.04: the baked-model image is ~8.6 GB, and newer runner
+    # images (Ubuntu 26.04 / Docker 29 + containerd overlayfs) can fail the
+    # build with "No space left on device" from double-layer storage.
+    runs-on: ubuntu-24.04
     steps:
+      - name: Free disk space (pre-build cleanup)
+        continue-on-error: true
+        run: |
+          df -h .
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          docker images -q | xargs -r docker rmi -f || true
+          df -h .
+
       - name: Checkout
         uses: actions/checkout@v7
 
@@ -125,6 +136,9 @@ jobs:
         with:
           context: backend
           file: backend/Dockerfile
+          # Push straight to the registry without loading the multi-GB image
+          # into the runner's local Docker daemon (avoids disk blowups).
+          load: false
           push: true
           tags: |
             ghcr.io/dishudhalwal12/doomcheck-backend:latest

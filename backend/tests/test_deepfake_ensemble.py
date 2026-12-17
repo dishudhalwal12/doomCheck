@@ -493,7 +493,7 @@ def test_extension_audit_fixes_v13():
 
     # Version bump, zero innerHTML outside comments.
     manifest = json.loads(_read("extension/manifest.json"))
-    assert manifest["version"] == "1.3.0"
+    assert manifest["version"] == "1.4.0"
     for rel in ("extension/popup.js", "extension/content.js", "extension/background.js"):
         for line in _read(rel).splitlines():
             if "innerHTML" in line:
