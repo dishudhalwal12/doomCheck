@@ -36,6 +36,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+try:  # Running from backend/ (tests, uvicorn main:app --app-dir backend)
+    from ytdlp_utils import apply_ytdlp_options
+except ImportError:  # Running as a package (uvicorn backend.main:app)
+    from .ytdlp_utils import apply_ytdlp_options  # type: ignore[no-redef]
+
 logger = logging.getLogger(__name__)
 
 # Wvolf first: empirically near-perfect on Hemg/deepfake-and-real-images
@@ -64,7 +69,26 @@ FFPP_MODEL_FILE = "efficientnet_b0_ffpp_c23.pth"
 _FFPP_INPUT_SIZE = 224
 _FFPP_MIN_FACE_WIDTH = 100
 _FFPP_BLUR_VAR_MIN = 60.0
-_FFPP_MIN_SHARP_FRAMES = 3
+# Two sharp crops are enough for FF++ consensus on short captures (PR #3);
+# per-frame gates stay >=100px wide and Laplacian variance >=60.
+_SHARP_FACE_MIN_FRAMES = 2
+_FFPP_MIN_SHARP_FRAMES = _SHARP_FACE_MIN_FRAMES
+# Pin every local model to the exact Hugging Face commit used by the
+# reference image (PR #3). Docker pre-downloads these snapshots at build
+# time (backend/scripts/prefetch_models.py) and runs offline, so local and
+# Docker runs load identical weights.
+MODEL_REVISIONS: dict[str, str] = {
+    DEFAULT_VIT_MODEL: "f7f34ca885b39dfa712057fa3cc34c9372003003",
+    DEFAULT_VIT_FALLBACK_MODEL: "3a99ae26f52c7ac7c3a53103b6cf3a8b617f7093",
+    DEFAULT_SECONDARY_MODEL: "4b0c6081b9c9d890cf0251d7a5e736adc10f2d49",
+    DEFAULT_AI_IMAGE_MODEL: "60e82406916921b823616bee33397baab38af3f0",
+    DEFAULT_AUDIO_MODEL: "de3cde5a29c449bb5268814e421b46bf6ebdcd72",
+    FFPP_MODEL_ID: "21aebf2d1c8a7ba85eb61734884c50c877c38ea3",
+}
+# RAIW source classifier (fail-soft third consensus family; see _raiw_*).
+RAIW_SOURCE_MODEL_ID = "wiltodelta/raiw-source-classify"
+_RAIW_HIT_PROB = 0.80
+_RAIW_DEEPFAKE_HITS = 2
 # RAIW (wiltodelta/raiw-source-classify) is intentionally NOT wired in yet:
 # its package is undeclared upstream, so it stays out until pinned in
 # requirements and verified on Apple Silicon (see plan).
@@ -108,6 +132,8 @@ _AUDIO_FAILED_MODELS: dict[str, float] = {}
 _FFPP_MODEL_LOCK = threading.Lock()
 _FFPP_MODEL: Any | None = None
 _FFPP_MODEL_FAILED_AT: float | None = None
+_RAIW_LOCK = threading.Lock()
+_RAIW_FAILED_AT: float | None = None
 _FACE_CASCADE: Any | None = None
 _FACE_CASCADE_TRIED = False
 _YUNET_DETECTORS: dict[str, Any] = {}
@@ -173,6 +199,13 @@ def get_detection_threshold() -> float:
 
 def get_lip_rms_threshold() -> float:
     return max(0.0, min(0.5, _env_float("DEEPFAKE_LIP_RMS_THRESHOLD", 0.02)))
+
+
+def model_revision(model_id: str | None) -> str | None:
+    """Pinned Hugging Face revision for a local model, or None for custom ids."""
+    if not model_id:
+        return None
+    return MODEL_REVISIONS.get(str(model_id).strip())
 
 
 def get_vit_models() -> list[str]:
@@ -923,7 +956,9 @@ def _local_vit_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | N
             classifier = _VIT_PIPELINES.get(model)
             if classifier is None:
                 try:
-                    classifier = hf_pipeline("image-classification", model=model, device=-1)
+                    classifier = hf_pipeline(
+                        "image-classification", model=model, revision=model_revision(model), device=-1
+                    )
                     _VIT_PIPELINES[model] = classifier
                 except Exception as exc:
                     logger.warning("Could not load ViT model %s: %s", model, exc)
@@ -1091,7 +1126,9 @@ def _image_pipeline_raw(model_id: str, images_bgr: Sequence[Any]) -> list[Any]:
         classifier = _IMAGE_PIPELINES.get(model_id)
         if classifier is None:
             try:
-                classifier = hf_pipeline("image-classification", model=model_id, device=-1)
+                classifier = hf_pipeline(
+                    "image-classification", model=model_id, revision=model_revision(model_id), device=-1
+                )
                 _IMAGE_PIPELINES[model_id] = classifier
             except Exception as exc:
                 logger.warning("Could not load image model %s: %s", model_id, exc)
@@ -1157,8 +1194,10 @@ def _has_deepfake_consensus(
     fft_score: float | None,
     *,
     is_verified_account: bool,
+    raiw_high: bool = False,
 ) -> bool:
     if is_verified_account:
+        # RAIW never satisfies the verified-account bar.
         return (
             face_swap_fake is not None
             and siglip2_fake is not None
@@ -1179,7 +1218,12 @@ def _has_deepfake_consensus(
             or (siglip2_fake is not None and float(siglip2_fake) >= _CONSENSUS_STRONG_VISUAL_MIN)
         )
     )
-    return both_visual_models or visual_plus_fft
+    raiw_plus_other = raiw_high and (
+        (face_swap_fake is not None and float(face_swap_fake) >= _CONSENSUS_WVOLF_MIN)
+        or (siglip2_fake is not None and float(siglip2_fake) >= _CONSENSUS_SIGLIP2_MIN)
+        or (fft_score is not None and float(fft_score) >= _CONSENSUS_FFT_MIN)
+    )
+    return both_visual_models or visual_plus_fft or raiw_plus_other
 
 
 def _ensemble_verdict_with_note(
@@ -1189,6 +1233,7 @@ def _ensemble_verdict_with_note(
     siglip2_fake: float | None = None,
     fft_score: float | None = None,
     page_metadata: dict[str, Any] | None = None,
+    raiw_high: bool = False,
 ) -> tuple[str, str | None]:
     """Score thresholds plus the two-family consensus guardrail.
 
@@ -1199,7 +1244,7 @@ def _ensemble_verdict_with_note(
     checkpoint (only DEEPFAKE_DETECTED does, via build_deepfake_trigger).
     """
     score = _clamp01(score)
-    has_signals = any(v is not None for v in (face_swap_fake, siglip2_fake, fft_score))
+    has_signals = raiw_high or any(v is not None for v in (face_swap_fake, siglip2_fake, fft_score))
     if not has_signals:
         if score >= _ENSEMBLE_DEEPFAKE_THRESHOLD:
             return "DEEPFAKE_DETECTED", None
@@ -1211,7 +1256,9 @@ def _ensemble_verdict_with_note(
     if score < _ENSEMBLE_DEEPFAKE_THRESHOLD:
         return "SUSPICIOUS_MANIPULATION", None
     verified = _is_verified_account(page_metadata)
-    if _has_deepfake_consensus(face_swap_fake, siglip2_fake, fft_score, is_verified_account=verified):
+    if _has_deepfake_consensus(
+        face_swap_fake, siglip2_fake, fft_score, is_verified_account=verified, raiw_high=raiw_high
+    ):
         return "DEEPFAKE_DETECTED", None
     if verified:
         note = (
@@ -1221,7 +1268,7 @@ def _ensemble_verdict_with_note(
     else:
         note = (
             "High fused score without two-family consensus "
-            "(face-swap+SigLIP2, or strong visual+FFT); checkpoint withheld."
+            "(face-swap+SigLIP2, strong visual+FFT, or raiw+other); checkpoint withheld."
         )
     return "SUSPICIOUS_MANIPULATION", note
 
@@ -1233,6 +1280,7 @@ def _ensemble_verdict(
     siglip2_fake: float | None = None,
     fft_score: float | None = None,
     page_metadata: dict[str, Any] | None = None,
+    raiw_high: bool = False,
 ) -> str:
     verdict, _note = _ensemble_verdict_with_note(
         score,
@@ -1240,6 +1288,7 @@ def _ensemble_verdict(
         siglip2_fake=siglip2_fake,
         fft_score=fft_score,
         page_metadata=page_metadata,
+        raiw_high=raiw_high,
     )
     return verdict
 
@@ -1284,7 +1333,14 @@ def _ffpp_model_path() -> Path:
     from huggingface_hub import hf_hub_download
 
     cache_dir = os.getenv("DEEPFAKE_MODEL_CACHE_DIR", "").strip() or None
-    return Path(hf_hub_download(FFPP_MODEL_ID, FFPP_MODEL_FILE, cache_dir=cache_dir))
+    return Path(
+        hf_hub_download(
+            FFPP_MODEL_ID,
+            FFPP_MODEL_FILE,
+            revision=model_revision(FFPP_MODEL_ID),
+            cache_dir=cache_dir,
+        )
+    )
 
 
 def _ffpp_enabled() -> bool:
@@ -1394,6 +1450,108 @@ def _ffpp_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
     except Exception as exc:
         logger.warning("Local FF++ model inference failed: %s", exc)
         return [None] * len(crops_bgr)
+
+
+def _raiw_enabled() -> bool:
+    """Fail-soft gate: sentinel env values disable RAIW entirely."""
+    for env_name in ("RAIW_SOURCE_CLASSIFY_WEIGHTS", "DEEPFAKE_RAIW_ENABLED"):
+        raw = os.getenv(env_name, "").strip().lower()
+        if raw in {"off", "false", "none", "0"}:
+            return False
+    return True
+
+
+def _raiw_weights_path() -> Path | None:
+    raw = os.getenv("RAIW_SOURCE_CLASSIFY_WEIGHTS", "").strip()
+    if not raw or raw.lower() in {"off", "false", "none", "0"}:
+        return None
+    path = Path(raw).expanduser()
+    return path / "multi-provider-source-v12.npz" if path.is_dir() else path
+
+
+def _bgr_to_pil_image(image_bgr: Any) -> Any:
+    """Convert an OpenCV BGR numpy image to an RGB ``PIL.Image``."""
+    import cv2
+    from PIL import Image
+
+    rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB) if getattr(image_bgr, "ndim", 2) == 3 else image_bgr
+    return Image.fromarray(rgb)
+
+
+def _raiw_classify_frames(frames_bgr: Sequence[Any]) -> list[dict[str, Any] | None]:
+    """Run raiw-source-classify on full frames; fail-soft to [None]*n.
+
+    Honors RAIW_SOURCE_CLASSIFY_WEIGHTS (baked Docker path or local cache),
+    the off/false/none/0 disable sentinel, and the shared 300s failure
+    cooldown — an uninstalled package (minimal CI) simply yields no signal.
+    """
+    global _RAIW_FAILED_AT
+    if not frames_bgr:
+        return []
+    none_results: list[dict[str, Any] | None] = [None] * len(frames_bgr)
+    if not _raiw_enabled():
+        return none_results
+    if _RAIW_FAILED_AT is not None and (
+        time.monotonic() - _RAIW_FAILED_AT < _model_failure_cooldown_sec()
+    ):
+        return none_results
+    try:
+        from raiw_source_classify import classify_source
+    except Exception as exc:
+        logger.warning("raiw-source-classify unavailable (fail-soft): %s", exc)
+        _RAIW_FAILED_AT = time.monotonic()
+        return none_results
+    weights_path = _raiw_weights_path()
+    results: list[dict[str, Any] | None] = []
+    failures = 0
+    with _RAIW_LOCK:
+        for frame in frames_bgr:
+            try:
+                result = classify_source(_bgr_to_pil_image(frame), weights_path=weights_path)
+                results.append({
+                    "label": str(getattr(result, "label", "unknown") or "unknown"),
+                    "synthetic_detected": bool(getattr(result, "synthetic_detected", False)),
+                    "synthetic_probability": _clamp01(
+                        float(getattr(result, "synthetic_probability", 0.0) or 0.0)
+                    ),
+                })
+            except Exception as exc:
+                failures += 1
+                logger.warning("raiw-source-classify inference failed (fail-soft): %s", exc)
+                results.append(None)
+    if failures and all(item is None for item in results):
+        _RAIW_FAILED_AT = time.monotonic()
+    return results
+
+
+def _summarize_raiw_results(
+    results: Sequence[dict[str, Any] | None],
+) -> tuple[float | None, int, str, bool]:
+    """Return (median_prob, hits, dominant_label, any_synthetic_detected)."""
+    probs: list[float] = []
+    labels: list[str] = []
+    hits = 0
+    synthetic_any = False
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        prob = _clamp01(float(item.get("synthetic_probability", 0.0) or 0.0))
+        probs.append(prob)
+        detected = bool(item.get("synthetic_detected", False))
+        synthetic_any = synthetic_any or detected
+        if detected or prob >= _RAIW_HIT_PROB:
+            hits += 1
+        label = str(item.get("label") or "unknown")
+        if label:
+            labels.append(label)
+    non_unknown = [label for label in labels if label.lower() != "unknown"]
+    if non_unknown:
+        label = max(set(non_unknown), key=non_unknown.count)
+    elif labels:
+        label = labels[0]
+    else:
+        label = "unknown"
+    return _median_or_none(probs), hits, label, synthetic_any
 
 
 def _local_landmarker_model_path() -> Path | None:
@@ -1585,6 +1743,10 @@ def analyze_video_frames_base64(
             capture_source=capture_source, face_detected=False,
         )
 
+    # RAIW scores the full frames (fail-soft third family; see _raiw_*).
+    raiw_results = _raiw_classify_frames(decoded_frames)
+    raiw_med, raiw_hits, _raiw_label, _raiw_synthetic = _summarize_raiw_results(raiw_results)
+    raiw_high = raiw_hits >= _RAIW_DEEPFAKE_HITS
     crops = [entry["crop"] for entry in face_entries]
     resized = [cv2.resize(crop, (TARGET_FACE_SIZE, TARGET_FACE_SIZE)) for crop in crops]
     fft_scores: list[float] = []
@@ -1607,7 +1769,7 @@ def analyze_video_frames_base64(
     # FFPP into the face-swap family alongside Wvolf.
     sharp_indexes = [i for i, e in enumerate(face_entries) if e.get("ffpp_crop") is not None]
     ffpp_aligned: list[float | None] = [None] * len(face_entries)
-    if len(sharp_indexes) >= _FFPP_MIN_SHARP_FRAMES:
+    if len(sharp_indexes) >= _SHARP_FACE_MIN_FRAMES:
         try:
             sharp_probs = _ffpp_fake_probabilities([face_entries[i]["ffpp_crop"] for i in sharp_indexes])
         except Exception as exc:
@@ -1651,7 +1813,9 @@ def analyze_video_frames_base64(
     median_ffpp = _median_or_none(ffpp_values)
     family_medians = [v for v in (median_wvolf, median_ffpp) if v is not None]
     face_swap_family = _median_or_none(family_medians)
-    median_ai = _median_or_none(ai_values)
+    siglip_ai_med = _median_or_none(ai_values)
+    ai_candidates = [v for v in (siglip_ai_med, raiw_med) if v is not None]
+    median_ai = max(ai_candidates) if ai_candidates else None
     median_siglip_fake = _median_or_none(siglip_fake_values)
     median_fft = _median_or_none(fft_scores)
     trigger_sec = _median_or_none(face_timestamps)
@@ -1661,12 +1825,13 @@ def analyze_video_frames_base64(
         siglip2_fake=median_siglip_fake,
         fft_score=median_fft,
         page_metadata=page_metadata,
+        raiw_high=raiw_high,
     )
     logger.info(
         "Browser-frame deepfake: frames=%d faces=%d sharp_ffpp=%d wvolf=%s ffpp=%s "
-        "siglip_fake=%s fft=%s score=%s verdict=%s source=%s",
+        "siglip_fake=%s fft=%s raiw=%s raiw_hits=%d score=%s verdict=%s source=%s",
         len(decoded_frames), len(face_entries), len(sharp_indexes),
-        median_wvolf, median_ffpp, median_siglip_fake, median_fft,
+        median_wvolf, median_ffpp, median_siglip_fake, median_fft, raiw_med, raiw_hits,
         round(median_score, 4), verdict, capture_source,
     )
     models_used: list[str] = []
@@ -1674,6 +1839,8 @@ def analyze_video_frames_base64(
         models_used.append(get_vit_models()[0])
     if ffpp_values:
         models_used.append(FFPP_MODEL_ID)
+    if any(item is not None for item in raiw_results):
+        models_used.append(RAIW_SOURCE_MODEL_ID)
     if ai_values:
         secondary = get_secondary_model()
         if secondary:
@@ -1692,6 +1859,9 @@ def analyze_video_frames_base64(
     )
     if median_ffpp is not None:
         result["ffpp_score"] = round(_clamp01(float(median_ffpp)), 4)
+    if raiw_med is not None:
+        result["raiw_score"] = round(_clamp01(float(raiw_med)), 4)
+        result["raiw_hits"] = int(raiw_hits)
     result["sharp_face_frames"] = len(sharp_indexes)
     if guardrail_note:
         result["guardrail_note"] = guardrail_note
@@ -1732,6 +1902,18 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
     ai_generated = ai_values[0] if ai_values else None
     if ai_generated is not None and get_ai_image_model():
         models_used.append(str(get_ai_image_model()))
+    # RAIW as a fail-soft second AI-family opinion on still images:
+    # overall AI score is the max of Ateeqq and RAIW (distinct detectors).
+    try:
+        raiw_items = _raiw_classify_frames([arr])
+    except Exception as exc:
+        logger.warning("RAIW image scoring failed (fail-soft): %s", exc)
+        raiw_items = [None]
+    raiw_item = raiw_items[0] if raiw_items else None
+    if isinstance(raiw_item, dict):
+        raiw_prob = _clamp01(float(raiw_item.get("synthetic_probability", 0.0) or 0.0))
+        ai_generated = raiw_prob if ai_generated is None else max(float(ai_generated), raiw_prob)
+        models_used.append(RAIW_SOURCE_MODEL_ID)
     face_swap: float | None = None
     visual_prob: float | None = None
     fft_score: float | None = None
@@ -1882,7 +2064,9 @@ def _audio_fake_probabilities(samples: Any) -> tuple[float | None, float | None,
         classifier = _AUDIO_PIPELINES.get(model_id)
         if classifier is None:
             try:
-                classifier = hf_pipeline("audio-classification", model=model_id, device=-1)
+                classifier = hf_pipeline(
+                    "audio-classification", model=model_id, revision=model_revision(model_id), device=-1
+                )
                 _AUDIO_PIPELINES[model_id] = classifier
             except Exception as exc:
                 logger.warning("Could not load audio model %s: %s", model_id, exc)
@@ -2149,17 +2333,23 @@ def _locate_downloaded_file(tmp_dir: str) -> Path | None:
     return files[0]
 
 
-def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
-    """Pick (combined, video_only, audio_only) direct URLs at <=480p."""
-    combined: tuple[str, int] | None = None
-    video_only: tuple[str, int] | None = None
-    audio_only: str | None = None
+def _direct_formats(
+    info: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Pick (combined, video_only, audio_only) format dicts at <=480p."""
+    combined: tuple[dict[str, Any], int] | None = None
+    video_only: tuple[dict[str, Any], int] | None = None
+    audio_only: dict[str, Any] | None = None
     formats = info.get("formats") if isinstance(info, dict) else None
     for fmt in formats or []:
         if not isinstance(fmt, dict):
             continue
         fmt_url = str(fmt.get("url") or "")
         if not fmt_url:
+            continue
+        protocol = str(fmt.get("protocol") or "")
+        # Storyboard / HLS manifests are not directly seekable media streams.
+        if protocol.startswith("m3u8") or fmt.get("ext") == "mhtml":
             continue
         vcodec = str(fmt.get("vcodec") or "none")
         acodec = str(fmt.get("acodec") or "none")
@@ -2169,17 +2359,51 @@ def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
             height = 0
         if vcodec != "none" and acodec != "none" and height <= 480:
             if combined is None or height > combined[1]:
-                combined = (fmt_url, height)
+                combined = (fmt, height)
         elif vcodec != "none" and acodec == "none" and height <= 480:
             if video_only is None or height > video_only[1]:
-                video_only = (fmt_url, height)
+                video_only = (fmt, height)
         elif acodec != "none" and vcodec == "none" and audio_only is None:
-            audio_only = fmt_url
+            audio_only = fmt
     return (
         combined[0] if combined else None,
         video_only[0] if video_only else None,
         audio_only,
     )
+
+
+def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
+    """Pick (combined, video_only, audio_only) direct URLs at <=480p."""
+    combined, video_only, audio_only = _direct_formats(info)
+    return (
+        str(combined.get("url")) if combined else None,
+        str(video_only.get("url")) if video_only else None,
+        str(audio_only.get("url")) if audio_only else None,
+    )
+
+
+def _ffmpeg_http_input_args(fmt: dict[str, Any] | None) -> list[str]:
+    """Pass yt-dlp's signed-URL HTTP headers to ffmpeg for reliable 200/206s."""
+    args: list[str] = []
+    headers = fmt.get("http_headers") if isinstance(fmt, dict) else None
+    if isinstance(headers, dict):
+        user_agent = headers.get("User-Agent") or headers.get("user-agent")
+        if user_agent:
+            args += ["-user_agent", str(user_agent)]
+        extra = [
+            f"{key}: {value}"
+            for key, value in headers.items()
+            if key and value and str(key).lower() != "user-agent"
+        ]
+        if extra:
+            args += ["-headers", "\r\n".join(extra) + "\r\n"]
+    args += [
+        "-rw_timeout", "15000000",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "2",
+    ]
+    return args
 
 
 def _build_ffmpeg_direct_commands(info: Any, window: Sequence[float], out_path: Path) -> list[list[str]]:
@@ -2189,25 +2413,34 @@ def _build_ffmpeg_direct_commands(info: Any, window: Sequence[float], out_path: 
         return []
     start, end = float(window[0]), float(window[1])
     duration = max(0.5, end - start)
-    combined, video_url, audio_url = _direct_format_urls(info)
-    base = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    combined_fmt, video_fmt, audio_fmt = _direct_formats(info)
+    base = [ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
     video_filter = ["-vf", "scale=640:-2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
     audio_codec = ["-c:a", "aac", "-b:a", "64k"]
     tail = ["-movflags", "+faststart", str(out_path)]
     commands: list[list[str]] = []
-    if combined:
-        commands.append(
-            base + ["-ss", f"{start:.3f}", "-i", combined, "-t", f"{duration:.3f}", *video_filter, *audio_codec, *tail]
-        )
-    if video_url and audio_url:
+    if combined_fmt:
         commands.append(
             base
-            + ["-ss", f"{start:.3f}", "-i", video_url, "-ss", f"{start:.3f}", "-i", audio_url, "-t", f"{duration:.3f}"]
-            + ["-map", "0:v:0", "-map", "1:a:0", *video_filter, *audio_codec, *tail]
+            + ["-ss", f"{start:.3f}", *_ffmpeg_http_input_args(combined_fmt), "-i", str(combined_fmt.get("url"))]
+            + ["-t", f"{duration:.3f}", *video_filter, *audio_codec, *tail]
         )
-    elif video_url:
+    if video_fmt and audio_fmt:
         commands.append(
-            base + ["-ss", f"{start:.3f}", "-i", video_url, "-t", f"{duration:.3f}", *video_filter, *tail]
+            base
+            + [
+                "-ss", f"{start:.3f}", *_ffmpeg_http_input_args(video_fmt),
+                "-i", str(video_fmt.get("url")),
+                "-ss", f"{start:.3f}", *_ffmpeg_http_input_args(audio_fmt),
+                "-i", str(audio_fmt.get("url")),
+            ]
+            + ["-t", f"{duration:.3f}", "-map", "0:v:0", "-map", "1:a:0", *video_filter, *audio_codec, *tail]
+        )
+    elif video_fmt:
+        commands.append(
+            base
+            + ["-ss", f"{start:.3f}", *_ffmpeg_http_input_args(video_fmt), "-i", str(video_fmt.get("url"))]
+            + ["-t", f"{duration:.3f}", *video_filter, *tail]
         )
     return commands
 
@@ -2226,11 +2459,7 @@ def _resolve_video_info(url: str) -> dict[str, Any] | None:
         "skip_download": True,
         "socket_timeout": 30,
     }
-    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_path:
-        cookie_file = Path(cookies_path).expanduser()
-        if cookie_file.is_file():
-            options["cookiefile"] = str(cookie_file)
+    apply_ytdlp_options(options, url)
     try:
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -2261,15 +2490,36 @@ def _download_clip_direct(
     if not isinstance(info, dict):
         return None
     out_path = Path(tmp_dir) / "direct.mp4"
-    for command in _build_ffmpeg_direct_commands(info, window, out_path):
-        try:
-            completed = subprocess.run(command, capture_output=True, timeout=45, check=False)
-        except Exception as exc:
-            logger.debug("Direct ffmpeg clip failed: %s", exc)
-            continue
-        if completed.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 10_000:
-            return out_path
-        logger.debug("Direct ffmpeg clip rc=%s; trying next command shape.", completed.returncode)
+    last_error = ""
+    for attempt in range(2):
+        if attempt:
+            # Re-resolve once in case the signed googlevideo URLs just expired
+            # or YouTube rotated them while the scan was running.
+            fresh = _resolve_video_info(url)
+            if not isinstance(fresh, dict) or fresh is info:
+                break
+            info = fresh
+        commands = _build_ffmpeg_direct_commands(info, window, out_path)
+        if not commands:
+            break
+        for command in commands:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                completed = subprocess.run(command, capture_output=True, timeout=60, check=False)
+            except Exception as exc:
+                last_error = str(exc)
+                logger.debug("Direct ffmpeg clip failed: %s", exc)
+                continue
+            if completed.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 10_000:
+                return out_path
+            stderr = completed.stderr.decode("utf-8", "ignore").strip()
+            last_error = f"rc={completed.returncode}: {stderr[-300:]}"
+            logger.debug("Direct ffmpeg clip failed (%s); trying next attempt.", last_error)
+    if last_error:
+        logger.debug("Direct clip extraction failed for %s: %s", url, last_error[-400:])
     return None
 
 
@@ -2282,7 +2532,7 @@ def _download_clip(
     """Download only the sampled window. Returns (path, clip_offset_sec).
 
     ``clip_offset_sec`` is 0.0 when ffmpeg extracted an exact clip, or the
-    window start when the ranged download itself is used as-is.
+    window start when the fallback download is used as-is.
     """
     direct = _download_clip_direct(url, window, tmp_dir, resolved_info)
     if direct is not None:
@@ -2292,8 +2542,17 @@ def _download_clip(
 
     start, end = float(window[0]), float(window[1])
     target_height = get_target_height()
+    # Direct ffmpeg extraction failed (usually an expired signed URL or a
+    # transient CDN block). Fall back to yt-dlp without download_ranges /
+    # force_keyframes_at_cuts: yt-dlp's range cutter shells out to ffmpeg in
+    # a way that can crash on Windows, and a full 720p multi-minute download
+    # is both slow and more likely to hit 403. Cap at a small stream instead.
+    fallback_height = max(144, min(target_height, 360))
     options: dict[str, Any] = {
-        "format": f"bv*[height<={target_height}]+ba/best[height<={target_height}]/worst",
+        "format": (
+            f"bv*[height<={fallback_height}][protocol^=http]+ba[protocol^=http]"
+            f"/best[height<={fallback_height}]/worst"
+        ),
         "merge_output_format": "mp4",
         "outtmpl": os.path.join(tmp_dir, "source.%(ext)s"),
         "noplaylist": True,
@@ -2301,29 +2560,19 @@ def _download_clip(
         "no_warnings": True,
         "noprogress": True,
         "retries": 2,
+        "fragment_retries": 2,
         "socket_timeout": 30,
         "restrictfilenames": True,
         "overwrites": True,
-        "download_ranges": lambda _info, _ydl: [{"start_time": start, "end_time": end}],
-        "force_keyframes_at_cuts": True,
     }
-    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_path:
-        cookie_file = Path(cookies_path).expanduser()
-        if not cookie_file.is_file():
-            raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.")
-        options["cookiefile"] = str(cookie_file)
-
     try:
-        with YoutubeDL(options) as ydl:
-            ydl.extract_info(url, download=True)
-    except Exception as exc:
-        logger.info("Ranged clip download failed (%s); falling back to full <=%dp download.", exc, target_height)
-        fallback_options = {
-            k: v for k, v in options.items() if k not in {"download_ranges", "force_keyframes_at_cuts"}
-        }
-        with YoutubeDL(fallback_options) as ydl:
-            ydl.extract_info(url, download=True)
+        apply_ytdlp_options(options, url, raise_on_missing_cookie_file=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.") from exc
+
+    logger.info("Direct clip download failed; falling back to full <=%dp yt-dlp download.", fallback_height)
+    with YoutubeDL(options) as ydl:
+        ydl.extract_info(url, download=True)
 
     source = _locate_downloaded_file(tmp_dir)
     if source is None:
@@ -2549,6 +2798,7 @@ def _analyze_windows(
         tmp_base.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="doomfilter_deepfake_", dir=str(tmp_base)) as tmp_dir:
             all_crops: list[Any] = []
+            all_frames: list[Any] = []
             all_fft: list[float] = []
             window_records: list[dict[str, Any]] = []
             successful_windows = 0
@@ -2579,6 +2829,8 @@ def _analyze_windows(
                 mar_times: list[float] = []
                 try:
                     for rel_time, frame in frames:
+                        if frame is not None and getattr(frame, "size", 0) > 0:
+                            all_frames.append(frame)
                         landmarks = tracker.landmarks(frame, rel_time) if tracker.available else None
                         crop = None
                         if landmarks:
@@ -2673,7 +2925,7 @@ def _analyze_windows(
                 c for c in all_crops
                 if getattr(c, "shape", (0, 0))[1] >= _FFPP_MIN_FACE_WIDTH and _is_sharp_crop(c)
             ]
-            if len(sharp_crops) >= _FFPP_MIN_SHARP_FRAMES:
+            if len(sharp_crops) >= _SHARP_FACE_MIN_FRAMES:
                 try:
                     ffpp_values = [
                         float(v) for v in _ffpp_fake_probabilities(sharp_crops)
@@ -2686,6 +2938,10 @@ def _analyze_windows(
                     ffpp_mean = sum(ffpp_values) / len(ffpp_values)
             family_values = [v for v in (visual_mean, ffpp_mean) if v is not None]
             visual_family = (sum(family_values) / len(family_values)) if family_values else None
+            # RAIW full-frame third family (fail-soft; absent when unavailable).
+            raiw_results = _raiw_classify_frames(all_frames)
+            raiw_med, raiw_hits, _raiw_label, _raiw_synthetic = _summarize_raiw_results(raiw_results)
+            raiw_high = raiw_hits >= _RAIW_DEEPFAKE_HITS
 
             # Pick the highest-risk window for the overlay trigger timestamp.
             best_window = fallback_window
@@ -2726,7 +2982,18 @@ def _analyze_windows(
                 visual_family, fft_mean, corr, lip_status, len(all_crops)
             )
             guardrail_note: str | None = None
-            if verdict == "DEEPFAKE_DETECTED" and _is_verified_account(page_metadata):
+            verified_account = _is_verified_account(page_metadata)
+            if (
+                verdict != "DEEPFAKE_DETECTED"
+                and not verified_account
+                and raiw_high
+                and score >= _ENSEMBLE_DEEPFAKE_THRESHOLD
+                and visual_family is not None
+                and float(visual_family) >= _CONSENSUS_WVOLF_MIN
+            ):
+                # RAIW corroborates the face-swap family (third-family rule).
+                verdict = "DEEPFAKE_DETECTED"
+            if verdict == "DEEPFAKE_DETECTED" and verified_account:
                 if visual_family is None or float(visual_family) < _VERIFIED_WVOLF_MIN:
                     verdict = "SUSPICIOUS_MANIPULATION"
                     guardrail_note = (
@@ -2755,6 +3022,10 @@ def _analyze_windows(
             if ffpp_mean is not None:
                 result["ffpp_score"] = round(_clamp01(float(ffpp_mean)), 4)
                 result["face_swap_score"] = round(_clamp01(float(visual_family)), 4)
+            if raiw_med is not None:
+                result["raiw_score"] = round(_clamp01(float(raiw_med)), 4)
+                result["raiw_hits"] = int(raiw_hits)
+                result["ai_generated_score"] = round(_clamp01(float(raiw_med)), 4)
             if guardrail_note:
                 result["guardrail_note"] = guardrail_note
                 result["reason"] = f"{result['reason']} {guardrail_note}"

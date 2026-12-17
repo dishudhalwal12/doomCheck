@@ -2536,7 +2536,17 @@
       };
     }
     if (response && response.tainted) {
-      var tabFrames = await captureFramesViaTab(tab, response);
+      // The screenshot fallback gets its own budget starting now (the 4 s
+      // canvas race above has already resolved): 6 s for captureVisibleTab
+      // round-trips, independent of the canvas deadline.
+      var tabFrames = await Promise.race([
+        captureFramesViaTab(tab, response),
+        new Promise(function (resolve) {
+          setTimeout(function () {
+            resolve({ frames_base64: [], timestamps_sec: [], capture_source: "tab_capture" });
+          }, 6000);
+        })
+      ]);
       tabFrames.page_metadata = response.page_metadata || null;
       tabFrames.capture_error = tabFrames.frames_base64.length ? null : "screenshot capture returned no frames";
       return tabFrames;

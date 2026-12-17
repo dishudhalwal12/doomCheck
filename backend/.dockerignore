@@ -10,3 +10,5 @@ model_cache/
 benchmark_results/
 eval_data/
 tests/
+tmp_downloads/
+.ruff_cache/

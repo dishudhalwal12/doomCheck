@@ -20,8 +20,14 @@ def _jpeg_frame_b64(cv2, np, value: int = 128) -> str:
     return base64.b64encode(encoded.tobytes()).decode("ascii")
 
 
+def _raiw_none(frames):
+    return [None] * len(frames)
+
+
 def _patch_frame_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, face=True):
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50) if face else None)
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: list(vit))
     monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", lambda crops: list(siglip))
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: fft)
@@ -237,6 +243,8 @@ def test_image_ensemble_uses_max_not_average(monkeypatch):
 
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50))
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.9])
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [0.1])
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.1)
@@ -256,6 +264,8 @@ def test_image_ensemble_no_face_ai_only_and_both_fail(monkeypatch):
 
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: None)
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.3])
     monkeypatch.setattr(svc, "_vit_fake_probabilities",
                         lambda crops: (_ for _ in ()).throw(AssertionError("ViT ran without face")))
@@ -277,6 +287,8 @@ def test_analyze_image_bytes_dual_breakdown(monkeypatch):
 
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50))
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.85])
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [0.2])
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.2)
@@ -672,3 +684,82 @@ def test_extension_deepfake_contract_v14():
     # X/IG SPA identity.
     assert 'return "ig:"' in content
     assert "status(?:es)?" in content
+    # Tainted-canvas screenshot fallback gets its own 6 s budget.
+    assert "}, 6000);" in popup
+
+
+# ---------------------------------------------------------------------------
+# PR #3 integration: pinned revisions, RAIW third family (fail-soft)
+# ---------------------------------------------------------------------------
+
+def test_model_revisions_cover_all_local_models():
+    import deepfake_service as svc
+
+    for model_id in (
+        svc.DEFAULT_VIT_MODEL,
+        svc.DEFAULT_VIT_FALLBACK_MODEL,
+        svc.DEFAULT_SECONDARY_MODEL,
+        svc.DEFAULT_AI_IMAGE_MODEL,
+        svc.DEFAULT_AUDIO_MODEL,
+        svc.FFPP_MODEL_ID,
+    ):
+        revision = svc.model_revision(model_id)
+        assert revision and len(revision) == 40, model_id
+        assert all(c in "0123456789abcdef" for c in revision), model_id
+    assert svc.model_revision("custom/local-model") is None
+    assert svc.model_revision(None) is None
+
+
+def test_raiw_third_family_consensus_rules():
+    import deepfake_service as svc
+
+    # RAIW corroborates a single other family -> DEEPFAKE.
+    verdict, _ = svc._ensemble_verdict_with_note(
+        0.85, face_swap_fake=0.75, siglip2_fake=None, fft_score=0.0, raiw_high=True)
+    assert verdict == "DEEPFAKE_DETECTED"
+    # RAIW alone never convicts.
+    verdict, note = svc._ensemble_verdict_with_note(
+        0.85, face_swap_fake=None, siglip2_fake=None, fft_score=None, raiw_high=True)
+    assert verdict == "SUSPICIOUS_MANIPULATION" and note
+    # RAIW cannot satisfy the verified-account bar.
+    verdict, _ = svc._ensemble_verdict_with_note(
+        0.9, face_swap_fake=0.9, siglip2_fake=0.7, fft_score=0.5,
+        page_metadata={"is_verified_account": True}, raiw_high=True)
+    assert verdict == "SUSPICIOUS_MANIPULATION"
+
+
+def test_raiw_frames_reporting_without_conviction(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frames = [_jpeg_frame_b64(cv2, np) for _ in range(3)]
+    _patch_frame_signals(monkeypatch, svc, vit=[0.2] * 3, siglip=[None] * 3, fft=0.1)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", lambda fs: [
+        {"label": "synthetic", "synthetic_detected": True, "synthetic_probability": 0.9}
+    ] * len(fs))
+    result = svc.analyze_video_frames_base64(frames, [0.0, 0.8, 1.6], "canvas")
+    # RAIW alone (low fused score) must not convict, but is reported.
+    assert result["verdict"] == "AUTHENTIC"
+    assert result["raiw_score"] == pytest.approx(0.9)
+    assert result["raiw_hits"] == 3
+    assert result["ai_generated_score"] == pytest.approx(0.9)
+    assert svc.RAIW_SOURCE_MODEL_ID in result["models_used"]
+
+
+def test_raiw_disabled_sentinel_and_missing_package_fail_soft(monkeypatch):
+    import sys
+
+    import deepfake_service as svc
+
+    frame = object()
+    monkeypatch.setattr(svc, "_RAIW_FAILED_AT", None)
+    monkeypatch.setenv("RAIW_SOURCE_CLASSIFY_WEIGHTS", "off")
+    assert svc._raiw_enabled() is False
+    assert svc._raiw_classify_frames([frame]) == [None]
+    monkeypatch.delenv("RAIW_SOURCE_CLASSIFY_WEIGHTS")
+    monkeypatch.setitem(sys.modules, "raiw_source_classify", None)
+    assert svc._raiw_enabled() is True
+    assert svc._raiw_classify_frames([frame]) == [None]
+    # Failure is recorded for cooldown, not fatal.
+    assert svc._RAIW_FAILED_AT is not None

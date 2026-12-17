@@ -34,6 +34,11 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from youtube_transcript_api import YouTubeTranscriptApi
 from yt_dlp import YoutubeDL
 
+try:  # Running from backend/ (tests, uvicorn main:app --app-dir backend)
+    from ytdlp_utils import apply_ytdlp_options
+except ImportError:  # Running as a package (uvicorn backend.main:app)
+    from .ytdlp_utils import apply_ytdlp_options  # type: ignore[no-redef]
+
 logger = logging.getLogger(__name__)
 
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -45,6 +50,12 @@ _YOUTUBE_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
 MAX_FALLBACK_SEGMENTS = 8000
+# Pin the default faster-whisper snapshot so the Docker image bakes and loads
+# the exact same model revision as local runs (PR #3).
+WHISPER_MODEL_REVISIONS = {
+    "base": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+    "Systran/faster-whisper-base": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+}
 
 
 class TranscriptError(RuntimeError):
@@ -627,7 +638,6 @@ def _fetch_ytdlp_subtitles(url: str) -> list[TranscriptSegment]:
             "writeautomaticsub": True,
             "subtitleslangs": ["en.*", "hi.*"],
             "subtitlesformat": "vtt/best",
-            "extractor_args": {"youtube": {"player_client": ["web_safari", "visionos"]}},
             "outtmpl": os.path.join(tmp_dir, "subs.%(ext)s"),
             "noplaylist": True,
             "quiet": True,
@@ -638,11 +648,7 @@ def _fetch_ytdlp_subtitles(url: str) -> list[TranscriptSegment]:
             "socket_timeout": 8,
             "restrictfilenames": True,
         }
-        cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-        if cookies_path:
-            cookie_file = Path(cookies_path).expanduser()
-            if cookie_file.is_file():
-                options["cookiefile"] = str(cookie_file)
+        apply_ytdlp_options(options, url)
         try:
             with YoutubeDL(options) as ydl:
                 ydl.extract_info(url, download=True)
@@ -1307,9 +1313,6 @@ def _download_audio(url: str, tmp_dir: str) -> str:
     options: dict[str, Any] = {
         # Prefer the smallest audio-only m4a/mp3 stream; fall back to any low-bitrate audio.
         "format": "worstaudio[ext=m4a]/worstaudio[ext=mp3]/worstaudio/bestaudio",
-        # Same clients as subtitle fetches: avoids SABR/PO-token 403s the
-        # default WEB client increasingly returns for audio downloads.
-        "extractor_args": {"youtube": {"player_client": ["web_safari", "visionos", "android"]}},
         "outtmpl": os.path.join(tmp_dir, "audio.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
@@ -1322,14 +1325,12 @@ def _download_audio(url: str, tmp_dir: str) -> str:
         "overwrites": True,
     }
 
-    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_path:
-        cookie_file = Path(cookies_path).expanduser()
-        if not cookie_file.is_file():
-            raise TranscriptUnavailableError(
-                "YTDLP_COOKIES_FILE points to a file that does not exist. Check backend/.env."
-            )
-        options["cookiefile"] = str(cookie_file)
+    try:
+        apply_ytdlp_options(options, url, raise_on_missing_cookie_file=True)
+    except FileNotFoundError as exc:
+        raise TranscriptUnavailableError(
+            "YTDLP_COOKIES_FILE points to a file that does not exist. Check backend/.env."
+        ) from exc
 
     try:
         with YoutubeDL(options) as ydl:
@@ -1340,8 +1341,9 @@ def _download_audio(url: str, tmp_dir: str) -> str:
         lowered = cleaned.lower()
         if any(term in lowered for term in ("login", "log in", "sign in", "cookies", "authentication", "private")):
             hint = (
-                "This post needs a logged-in session. Export browser cookies to a Netscape "
-                "cookie file and set YTDLP_COOKIES_FILE in backend/.env, or try a public video."
+                "This post needs a logged-in session. Set YTDLP_COOKIES_FROM_BROWSER=chrome "
+                "(or edge/firefox) or export browser cookies to a Netscape cookie file and set "
+                "YTDLP_COOKIES_FILE in backend/.env, then try again."
             )
         elif "unsupported url" in lowered:
             hint = "yt-dlp does not support that link."
@@ -1350,10 +1352,9 @@ def _download_audio(url: str, tmp_dir: str) -> str:
         elif "403" in lowered or "forbidden" in lowered:
             hint = (
                 "YouTube rejected the audio download (HTTP 403) — usually a "
-                "temporary IP flag or stale player session. Retry in a few "
-                "minutes, or export your signed-in Chrome cookies to a "
-                "cookies.txt file and set YTDLP_COOKIES_FILE in backend/.env, "
-                "then restart the server."
+                "bot check or stale player session. Set YTDLP_COOKIES_FROM_BROWSER=chrome "
+                "(or edge/firefox) or export signed-in cookies to a cookies.txt file and set "
+                "YTDLP_COOKIES_FILE in backend/.env, then restart the server."
             )
         elif "ffmpeg" in lowered:
             hint = "yt-dlp needs ffmpeg for this link. Install ffmpeg and try again."
@@ -1576,8 +1577,12 @@ def _get_whisper_model_locked() -> Any:
         ) from exc
 
     model_name = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+    revision = WHISPER_MODEL_REVISIONS.get(model_name)
     try:
-        _WHISPER_MODEL = WhisperModel(model_name, device="cpu", compute_type="int8")
+        whisper_kwargs: dict[str, Any] = {"device": "cpu", "compute_type": "int8"}
+        if revision:
+            whisper_kwargs["revision"] = revision
+        _WHISPER_MODEL = WhisperModel(model_name, **whisper_kwargs)
     except Exception as exc:
         cleaned = _clean_error(exc, 220)
         raise TranscriptUnavailableError(
