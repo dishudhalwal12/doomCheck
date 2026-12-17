@@ -1258,11 +1258,12 @@
       var scoreValue = rawScore === null || typeof rawScore === "undefined" ? NaN : Number(rawScore);
       var faceRisk = trigger.kind === "deepfake" || (Number.isFinite(scoreValue) && scoreValue >= 0.45);
       var faceText;
-      if (Number.isFinite(scoreValue)) {
-        var clampedScore = Math.max(0, Math.min(1, scoreValue));
-        faceText = "FACE INTEGRITY " + String(Math.round(clampedScore * 100)) + "% \u2022 " + (faceRisk ? "DEEPFAKE RISK" : "REAL");
+      if (faceRisk) {
+        faceText = "FAKE \u2014 DEEPFAKE DETECTED";
+      } else if (Number.isFinite(scoreValue)) {
+        faceText = "NOT FAKE \u2014 LIKELY REAL";
       } else {
-        faceText = faceRisk ? "FACE INTEGRITY \u2022 DEEPFAKE RISK" : "FACE INTEGRITY \u2022 \u2014";
+        faceText = "DEEPFAKE CHECK \u2014 UNKNOWN";
       }
       telemetry.appendChild(
         createEl("span", "doomfilter-telemetry-pill " + (faceRisk ? "doomfilter-telemetry-risk" : "doomfilter-telemetry-ok"), faceText)
@@ -2667,12 +2668,15 @@
       return { ok: false, error: "no-video" };
     }
     var count = Math.max(1, Math.min(6, Number(message.count) || 6));
-    var intervalMs = Math.max(50, Number(message.intervalMs) || 250);
-    var maxWidth = Math.max(64, Number(message.maxWidth) || 480);
-    var quality = Math.max(0.1, Math.min(1, Number(message.quality) || 0.82));
-    var deadline = Date.now() + 2000;
+    var intervalMs = Math.max(600, Number(message.intervalMs) || 650);
+    var maxWidth = Math.max(1280, Number(message.maxWidth) || 1280);
+    var maxHeight = Math.max(720, Number(message.maxHeight) || 720);
+    var quality = Math.max(0.92, Math.min(1, Number(message.quality) || 0.92));
+    // Keep four widely-spaced captures (~650ms apart) inside the popup's
+    // 2.6s capture timeout so moving faces yield diverse frames.
+    var deadline = Date.now() + 2300;
     var paused = Boolean(video.paused || video.ended || !(video.duration > 0));
-    var wanted = paused ? 1 : count;
+    var wanted = paused ? 1 : Math.min(count, 4);
     var frames = [];
     var timestamps = [];
     var lastTimestamp = null;
@@ -2699,7 +2703,7 @@
         stallCount = 0;
       }
       lastTimestamp = stamp;
-      var scale = Math.min(1, maxWidth / Math.max(1, video.videoWidth));
+      var scale = Math.min(1, maxWidth / Math.max(1, video.videoWidth), maxHeight / Math.max(1, video.videoHeight));
       canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
       canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
       try {
@@ -2713,7 +2717,8 @@
           video_rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
           device_pixel_ratio: window.devicePixelRatio || 1,
           paused: paused,
-          current_time: stamp
+          current_time: stamp,
+          page_metadata: extractPageAuthenticityMetadata()
         };
       }
       var comma = dataUrl.indexOf(",");
@@ -2723,7 +2728,39 @@
     if (!frames.length) {
       return { ok: false, error: "no-frames" };
     }
-    return { ok: true, frames_base64: frames, timestamps_sec: timestamps, capture_source: "canvas" };
+    return {
+      ok: true,
+      frames_base64: frames,
+      timestamps_sec: timestamps,
+      capture_source: "canvas",
+      page_metadata: extractPageAuthenticityMetadata(),
+    };
+  }
+
+  function extractPageAuthenticityMetadata() {
+    var host = (window.location && window.location.hostname || "").toLowerCase();
+    var platform = "other";
+    var isVerified = false;
+    var author = "";
+    if (host.indexOf("youtube.com") !== -1 || host.indexOf("youtu.be") !== -1) {
+      platform = "youtube";
+      isVerified = Boolean(
+        document.querySelector(
+          "ytd-badge-supported-renderer .badge-style-type-verified, ytd-badge-supported-renderer [aria-label*='Verified'], #channel-name [aria-label*='Verified']"
+        )
+      );
+      var ytAuthor = document.querySelector("#owner #channel-name a, ytd-video-owner-renderer #channel-name a");
+      if (ytAuthor && ytAuthor.textContent) author = ytAuthor.textContent.trim().slice(0, 80);
+    } else if (host.indexOf("x.com") !== -1 || host.indexOf("twitter.com") !== -1) {
+      platform = "x";
+      isVerified = Boolean(document.querySelector("[data-testid='icon-verified']"));
+      var xAuthor = document.querySelector("[data-testid='User-Name'] span");
+      if (xAuthor && xAuthor.textContent) author = xAuthor.textContent.trim().slice(0, 80);
+    } else if (host.indexOf("instagram.com") !== -1) {
+      platform = "instagram";
+      isVerified = Boolean(document.querySelector("svg[aria-label='Verified']"));
+    }
+    return { platform: platform, is_verified_account: isVerified, author_name: author };
   }
 
   function registerMessageListener() {

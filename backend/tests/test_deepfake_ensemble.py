@@ -6,6 +6,7 @@ import base64
 import json
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,6 +76,58 @@ def test_label_normalization_by_name():
         {"label": "spoof", "score": 0.8}, {"label": "bonafide", "score": 0.2},
     ])
     assert fake == pytest.approx(0.8) and real == pytest.approx(0.2)
+
+
+def test_two_model_consensus_and_verified_guardrail():
+    import deepfake_service as svc
+
+    # Two visual models agree -> checkpoint allowed.
+    assert svc._ensemble_verdict(
+        0.85, wvolf_fake=0.95, siglip2_fake=0.70, fft_score=0.0
+    ) == "DEEPFAKE_DETECTED"
+    # Wvolf alone is high while SigLIP2/FFT disagree -> never DEEPFAKE.
+    assert svc._ensemble_verdict(
+        0.90, wvolf_fake=1.0, siglip2_fake=0.10, fft_score=0.0
+    ) in {"AUTHENTIC", "SUSPICIOUS_MANIPULATION"}
+    # One strong visual model + FFT agreement is accepted as two signals.
+    assert svc._ensemble_verdict(
+        0.82, wvolf_fake=0.95, siglip2_fake=0.30, fft_score=0.40
+    ) == "DEEPFAKE_DETECTED"
+    # Verified accounts are not whitelisted, but require stronger corroboration.
+    verified = {"is_verified_account": True, "platform": "youtube"}
+    assert svc._ensemble_verdict(
+        0.90, wvolf_fake=0.90, siglip2_fake=0.70, fft_score=0.0, page_metadata=verified
+    ) == "SUSPICIOUS_MANIPULATION"
+    assert svc._ensemble_verdict(
+        0.90, wvolf_fake=0.80, siglip2_fake=0.76, fft_score=0.0, page_metadata=verified
+    ) == "DEEPFAKE_DETECTED"
+
+
+def test_face_crop_224_and_dynamic_id2label_mapping():
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    assert svc.TARGET_FACE_SIZE == 224
+    frame = np.zeros((400, 400, 3), dtype=np.uint8)
+    frame[:, :, 0] = 255  # OpenCV BGR blue
+    crop = svc._crop_face(frame, (100, 100, 80, 80))
+    assert crop.shape[:2] == (224, 224)
+    pil_rgb = svc._bgr_to_pil_image(crop)
+    assert pil_rgb.getpixel((0, 0)) == (0, 0, 255)
+
+    classifier = SimpleNamespace(
+        model=SimpleNamespace(
+            config=SimpleNamespace(id2label={0: "Real", 1: "Deepfake"})
+        )
+    )
+    id2label = svc._classifier_id2label(classifier)
+    assert id2label == {"0": "Real", "1": "Deepfake"}
+    relabeled = svc._relabel_outputs_from_id2label(
+        [{"label": "LABEL_1", "score": 0.9}, {"label": "LABEL_0", "score": 0.1}],
+        id2label,
+    )
+    assert svc._fake_prob_from_label_scores(relabeled) == pytest.approx(0.9)
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +206,69 @@ def test_frames_no_face_undecodable_disabled_and_secondary_failure(monkeypatch):
     assert degraded["status"] == "COMPLETED" and degraded["verdict"] == "AUTHENTIC"
 
 
+def test_frames_isolated_wvolf_spike_does_not_arm_checkpoint(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frames = [_jpeg_frame_b64(cv2, np) for _ in range(3)]
+    low_fake = {"real": 0.9, "deepfake": 0.05, "ai_generated": 0.05}
+    _patch_frame_signals(
+        monkeypatch, svc, vit=[1.0, 1.0, 1.0], siglip=[low_fake] * 3, fft=0.0
+    )
+    result = svc.analyze_video_frames_base64(frames, [1.0, 2.0, 3.0], "canvas")
+    assert result["verdict"] != "DEEPFAKE_DETECTED"
+    assert result["verdict"] in {"AUTHENTIC", "SUSPICIOUS_MANIPULATION"}
+    assert svc.build_deepfake_trigger(result, 0) is None
+
+
+def test_frames_verified_account_raises_consensus_threshold(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frames = [_jpeg_frame_b64(cv2, np) for _ in range(3)]
+    siglip = {"real": 0.30, "deepfake": 0.65, "ai_generated": 0.05}
+    _patch_frame_signals(
+        monkeypatch, svc, vit=[0.98] * 3, siglip=[siglip] * 3, fft=0.5
+    )
+    monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.1] * len(images))
+    unverified = svc.analyze_video_frames_base64(frames, [1.0, 2.0, 3.0], "canvas")
+    assert unverified["verdict"] == "DEEPFAKE_DETECTED"
+    verified = svc.analyze_video_frames_base64(
+        frames, [1.0, 2.0, 3.0], "tab_capture",
+        page_metadata={"is_verified_account": True, "platform": "youtube"},
+    )
+    assert verified["verdict"] != "DEEPFAKE_DETECTED"
+    assert svc.build_deepfake_trigger(verified, 0) is None
+
+
+def test_analyze_windows_runs_siglip2_and_applies_metadata_guardrail(monkeypatch):
+    pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.zeros((200, 200, 3), dtype=np.uint8)
+    monkeypatch.setattr(svc, "_download_clip", lambda url, window, out, info: (Path("dummy.mp4"), 0.0))
+    monkeypatch.setattr(svc, "_extract_frames", lambda clip, offset, window, count: [(1.0, frame)])
+    monkeypatch.setattr(svc, "_LipLandmarkTracker", lambda: SimpleNamespace(available=False, close=lambda: None))
+    _patch_frame_signals(
+        monkeypatch, svc, vit=[0.98],
+        siglip=[{"real": 0.30, "deepfake": 0.65, "ai_generated": 0.05}], fft=0.5,
+    )
+    monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.1] * len(images))
+
+    unverified = svc._analyze_windows(VIDEO_URL, [[0.0, 4.0]])
+    assert unverified["verdict"] == "DEEPFAKE_DETECTED"
+    assert svc.DEFAULT_SECONDARY_MODEL in unverified["models_used"]
+    verified = svc._analyze_windows(
+        VIDEO_URL, [[0.0, 4.0]],
+        page_metadata={"is_verified_account": True, "platform": "youtube"},
+    )
+    assert verified["verdict"] != "DEEPFAKE_DETECTED"
+    assert svc.build_deepfake_trigger(verified, 0) is None
+
+
 # ---------------------------------------------------------------------------
 # /analyze-deepfake endpoint frame branch
 # ---------------------------------------------------------------------------
@@ -227,6 +343,28 @@ def test_analyze_deepfake_endpoint_without_frames_uses_legacy(monkeypatch):
     assert resp.json()["deepfake_analysis"]["deepfake_score"] == pytest.approx(0.2)
 
 
+def test_analyze_deepfake_endpoint_without_frames_passes_metadata(monkeypatch):
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ANALYZE_RATE_LIMIT_PER_MIN", "0")
+    seen: dict = {}
+
+    def fake_full(url, page_metadata=None):
+        seen["url"] = url
+        seen["metadata"] = page_metadata
+        return {"status": "COMPLETED", "verdict": "AUTHENTIC", "deepfake_score": 0.1}
+
+    monkeypatch.setattr(main, "analyze_deepfake_video_full", fake_full)
+    client = TestClient(main.app)
+    metadata = {"is_verified_account": True, "platform": "youtube", "author_name": "PMO India"}
+    resp = client.post(
+        "/analyze-deepfake", json={"url": VIDEO_URL, "page_metadata": metadata}
+    )
+    assert resp.status_code == 200
+    assert seen == {"url": VIDEO_URL, "metadata": metadata}
+
+
 # ---------------------------------------------------------------------------
 # Dual image detector (max fusion)
 # ---------------------------------------------------------------------------
@@ -245,9 +383,31 @@ def test_image_ensemble_uses_max_not_average(monkeypatch):
     assert result["ai_generated_score"] == pytest.approx(0.9)
     assert result["face_swap_score"] == pytest.approx(0.1)  # 0.85*0.1 + 0.15*0.1
     assert result["deepfake_score"] == pytest.approx(0.9)  # max(), not 0.5 average
-    assert result["verdict"] == "DEEPFAKE_DETECTED"
+    # Single Ateeqq spike without Wvolf/FFT corroboration is not a checkpoint.
+    assert result["verdict"] == "SUSPICIOUS_MANIPULATION"
     assert result["face_detected"] is True
     assert svc.DEFAULT_AI_IMAGE_MODEL in result["models_used"]
+
+    # Two independent signals agreeing does arm DEEPFAKE_DETECTED.
+    monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [0.95])
+    monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.5)
+    corroborated = svc.score_image_ensemble(image)
+    assert corroborated["verdict"] == "DEEPFAKE_DETECTED"
+
+
+def test_image_ensemble_isolated_wvolf_spike_is_not_deepfake(monkeypatch):
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50))
+    monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.05])
+    monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [1.0])
+    monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.0)
+    image = np.zeros((200, 200, 3), dtype=np.uint8)
+    result = svc.score_image_ensemble(image)
+    assert result["deepfake_score"] == pytest.approx(0.85)
+    assert result["verdict"] == "AUTHENTIC"
 
 
 def test_image_ensemble_no_face_ai_only_and_both_fail(monkeypatch):
@@ -487,3 +647,17 @@ def test_extension_audit_fixes_v13():
             if "innerHTML" in line:
                 stripped = line.strip()
                 assert stripped.startswith("//") or stripped.startswith("*"), (rel, line)
+
+
+def test_extract_panels_splits_collage_and_skips_flat_banner():
+    import deepfake_service as svc
+    import numpy as np
+
+    frame = np.zeros((240, 400, 3), dtype=np.uint8)
+    # Left textured panel
+    rng = np.random.default_rng(42)
+    frame[20:220, 15:185] = rng.integers(0, 255, (200, 170, 3), dtype=np.uint8)
+    # Right textured panel
+    frame[20:220, 215:385] = rng.integers(0, 255, (200, 170, 3), dtype=np.uint8)
+    panels = svc.extract_panels(frame, min_area_ratio=0.12)
+    assert len(panels) >= 2

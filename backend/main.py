@@ -580,6 +580,7 @@ class AnalyzeDeepfakeRequest(BaseModel):
     )
     frame_timestamps_sec: list[float] | None = Field(default=None, max_length=8)
     capture_source: str | None = Field(default=None, max_length=32)
+    page_metadata: dict[str, Any] | None = None
 
     @field_validator("capture_source", mode="before")
     @classmethod
@@ -635,16 +636,20 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
                 except (TypeError, ValueError):
                     ts_float = 0.0
                 valid_timestamps.append(ts_float if math.isfinite(ts_float) and ts_float >= 0 else 0.0)
+            extra_kwargs = {"page_metadata": payload.page_metadata} if payload.page_metadata is not None else {}
             if valid_frames:
                 analysis = analyze_video_frames_base64(
-                    valid_frames, valid_timestamps, payload.capture_source
+                    valid_frames, valid_timestamps, payload.capture_source, **extra_kwargs
                 )
             else:
                 # Frames were supplied but every one invalid: honest FAILED,
                 # no silent yt-dlp fallback (fallback is absent/empty only).
-                analysis = analyze_video_frames_base64([], [], payload.capture_source)
+                analysis = analyze_video_frames_base64([], [], payload.capture_source, **extra_kwargs)
         else:
-            analysis = analyze_deepfake_video_full(url)
+            if payload.page_metadata is not None:
+                analysis = analyze_deepfake_video_full(url, page_metadata=payload.page_metadata)
+            else:
+                analysis = analyze_deepfake_video_full(url)
     except Exception:
         logger.exception("Standalone deepfake scan failed for %s", url)
         analysis = {

@@ -465,7 +465,9 @@ def test_lip_sync_metrics():
 
 
 def test_fusion_windows_and_trigger_builder():
-    assert ds.fuse_deepfake_scores(0.9, 0.2, 0.8, "SYNCED", 8)[0] == "DEEPFAKE_DETECTED"
+    assert ds.fuse_deepfake_scores(0.95, 0.8, 0.8, "SYNCED", 8)[0] == "DEEPFAKE_DETECTED"
+    # A single visual model spike without FFT agreement must never arm a checkpoint.
+    assert ds.fuse_deepfake_scores(1.0, 0.0, None, "UNKNOWN", 8)[0] == "SUSPICIOUS_MANIPULATION"
     assert ds.fuse_deepfake_scores(0.1, 0.1, 0.8, "SYNCED", 8)[0] == "AUTHENTIC"
     assert ds.fuse_deepfake_scores(None, None, None, "UNKNOWN", 0) == ("NO_FACE_DETECTED", 0.0)
     assert ds.fuse_deepfake_scores(0.2, 0.1, None, "UNKNOWN", 8)[1] < 0.5

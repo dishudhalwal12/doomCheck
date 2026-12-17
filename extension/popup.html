@@ -45,7 +45,7 @@
         <span class="btn-progress" id="scanProgress" aria-hidden="true"></span>
         <span class="btn-label">Scan This Video</span>
       </button>
-      <button type="button" class="btn btn-primary" id="deepfakeBtn" title="Detect deepfake faces and lip-sync mismatch" disabled>
+      <button type="button" class="btn btn-primary" id="deepfakeBtn" title="Detect deepfake faces and AI-generated media" disabled>
         <span class="btn-progress" id="deepfakeProgress" aria-hidden="true"></span>
         <span class="btn-label">Detect Deepfake</span>
       </button>
@@ -67,18 +67,13 @@
       <div class="pipeline-log" id="pipelineLog" role="log" aria-live="polite"></div>
     </section>
 
-    <section class="forensics-panel" id="forensicsPanel" data-state="idle" aria-label="Deepfake forensics telemetry">
-      <div class="forensics-grid">
-        <div class="forensics-metric">
-          <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="faceDot" aria-hidden="true"></span>Face Integrity</span>
-          <span class="forensics-value" id="faceIntegrityValue" data-kind="unknown">—</span>
-        </div>
-        <div class="forensics-metric">
-          <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="lipDot" aria-hidden="true"></span>Lip-Sync</span>
-          <span class="forensics-value" id="lipSyncValue" data-kind="unknown">—</span>
-        </div>
+    <section class="forensics-panel" id="forensicsPanel" data-state="idle" data-risk="false" aria-label="Deepfake check result">
+      <div class="forensics-head">
+        <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="faceDot" aria-hidden="true"></span>Deepfake check</span>
+        <span class="forensics-state" id="forensicsState">NOT RUN</span>
       </div>
-      <span class="forensics-state" id="forensicsState">NOT RUN</span>
+      <div class="forensics-verdict" id="faceIntegrityValue" data-kind="unknown">NOT CHECKED</div>
+      <p class="forensics-reason" id="forensicsReason">Run Detect Deepfake to check if this video is fake or real.</p>
     </section>
 
     <section class="toggle-row" id="toggleRow" aria-label="Playback and voice settings">
