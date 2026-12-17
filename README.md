@@ -47,7 +47,7 @@ docker run -p 127.0.0.1:8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12
 - Two-phase analysis (patterns adapted from the `live-fact-checker` reference study, see `REFERENCE_AUDIT.md`): overlapping 90s transcript windows identify specifically anchored claims with separate assertion/counterevidence queries → 12–20s pacing filter (default 14s) → sequential verification queue with primary + counterevidence `ddgs` searches, claimed-vs-found verdict prompts, and adaptive rate-limit backoff.
 - Manifest V3 extension for Chrome and Firefox: popup URL detection, live status, auto-pausing overlay, clickable sources, speech synthesis, **Resume Video**, **Mute Voice**, and toggle persistence.
 - Two independent popup actions: green **Scan This Video** (`/analyze` or `/analyze/stream`, fact-check/web-search only) and matching green **Detect Deepfake** (`POST /analyze-deepfake`, deepfake forensics only, no LLM key needed).
-- Standalone deepfake detection samples up to 3 windows across the whole video (4s each), scores face crops with the Wvolf ViT classifier + FFT artifact score, checks MediaPipe lip-sync correlation when enough face frames are available, and late-fuses them into an honest verdict (`AUTHENTIC`, `SUSPICIOUS_MANIPULATION`, `DEEPFAKE_DETECTED`, or `NO_FACE_DETECTED`). Confident detections return a deepfake checkpoint that the overlay arms and displays with score/lip-sync badges. The popup shows a Forensics Telemetry Panel and verdict report for the deepfake run. (`GET /demo-timeline` remains a backend-only mock endpoint for API smoke tests; the extension has no demo overlay feature.)
+- **Detect Deepfake** (no LLM key needed) runs the local forensics pipeline in `backend/deepfake_service.py`: it samples up to 3 short windows spread across the whole video, finds faces, and checks them with a team of local models — an FF++ face-swap detector on sharp face crops plus the raiw classifier on every frame (an FFT grid-pattern score and an optional lip-sync check ride along as supporting signals) — then combines them into one honest verdict: `AUTHENTIC`, `SUSPICIOUS_MANIPULATION`, `DEEPFAKE_DETECTED`, or `NO_FACE_DETECTED`. A confident detection returns a deepfake checkpoint at the riskiest moment, which the overlay arms and displays with score/lip-sync badges; the popup shows a Forensics Telemetry Panel and verdict report. The same service also powers single-image checks (`POST /analyze-image`, right-click “Check Image for Deepfake”) and a standalone fake-voice check (`POST /analyze-audio`). Full plain-language walkthrough with every model explained: [How deepfake detection works](#how-deepfake-detection-works-plain-language). (`GET /demo-timeline` remains a backend-only mock endpoint for API smoke tests; the extension has no demo overlay feature.)
 
 ## System Architecture
 
@@ -55,17 +55,96 @@ docker run -p 127.0.0.1:8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12
 flowchart LR
   A[Browser Extension popup and on-video overlay] --> B[POST /analyze or /analyze/stream]
   A --> F[POST /analyze-deepfake]
+  A --> I[POST /analyze-image right-click menu]
+  A --> J[POST /analyze-audio clip picker]
   B --> C[Transcript layer Innertube timedtext or Whisper]
   B --> D[Fact-check 2-phase claims plus counterevidence search]
-  F --> E[Deepfake forensics multi-window ViT plus FFT plus lip-sync]
+  F --> E[Deepfake forensics FF++ plus raiw plus FFT, optional lip-sync]
+  I --> E
+  J --> K[Fake-voice audio model check]
   D --> A
   E --> A
+  K --> A
   A --> G[Auto-pause overlay stickers plus voice readout]
 ```
 
+## How deepfake detection works (plain language)
+
+Think of it like a small forensic team examining evidence. No single examiner decides alone: the two main specialists must produce strong, repeated evidence before the team calls something a deepfake, and if nobody could examine the material properly the team honestly reports `UNKNOWN` instead of guessing. Everything below runs **locally on CPU** — video and image scans make no cloud calls and need no LLM key (optional lower-level ViT helpers can use an `HF_TOKEN`, see the knobs at the end).
+
+### The video flow, step by step (`POST /analyze-deepfake`)
+
+1. **Pick the moments to inspect.** The backend probes the video’s length and picks up to 3 short windows (4 seconds each by default; `DEEPFAKE_SCAN_WINDOWS` / `DEEPFAKE_WINDOW_SEC`) spread evenly from start to end, so manipulation anywhere in the video gets a chance to be caught. (A single-window, claim-guided variant also exists in code — the 4s ending at the first fact-check trigger, or seconds 5–9 when there is none — but the popup’s **Detect Deepfake** button uses the spread-out full scan.)
+2. **Grab only those seconds.** Instead of downloading the whole video, ffmpeg extracts just the chosen windows directly from YouTube’s signed low-resolution (≤480p) streams, forwarding the headers YouTube requires. If a signed link has expired it resolves fresh URLs and retries once; the last resort is a small capped download (≤360p) instead of a full-quality file.
+3. **Find the faces.** A MediaPipe FaceLandmarker tracker first locates each face (and the mouth landmarks used for lip-sync). If that is unavailable, the backend falls back to OpenCV’s built-in Haar-cascade face detector — or to the stronger YuNet detector if you point `DEEPFAKE_YUNET_MODEL_PATH` at a model file.
+4. **Keep only examinable face photos.** A face crop is kept only if the face is at least ~100px wide and sharp enough (a blur check rejects smudges). Small or blurry faces are discarded — there is no point asking experts to judge them. What survives are the “sharp face frames”; the face-swap detector needs at least 2 of these before it can convict.
+5. **The model team scores everything** (who is who is in the table below):
+   - The **FF++ face-swap detector** scores every sharp face crop. The backend uses the *median* (middle) score across crops, so one weird frame cannot swing the result.
+   - The **raiw classifier** scores *every full frame* (not just faces) for AI-generation signs and returns three things: a probability, a yes/no “synthetic detected” flag, and a best guess at which generator/source family made the frame.
+   - The **FFT score** is plain maths, not AI: it measures the unnatural repeating grid patterns that GAN/diffusion upscaling often leaves inside a face.
+   - **Lip-sync (optional, off by default):** the tracker measures how open the mouth is over time. Only if `DEEPFAKE_LIP_SYNC_ENABLED=true` and there are enough samples does the backend compare that mouth movement against speech loudness — dubbed or cloned speech often drifts out of sync with the lips.
+6. **Combine into one verdict** (simple rules; the exact numbers live as named constants at the top of `backend/deepfake_service.py`):
+   - `DEEPFAKE_DETECTED` — the FF++ median is very high (≥ 0.78 across at least 2 sharp faces), **or** at least 2 frames are flagged AI-made by raiw (score ≥ 0.80 or its synthetic flag).
+   - `SUSPICIOUS_MANIPULATION` — the FF++ median is middling (roughly 0.55–0.77), or exactly 1 frame is flagged AI-made, or any frame is flagged synthetic.
+   - `AUTHENTIC` — none of the above.
+   - The single headline score shown in the popup is simply the higher of the FF++ median and the raiw median.
+7. **Point at the worst moment.** The backend finds the window containing the highest-risk frame and returns a deepfake checkpoint at the *end* of that window. The extension arms it like a fact-check checkpoint: the video pauses, a dark card with sticker and voice readout appears (“Deepfake Detected — treat this clip as fake”). A pure lip-sync mismatch (when lip-sync is enabled) instead raises a softer “Lip-Sync Mismatch” checkpoint on suspicious-or-worse clips.
+8. **If something could not be examined, say so.** No decodable frames at all → `NO_FACE_DETECTED`; download/decode failure → `FAILED`/`UNKNOWN`; switched off with `DEEPFAKE_ENABLED=false` → `SKIPPED`. A missing or broken model only blanks its own signal in the JSON (it becomes `null`) — the rest of the pipeline still runs. This fail-soft behaviour is deliberate: an honest “unknown” beats a confident guess.
+
+**Browser-frames variant:** if the extension sends captured video frames (`video_frames`) instead of just a URL, the same FF++/raiw/FFT team and the same verdict rules run on those frames — no download happens at all, and the checkpoint lands at the median face timestamp. If frames were sent but every one is invalid, the backend returns `FAILED` rather than silently falling back to downloading the video.
+
+### Single-image detection (`POST /analyze-image`)
+
+Right-clicking an image in the browser (“Check Image for Deepfake”) or calling the endpoint directly with an image URL/base64 runs **only the raiw classifier** on the full image — no face is required, so screenshots, AI scenes and product photos work too:
+
+- synthetic flag **and** probability ≥ 0.80 → `DEEPFAKE_DETECTED`
+- synthetic flag alone → `SUSPICIOUS_MANIPULATION`
+- otherwise → `AUTHENTIC`
+
+The response includes the `ai_generated_score`, raiw’s guessed source label (`raiw_label`) and `synthetic_detected` flag; `face_swap_score` stays `null` because no face-swap model runs on still images.
+
+### The model team
+
+| Model | Plain-language job | What it looks at | What it answers | Used by |
+| --- | --- | --- | --- | --- |
+| `Xicor9/efficientnet-b0-ffpp-c23` (EfficientNet-B0 trained on FaceForensics++ C23) | Face-swap specialist | Sharp face crops only | Probability the face was swapped/manipulated (median across crops) | Video + browser-frames verdicts (main signal #1) |
+| `wiltodelta/raiw-source-classify` (multi-provider-source-v12, ONNX) | AI-source detective | Every full frame / a single image | AI-made probability, yes/no synthetic flag, guessed generator/source family | Video, browser-frames and image verdicts (main signal #2) |
+| FFT artifact score (no model — maths) | Grid-pattern checker | 224×224 grey face crops | 0–1 score for unnatural upscaling grid energy | Supporting evidence in video/frames results |
+| MediaPipe FaceLandmarker (`face_landmarker.task`) | Face locator + mouth watcher | Frames | Face box + mouth landmarks (lip-sync when enabled) | Face finding; optional lip-sync |
+| OpenCV Haar cascade (bundled with OpenCV) | Backup face finder | Frames | Face box | Fallback when the landmarker is unavailable (YuNet DNN is an optional upgrade via `DEEPFAKE_YUNET_MODEL_PATH`) |
+| `Wvolf/ViT_Deepfake_Detection` | ViT examiner #1 | Face crops (224×224) | Fake probability | ViT helper paths + the offline benchmark scorer |
+| `prithivMLmods/Deep-Fake-Detector-v2-Model` | ViT examiner #2 (fallback) | Face crops | Fake probability | Same ViT paths, as fallback |
+| `prithivMLmods/AI-vs-Deepfake-vs-Real-Siglip2` | Second-opinion examiner | Face crops/images | Real / fake / AI-generated scores | ViT ensemble helpers |
+| `Ateeqq/ai-vs-human-image-detector` | AI-photo checker | Images | AI vs human probability | Image-ensemble helpers / benchmark ensemble mode |
+| `MelodyMachine/Deepfake-audio-detection-V2` | Fake-voice checker | Up to 10s of 16kHz audio | Fake vs real voice probability | `POST /analyze-audio` only (advanced-panel clip picker) |
+| `Systran/faster-whisper-base` | Transcript writer (not a deepfake model) | Video audio | Text transcript | Fact-check pipeline fallback for caption-less videos |
+
+Honest scope note: **today’s live video/image verdicts are driven by FF++ + raiw** (with FFT and, when enabled, lip-sync as supporting signals). The ViT-family models are still shipped, pinned, and baked into the Docker image, and they power the benchmark scorer (`score_face_image`, Wvolf + FFT) and ViT helper paths — but they do not swing the current `/analyze-deepfake` verdict.
+
+**Same models everywhere:** every model above is pinned to an exact Hugging Face revision (`MODEL_REVISIONS` in `deepfake_service.py`; Whisper pinned in `transcript_service.py`), and the Docker image downloads and bakes them all in at build time (`backend/scripts/prefetch_models.py`), then runs offline. A teammate running `docker compose up --build -d` gets identical weights — no surprise 150 MB Whisper download on first scan, and no silent “the model changed upstream” drift.
+
+### Verdicts in plain words
+
+| Verdict | Meaning |
+| --- | --- |
+| `AUTHENTIC` | The checks that could run found nothing suspicious. This is a probability judgement, not proof. |
+| `SUSPICIOUS_MANIPULATION` | Some evidence of manipulation, but below the conviction bar. No auto-pause checkpoint (unless the lip-sync mismatch rule fires). |
+| `DEEPFAKE_DETECTED` | The bar cleared — FF++ consensus across sharp faces, or ≥ 2 AI-flagged frames. The overlay checkpoint fires. |
+| `NO_FACE_DETECTED` | No decodable frames/faces were available to examine. |
+| `UNKNOWN` (with status `FAILED` or `SKIPPED`) | The check could not run (bad download/decode, missing dependency, or switched off) — reported honestly instead of guessed. |
+
+### Deepfake knobs (all in `backend/.env`, see `.env.example`)
+
+- `DEEPFAKE_ENABLED=false` — turn the whole service off (`SKIPPED`).
+- `DEEPFAKE_LIP_SYNC_ENABLED=true` — additionally compare mouth movement vs speech in URL scans (needs ≥ 5 usable mouth samples with real speech).
+- `DEEPFAKE_SCAN_WINDOWS` (default 3), `DEEPFAKE_WINDOW_SEC` (default 4), `DEEPFAKE_FRAMES` (default 8 per window), `DEEPFAKE_THRESHOLD` (default 0.5, score-only paths).
+- `HF_TOKEN` — lets the ViT helper paths score crops via the Hugging Face cloud API instead of local downloads; the main FF++/raiw video and image paths always run locally.
+- `DEEPFAKE_VIT_MODEL` / `DEEPFAKE_FALLBACK_MODEL` / `DEEPFAKE_SECONDARY_MODEL` / `AI_IMAGE_DETECTOR_MODEL` / `AUDIO_DEEPFAKE_MODEL` — override a model ID, or set `off`/`false`/`none`/`0` to disable that examiner (`WHISPER_MODEL` does the same job for Whisper).
+- `DEEPFAKE_FFPP_MODEL_PATH` / `DEEPFAKE_FACELANDMARKER_MODEL_PATH` / `DEEPFAKE_YUNET_MODEL_PATH` / `DEEPFAKE_MODEL_CACHE_DIR` — local weight locations (Docker sets these to the baked paths automatically).
+
 ## ML Evaluation & Benchmarks
 
-Measured run (2026-12-16): local balanced subset of `Hemg/deepfake-and-real-images` (20 real + 20 fake, threshold 0.5, production `score_face_image` scorer = Wvolf ViT + FFT late fusion on CPU). Confusion matrix `[[TN=12, FP=8], [FN=0, TP=20]]` — every fake caught, 8 of 20 reals flagged (the fusion threshold trades specificity for perfect fake recall). Full artifacts in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). Note: the previous default ViT (`prithivMLmods`) scored inverted on this dataset (ROC-AUC 0.0175) and was demoted to fallback.
+Measured run (2026-12-16): local balanced subset of `Hemg/deepfake-and-real-images` (20 real + 20 fake, threshold 0.5, production `score_face_image` scorer = Wvolf ViT + FFT late fusion on CPU). Confusion matrix `[[TN=12, FP=8], [FN=0, TP=20]]` — every fake caught, 8 of 20 reals flagged (the fusion threshold trades specificity for perfect fake recall). Full artifacts in `backend/benchmark_results/` (`metrics_summary.json`, `confusion_matrix.png`, `roc_curve.png`). Note: the previous default ViT (`prithivMLmods`) scored inverted on this dataset (ROC-AUC 0.0175) and was demoted to fallback. Also note this benchmark measures the offline `score_face_image` ViT+FFT scorer; the live `/analyze-deepfake` verdict uses the FF++/raiw tiers described in [How deepfake detection works](#how-deepfake-detection-works-plain-language) — the two scores are not directly comparable.
 
 | Metric | Value |
 | --- | --- |
@@ -97,7 +176,7 @@ doomCheck/
 │   ├── main.py             # FastAPI app (/analyze, /analyze/stream, /analyze-deepfake, /health)
 │   ├── transcript_service.py
 │   ├── factcheck_service.py
-│   ├── deepfake_service.py
+│   ├── deepfake_service.py  # deepfake forensics: FF++/raiw ensemble, ViT helpers, lip-sync, image/audio checks
 │   ├── evaluate_benchmark.py
 │   ├── ytdlp_utils.py      # shared yt-dlp player-client/cookie options
 │   ├── scripts/prefetch_models.py  # Docker build: bakes pinned models into the image
@@ -236,10 +315,13 @@ Behavior details:
   "deepfake_analysis": {
     "status": "COMPLETED",
     "verdict": "AUTHENTIC",
-    "reason": "Appears natural / authentic (ViT AI-score: 15%, FFT artifact score: 0%).",
-    "deepfake_score": 0.13,
-    "visual_vit_prob": 0.15,
+    "reason": "Likely REAL: no signs of a face-swap or AI-generated manipulation were detected.",
+    "deepfake_score": 0.12,
+    "visual_vit_prob": 0.12,
+    "face_swap_score": 0.12,
+    "ai_generated_score": 0.1,
     "fft_artifact_score": 0.0,
+    "models_used": ["Xicor9/efficientnet-b0-ffpp-c23", "wiltodelta/raiw-source-classify", "FFT"],
     "lip_sync_correlation": null,
     "lip_sync_status": "UNKNOWN",
     "sampled_window_sec": [78.0, 82.0],
@@ -250,6 +332,8 @@ Behavior details:
   "triggers": []
 }
 ```
+
+(Scores that could not be computed are `null`, and the corresponding model is simply absent from `models_used`. Note `visual_vit_prob` is a legacy field name — in the current local pipeline it carries the FF++ median, same value as `face_swap_score`.)
 
 A fact-check trigger looks like:
 
@@ -270,8 +354,8 @@ A fact-check trigger looks like:
 ## V2 notes
 
 - Fact-check and deepfake detection are independent pipelines. `POST /analyze` and `POST /analyze/stream` never download clips or run deepfake inference; `POST /analyze-deepfake` never needs an LLM key or transcript.
-- The standalone deepfake pipeline probes the video duration and samples up to `DEEPFAKE_SCAN_WINDOWS` (default 3) evenly spread 4s windows across the whole video instead of a single claim-guided window. Set `DEEPFAKE_ENABLED=false` to skip clip download/inference entirely (analysis reports `SKIPPED`).
-- The ViT model is the primary signal (Wvolf primary, prithiv fallback; 720p target height) with a small FFT auxiliary weight; lip-sync only contributes when at least 5 face frames with real mouth movement are available. The UI derives its risk label from the backend verdict and floors percentages so a sub-threshold score cannot round up to a misleading "REAL • 45%". On `DEEPFAKE_DETECTED` (or suspicious manipulation with lip-sync mismatch), `/analyze-deepfake` returns a high-priority deepfake checkpoint trigger that the overlay arms and displays with score/lip-sync badges.
+- The standalone deepfake pipeline probes the video duration and samples up to `DEEPFAKE_SCAN_WINDOWS` (default 3) evenly spread 4s windows across the whole video instead of a single claim-guided window (a claim-guided single-window helper ending at the first fact-check trigger still exists in code). If the extension sends browser-captured frames instead of a URL, the same FF++/raiw verdict rules run on those frames with no download; frames supplied but all invalid returns an honest `FAILED`, never a silent download fallback. Set `DEEPFAKE_ENABLED=false` to skip clip download/inference entirely (analysis reports `SKIPPED`).
+- The live verdict is driven by the local FF++ + raiw tier rules (see [How deepfake detection works](#how-deepfake-detection-works-plain-language)); the FFT score is recorded as supporting evidence, and lip-sync correlation only runs when `DEEPFAKE_LIP_SYNC_ENABLED=true` with at least 5 usable mouth samples and actual speech. The ViT-family models (Wvolf, prithivMLmods v2, SigLIP2, Ateeqq) remain in the ViT helper/benchmark paths and are pinned + baked into the Docker image, but they do not swing the current `/analyze-deepfake` verdict. The UI derives its risk label from the backend verdict and floors percentages so a sub-threshold score cannot round up to a misleading "REAL • 45%". On `DEEPFAKE_DETECTED` (or an enabled lip-sync mismatch on a suspicious-or-worse clip), `/analyze-deepfake` returns a high-priority deepfake checkpoint trigger that the overlay arms and displays with score/lip-sync badges.
 
 - Claims with insufficient live-search evidence are skipped rather than labeled without support, so a scan can arm fewer checkpoints than claims spoken.
 - The popup’s `Verifying claims...` status is a timed hint while the single `/analyze` request runs; the backend does not stream per-phase progress in V2.
