@@ -3,7 +3,8 @@
 Claim-Guided Adaptive Sampling: instead of scanning a whole long video, the
 service inspects one targeted 4-second window — the 4s ending at the first
 flagged fact-check trigger, or [5s, 9s] when no claim was flagged. Only that
-short clip is downloaded (yt-dlp ranged download, <=480p) and analyzed on CPU:
+short clip is extracted directly with ffmpeg from yt-dlp's signed <=480p
+stream URLs (with a low-res yt-dlp fallback) and analyzed on CPU:
 
 1. Spatial ViT deepfake classifier on face crops (local `transformers`, or the
    Hugging Face Inference API when `HF_TOKEN` is set).
@@ -35,6 +36,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from ytdlp_utils import apply_ytdlp_options
+
 logger = logging.getLogger(__name__)
 
 # Wvolf first: empirically near-perfect on Hemg/deepfake-and-real-images
@@ -51,6 +54,17 @@ FFPP_MODEL_ID = "Xicor9/efficientnet-b0-ffpp-c23"
 FFPP_MODEL_FILE = "efficientnet_b0_ffpp_c23.pth"
 RAIW_SOURCE_MODEL_ID = "wiltodelta/raiw-source-classify"
 COMMUNITY_FORENSICS_MODEL_ID = "Thermostatic/community-forensics-frontier-detector-2026-08"
+# Pin every local model to the exact Hugging Face commit used by the reference
+# laptop image. Docker pre-downloads these snapshots at build time and runs
+# offline, so a friend gets identical weights and identical scoring flow.
+MODEL_REVISIONS: dict[str, str] = {
+    DEFAULT_VIT_MODEL: "f7f34ca885b39dfa712057fa3cc34c9372003003",
+    DEFAULT_VIT_FALLBACK_MODEL: "3a99ae26f52c7ac7c3a53103b6cf3a8b617f7093",
+    DEFAULT_SECONDARY_MODEL: "4b0c6081b9c9d890cf0251d7a5e736adc10f2d49",
+    DEFAULT_AI_IMAGE_MODEL: "60e82406916921b823616bee33397baab38af3f0",
+    DEFAULT_AUDIO_MODEL: "de3cde5a29c449bb5268814e421b46bf6ebdcd72",
+    FFPP_MODEL_ID: "21aebf2d1c8a7ba85eb61734884c50c877c38ea3",
+}
 _FFPP_INPUT_SIZE = 224
 _FFPP_MIN_FACE_WIDTH = 100
 _FFPP_BLUR_VAR_MIN = 60.0
@@ -60,7 +74,9 @@ _FFPP_DEEPFAKE_THRESHOLD = 0.78
 _RAIW_HIT_PROB = 0.80
 _RAIW_DEEPFAKE_HITS = 2
 _RAIW_SINGLE_DEEPFAKE_PROB = 0.80
-_SHARP_FACE_MIN_FRAMES = 3
+# Two sharp crops are enough for a consensus; a busy/multi-window scan can
+# easily surface only 2 usable face crops while still returning ffpp_med=1.0.
+_SHARP_FACE_MIN_FRAMES = 2
 _ENSEMBLE_SUSPICIOUS_THRESHOLD = 0.50
 _ENSEMBLE_DEEPFAKE_THRESHOLD = 0.78
 # Two-model consensus guardrail: a single visual model spike is never enough
@@ -204,6 +220,13 @@ def get_detection_threshold() -> float:
 
 def get_lip_rms_threshold() -> float:
     return max(0.0, min(0.5, _env_float("DEEPFAKE_LIP_RMS_THRESHOLD", 0.02)))
+
+
+def model_revision(model_id: str | None) -> str | None:
+    """Pinned Hugging Face revision for a local model, or None for custom ids."""
+    if not model_id:
+        return None
+    return MODEL_REVISIONS.get(str(model_id).strip())
 
 
 def get_vit_models() -> list[str]:
@@ -971,7 +994,12 @@ def _local_vit_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | N
             classifier = _VIT_PIPELINES.get(model)
             if classifier is None:
                 try:
-                    classifier = hf_pipeline("image-classification", model=model, device=-1)
+                    classifier = hf_pipeline(
+                        "image-classification",
+                        model=model,
+                        revision=model_revision(model),
+                        device=-1,
+                    )
                     _VIT_PIPELINES[model] = classifier
                     logger.info(
                         "Loaded Wvolf ViT model %s id2label=%s",
@@ -1143,7 +1171,12 @@ def _image_pipeline_raw(model_id: str, images_bgr: Sequence[Any]) -> list[Any]:
         classifier = _IMAGE_PIPELINES.get(model_id)
         if classifier is None:
             try:
-                classifier = hf_pipeline("image-classification", model=model_id, device=-1)
+                classifier = hf_pipeline(
+                    "image-classification",
+                    model=model_id,
+                    revision=model_revision(model_id),
+                    device=-1,
+                )
                 _IMAGE_PIPELINES[model_id] = classifier
                 logger.info(
                     "Loaded image model %s id2label=%s",
@@ -1486,7 +1519,14 @@ def _ffpp_model_path() -> Path:
     from huggingface_hub import hf_hub_download
 
     cache_dir = os.getenv("DEEPFAKE_MODEL_CACHE_DIR", "").strip() or None
-    return Path(hf_hub_download(FFPP_MODEL_ID, FFPP_MODEL_FILE, cache_dir=cache_dir))
+    return Path(
+        hf_hub_download(
+            FFPP_MODEL_ID,
+            FFPP_MODEL_FILE,
+            revision=model_revision(FFPP_MODEL_ID),
+            cache_dir=cache_dir,
+        )
+    )
 
 
 def _get_ffpp_model() -> Any | None:
@@ -1981,7 +2021,12 @@ def _audio_fake_probabilities(samples: Any) -> tuple[float | None, float | None,
         classifier = _AUDIO_PIPELINES.get(model_id)
         if classifier is None:
             try:
-                classifier = hf_pipeline("audio-classification", model=model_id, device=-1)
+                classifier = hf_pipeline(
+                    "audio-classification",
+                    model=model_id,
+                    revision=model_revision(model_id),
+                    device=-1,
+                )
                 _AUDIO_PIPELINES[model_id] = classifier
             except Exception as exc:
                 logger.warning("Could not load audio model %s: %s", model_id, exc)
@@ -2247,17 +2292,21 @@ def _locate_downloaded_file(tmp_dir: str) -> Path | None:
     return files[0]
 
 
-def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
-    """Pick (combined, video_only, audio_only) direct URLs at <=480p."""
-    combined: tuple[str, int] | None = None
-    video_only: tuple[str, int] | None = None
-    audio_only: str | None = None
+def _direct_formats(info: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Pick (combined, video_only, audio_only) format dicts at <=480p."""
+    combined: tuple[dict[str, Any], int] | None = None
+    video_only: tuple[dict[str, Any], int] | None = None
+    audio_only: dict[str, Any] | None = None
     formats = info.get("formats") if isinstance(info, dict) else None
     for fmt in formats or []:
         if not isinstance(fmt, dict):
             continue
         fmt_url = str(fmt.get("url") or "")
         if not fmt_url:
+            continue
+        protocol = str(fmt.get("protocol") or "")
+        # Storyboard / HLS manifests are not directly seekable media streams.
+        if protocol.startswith("m3u8") or fmt.get("ext") == "mhtml":
             continue
         vcodec = str(fmt.get("vcodec") or "none")
         acodec = str(fmt.get("acodec") or "none")
@@ -2267,17 +2316,51 @@ def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
             height = 0
         if vcodec != "none" and acodec != "none" and height <= 480:
             if combined is None or height > combined[1]:
-                combined = (fmt_url, height)
+                combined = (fmt, height)
         elif vcodec != "none" and acodec == "none" and height <= 480:
             if video_only is None or height > video_only[1]:
-                video_only = (fmt_url, height)
+                video_only = (fmt, height)
         elif acodec != "none" and vcodec == "none" and audio_only is None:
-            audio_only = fmt_url
+            audio_only = fmt
     return (
         combined[0] if combined else None,
         video_only[0] if video_only else None,
         audio_only,
     )
+
+
+def _direct_format_urls(info: Any) -> tuple[str | None, str | None, str | None]:
+    """Pick (combined, video_only, audio_only) direct URLs at <=480p."""
+    combined, video_only, audio_only = _direct_formats(info)
+    return (
+        str(combined.get("url")) if combined else None,
+        str(video_only.get("url")) if video_only else None,
+        str(audio_only.get("url")) if audio_only else None,
+    )
+
+
+def _ffmpeg_http_input_args(fmt: dict[str, Any] | None) -> list[str]:
+    """Pass yt-dlp's signed-URL HTTP headers to ffmpeg for reliable 200/206s."""
+    args: list[str] = []
+    headers = fmt.get("http_headers") if isinstance(fmt, dict) else None
+    if isinstance(headers, dict):
+        user_agent = headers.get("User-Agent") or headers.get("user-agent")
+        if user_agent:
+            args += ["-user_agent", str(user_agent)]
+        extra = [
+            f"{key}: {value}"
+            for key, value in headers.items()
+            if key and value and str(key).lower() != "user-agent"
+        ]
+        if extra:
+            args += ["-headers", "\r\n".join(extra) + "\r\n"]
+    args += [
+        "-rw_timeout", "15000000",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "2",
+    ]
+    return args
 
 
 def _build_ffmpeg_direct_commands(info: Any, window: Sequence[float], out_path: Path) -> list[list[str]]:
@@ -2287,25 +2370,34 @@ def _build_ffmpeg_direct_commands(info: Any, window: Sequence[float], out_path: 
         return []
     start, end = float(window[0]), float(window[1])
     duration = max(0.5, end - start)
-    combined, video_url, audio_url = _direct_format_urls(info)
-    base = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    combined_fmt, video_fmt, audio_fmt = _direct_formats(info)
+    base = [ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error"]
     video_filter = ["-vf", "scale=640:-2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
     audio_codec = ["-c:a", "aac", "-b:a", "64k"]
     tail = ["-movflags", "+faststart", str(out_path)]
     commands: list[list[str]] = []
-    if combined:
-        commands.append(
-            base + ["-ss", f"{start:.3f}", "-i", combined, "-t", f"{duration:.3f}", *video_filter, *audio_codec, *tail]
-        )
-    if video_url and audio_url:
+    if combined_fmt:
         commands.append(
             base
-            + ["-ss", f"{start:.3f}", "-i", video_url, "-ss", f"{start:.3f}", "-i", audio_url, "-t", f"{duration:.3f}"]
-            + ["-map", "0:v:0", "-map", "1:a:0", *video_filter, *audio_codec, *tail]
+            + ["-ss", f"{start:.3f}", *_ffmpeg_http_input_args(combined_fmt), "-i", str(combined_fmt.get("url"))]
+            + ["-t", f"{duration:.3f}", *video_filter, *audio_codec, *tail]
         )
-    elif video_url:
+    if video_fmt and audio_fmt:
         commands.append(
-            base + ["-ss", f"{start:.3f}", "-i", video_url, "-t", f"{duration:.3f}", *video_filter, *tail]
+            base
+            + [
+                "-ss", f"{start:.3f}", *_ffmpeg_http_input_args(video_fmt),
+                "-i", str(video_fmt.get("url")),
+                "-ss", f"{start:.3f}", *_ffmpeg_http_input_args(audio_fmt),
+                "-i", str(audio_fmt.get("url")),
+            ]
+            + ["-t", f"{duration:.3f}", "-map", "0:v:0", "-map", "1:a:0", *video_filter, *audio_codec, *tail]
+        )
+    elif video_fmt:
+        commands.append(
+            base
+            + ["-ss", f"{start:.3f}", *_ffmpeg_http_input_args(video_fmt), "-i", str(video_fmt.get("url"))]
+            + ["-t", f"{duration:.3f}", *video_filter, *tail]
         )
     return commands
 
@@ -2324,11 +2416,7 @@ def _resolve_video_info(url: str) -> dict[str, Any] | None:
         "skip_download": True,
         "socket_timeout": 30,
     }
-    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_path:
-        cookie_file = Path(cookies_path).expanduser()
-        if cookie_file.is_file():
-            options["cookiefile"] = str(cookie_file)
+    apply_ytdlp_options(options, url)
     try:
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -2359,15 +2447,36 @@ def _download_clip_direct(
     if not isinstance(info, dict):
         return None
     out_path = Path(tmp_dir) / "direct.mp4"
-    for command in _build_ffmpeg_direct_commands(info, window, out_path):
-        try:
-            completed = subprocess.run(command, capture_output=True, timeout=45, check=False)
-        except Exception as exc:
-            logger.debug("Direct ffmpeg clip failed: %s", exc)
-            continue
-        if completed.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 10_000:
-            return out_path
-        logger.debug("Direct ffmpeg clip rc=%s; trying next command shape.", completed.returncode)
+    last_error = ""
+    for attempt in range(2):
+        if attempt:
+            # Re-resolve once in case the signed googlevideo URLs just expired
+            # or YouTube rotated them while the scan was running.
+            fresh = _resolve_video_info(url)
+            if not isinstance(fresh, dict) or fresh is info:
+                break
+            info = fresh
+        commands = _build_ffmpeg_direct_commands(info, window, out_path)
+        if not commands:
+            break
+        for command in commands:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                completed = subprocess.run(command, capture_output=True, timeout=60, check=False)
+            except Exception as exc:
+                last_error = str(exc)
+                logger.debug("Direct ffmpeg clip failed: %s", exc)
+                continue
+            if completed.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 10_000:
+                return out_path
+            stderr = completed.stderr.decode("utf-8", "ignore").strip()
+            last_error = f"rc={completed.returncode}: {stderr[-300:]}"
+            logger.debug("Direct ffmpeg clip failed (%s); trying next attempt.", last_error)
+    if last_error:
+        logger.debug("Direct clip extraction failed for %s: %s", url, last_error[-400:])
     return None
 
 
@@ -2380,7 +2489,7 @@ def _download_clip(
     """Download only the sampled window. Returns (path, clip_offset_sec).
 
     ``clip_offset_sec`` is 0.0 when ffmpeg extracted an exact clip, or the
-    window start when the ranged download itself is used as-is.
+    window start when the fallback download is used as-is.
     """
     direct = _download_clip_direct(url, window, tmp_dir, resolved_info)
     if direct is not None:
@@ -2390,8 +2499,18 @@ def _download_clip(
 
     start, end = float(window[0]), float(window[1])
     target_height = get_target_height()
+    # Direct ffmpeg extraction failed (usually an expired signed URL or a
+    # transient CDN block). Fall back to yt-dlp without download_ranges /
+    # force_keyframes_at_cuts: yt-dlp's range cutter shells out to ffmpeg in a
+    # way that can crash on Windows ("ffmpeg exited with code ..."), and a
+    # full 720p multi-minute download is both slow and more likely to hit 403.
+    # Cap the fallback to a small progressive-compatible stream instead.
+    fallback_height = max(144, min(target_height, 360))
     options: dict[str, Any] = {
-        "format": f"bv*[height<={target_height}]+ba/best[height<={target_height}]/worst",
+        "format": (
+            f"bv*[height<={fallback_height}][protocol^=http]+ba[protocol^=http]"
+            f"/best[height<={fallback_height}]/worst"
+        ),
         "merge_output_format": "mp4",
         "outtmpl": os.path.join(tmp_dir, "source.%(ext)s"),
         "noplaylist": True,
@@ -2399,29 +2518,19 @@ def _download_clip(
         "no_warnings": True,
         "noprogress": True,
         "retries": 2,
+        "fragment_retries": 2,
         "socket_timeout": 30,
         "restrictfilenames": True,
         "overwrites": True,
-        "download_ranges": lambda _info, _ydl: [{"start_time": start, "end_time": end}],
-        "force_keyframes_at_cuts": True,
     }
-    cookies_path = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_path:
-        cookie_file = Path(cookies_path).expanduser()
-        if not cookie_file.is_file():
-            raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.")
-        options["cookiefile"] = str(cookie_file)
-
     try:
-        with YoutubeDL(options) as ydl:
-            ydl.extract_info(url, download=True)
-    except Exception as exc:
-        logger.info("Ranged clip download failed (%s); falling back to full <=%dp download.", exc, target_height)
-        fallback_options = {
-            k: v for k, v in options.items() if k not in {"download_ranges", "force_keyframes_at_cuts"}
-        }
-        with YoutubeDL(fallback_options) as ydl:
-            ydl.extract_info(url, download=True)
+        apply_ytdlp_options(options, url, raise_on_missing_cookie_file=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("YTDLP_COOKIES_FILE does not exist; check backend/.env.") from exc
+
+    logger.info("Direct clip download failed; falling back to full <=%dp yt-dlp download.", fallback_height)
+    with YoutubeDL(options) as ydl:
+        ydl.extract_info(url, download=True)
 
     source = _locate_downloaded_file(tmp_dir)
     if source is None:

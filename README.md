@@ -17,11 +17,26 @@ Instant timestamped fact-checking for YouTube, X/Twitter, and Instagram videos. 
 - **Chrome / Brave / Edge:** download `doomfilter-chrome-*.zip`, unzip it, then: (1) open `chrome://extensions`, (2) enable **Developer mode**, (3) click **Load unpacked**, and select the unzipped folder.
 - **Firefox:** download `doomfilter-firefox-*.xpi`, unzip it, then: (1) open `about:debugging#/runtime/this-firefox`, (2) click **Load Temporary Add-on…**, (3) pick `manifest.json` inside the unzipped folder.
 
-**Backend — one command (Docker):**
+**Backend — one command (Docker, recommended):**
+
+Prerequisite: [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed and running (Windows: WSL 2 backend; any recent version with Compose v2).
 
 ```bash
-cp backend/.env.example backend/.env   # then add your LLM key/endpoint
+git pull
 
+docker compose up --build -d
+```
+
+That single command builds and starts everything. The image bakes in every local model at a pinned revision — the Wvolf + prithivMLmods ViT classifiers, SigLIP2 secondary, Ateeqq AI-image detector, MelodyMachine audio detector, the Xicor9 EfficientNet-B0 FF++ weights, raiw source classifier, MediaPipe FaceLandmarker, and faster-whisper `base` (see `backend/scripts/prefetch_models.py` and `MODEL_REVISIONS` in `deepfake_service.py`) — so the container runs fully offline with the exact same weights and scoring flow as a local ML install. The first build downloads several GB of dependencies + models and takes a while; later starts reuse the cache and are fast. Verify with `curl http://127.0.0.1:8000/health`.
+
+- **Optional LLM key** (fact-checking only; deepfake detection needs none): copy `backend/.env.example` to `backend/.env`, set `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`, then `docker compose up -d` again to pick it up. Never commit `backend/.env` — it is git-ignored and stays on your machine.
+- **One-click wrappers** do the same thing (create `backend/.env` from the example if missing, build, start, wait for `/health`): Windows `powershell -ExecutionPolicy Bypass -File .\run.ps1`, macOS/Linux `./run.sh`.
+- **Manage it:** `docker compose logs -f backend` (logs), `docker compose down` (stop), `docker compose up --build -d` (rebuild after pulling new code).
+- **Troubleshooting:** “Docker daemon not running” → start Docker Desktop and wait for the engine; port `8000` already in use → stop the other process or `docker compose down` first; a failed first build → check your network connection while it downloads models, then re-run the same command (completed layers are cached).
+
+Published-image alternative (release builds only; may lag the current branch):
+
+```bash
 docker run -p 127.0.0.1:8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12/doomcheck-backend:latest
 ```
 
@@ -84,6 +99,8 @@ doomCheck/
 │   ├── factcheck_service.py
 │   ├── deepfake_service.py
 │   ├── evaluate_benchmark.py
+│   ├── ytdlp_utils.py      # shared yt-dlp player-client/cookie options
+│   ├── scripts/prefetch_models.py  # Docker build: bakes pinned models into the image
 │   ├── tests/              # offline pytest suite
 │   ├── Dockerfile
 │   ├── requirements.txt
@@ -98,7 +115,8 @@ doomCheck/
 │   └── REFERENCE_AUDIT.md
 ├── scripts/
 │   └── package_extension.sh  # deterministic .zip/.xpi + SHA256SUMS
-├── docker-compose.yml
+├── docker-compose.yml    # one-command backend: docker compose up --build -d
+├── run.ps1 / run.sh      # one-click wrappers around docker compose (health-checked)
 ├── LICENSE                 # MIT
 └── README.md
 ```
@@ -131,10 +149,10 @@ The API listens on `http://127.0.0.1:8000` (interactive docs at `/docs`). `uvico
 
 Important backend notes:
 
-- `yt-dlp` cannot download many X/Instagram posts without a logged-in session. Export a Netscape-format cookies file and point `YTDLP_COOKIES_FILE` at it in `.env`.
+- `yt-dlp` uses the `web_safari` + `visionos` YouTube player clients to avoid "Sign in to confirm you're not a bot" blocks. If YouTube still blocks your IP (or for login-gated X/Instagram posts), set `YTDLP_COOKIES_FROM_BROWSER=chrome` (or `edge`/`firefox`, optionally `chrome:Default`) or export a Netscape-format cookies file and point `YTDLP_COOKIES_FILE` at it in `.env`. `YTDLP_YOUTUBE_PLAYER_CLIENTS` can override the client list without a code change.
 - There is no caching of any kind: no SQLite timeline cache, no refresh-bypass flag, no rescan button. Every scan is fresh and live, so a healthy extension-supplied transcript hint (>=10 segments) is used instantly with no shared-cache poisoning risk. (`backend/doomfilter.db`, if an old checkout still has one, is simply never read again; delete it freely.)
 - Providers: pure OpenCode Go, pure Groq, or hybrid via `LLM_FAST_BASE_URL`/`LLM_FAST_API_KEY`/`LLM_FAST_MODEL` (Phase 1 only; each defaults to its `LLM_*` counterpart). Reasoning params and generous token budgets apply only to reasoning endpoints (OpenCode Go); Groq-class endpoints get lean budgets (`LLM_MAX_TOKENS_PHASE1/2` override). `PART_CONCURRENCY` (default 3) fans out Parts 2-N; Part 1 always arms first. Groq Whisper (`GROQ_API_KEY`) uses `/audio/translations` + `whisper-large-v3` after 16kHz/32kbps downsampling, falling through to local `faster-whisper` (`task=translate`). See the provider presets in `backend/.env.example`.
-- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, plus access: `CORS_ALLOW_ORIGINS` (exact-origin override list), `DOOMFILTER_API_KEY` (optional `X-API-Key` enforcement on `POST /analyze`; empty = off), `ANALYZE_RATE_LIMIT_PER_MIN` (per-IP sliding window, default 10, `0` disables, HTTP 429 + `Retry-After`), `YOUTUBE_INNERTUBE_CLIENT_VERSION` (default `20.10.38`), plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL` (Wvolf primary, prithiv fallback), `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT` (default 720), `DEEPFAKE_SCAN_WINDOWS` (default 3), `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
+- Optional tuning lives in `.env.example`: `TRIGGER_MIN_SPACING_SEC` (clamped 12–20, default 14), `MAX_TRIGGERS` (default 20), `LLM_TIMEOUT_SEC`, `LLM_BATCH_MAX_CHARS`, `TRANSCRIPT_WINDOW_SEC`/`TRANSCRIPT_OVERLAP_SEC` (defaults 90/15), `VERIFICATION_DELAY_SEC`, `VERIFICATION_MAX_RETRIES`, `RATE_LIMIT_BASE_DELAY_SEC`/`RATE_LIMIT_MAX_DELAY_SEC`, `WHISPER_MODEL`, `YTDLP_COOKIES_FILE`, `YTDLP_COOKIES_FROM_BROWSER`, `YTDLP_YOUTUBE_PLAYER_CLIENTS`, plus access: `CORS_ALLOW_ORIGINS` (exact-origin override list), `DOOMFILTER_API_KEY` (optional `X-API-Key` enforcement on `POST /analyze`; empty = off), `ANALYZE_RATE_LIMIT_PER_MIN` (per-IP sliding window, default 10, `0` disables, HTTP 429 + `Retry-After`), `YOUTUBE_INNERTUBE_CLIENT_VERSION` (default `20.10.38`), plus V2: `DEEPFAKE_ENABLED`, `HF_TOKEN` (HF Inference API mode), `DEEPFAKE_VIT_MODEL`/`DEEPFAKE_FALLBACK_MODEL` (Wvolf primary, prithiv fallback), `DEEPFAKE_WINDOW_SEC`, `DEEPFAKE_FRAMES`, `DEEPFAKE_TARGET_HEIGHT` (default 720), `DEEPFAKE_SCAN_WINDOWS` (default 3), `DEEPFAKE_LIP_RMS_THRESHOLD`, `DEEPFAKE_THRESHOLD`.
 - Reference-study upgrades: the extension passively captures live captions (hybrid debounce + window) and can fetch signed timedtext in the YouTube page (MAIN world) as a fallback hint for the backend. See `docs/REFERENCE_AUDIT.md` for what was adopted, adapted, or intentionally not copied (no side panel; backend Whisper instead of browser Whisper).
 
 Quick API checks:
@@ -257,7 +275,7 @@ A fact-check trigger looks like:
 
 - Claims with insufficient live-search evidence are skipped rather than labeled without support, so a scan can arm fewer checkpoints than claims spoken.
 - The popup’s `Verifying claims...` status is a timed hint while the single `/analyze` request runs; the backend does not stream per-phase progress in V2.
-- CORS allows only extension origins (`chrome-extension://`, `moz-extension://`) and loopback `http(s)` origins by default (override with `CORS_ALLOW_ORIGINS`); no credentials are accepted. Local runs bind `127.0.0.1`, and docker-compose publishes the port on loopback only (`127.0.0.1:8000:8000`) with a persistent volume for ML model downloads. `GET /health` reports honest runtime state — `deepfake_status` is one of `ACTIVE_LOCAL`, `ACTIVE_HF_API`, `DISABLED`, or `DEGRADED_MISSING_DEPS`, plus `llm_configured` — and the popup footer renders it live (never hardcoded).
+- CORS allows only extension origins (`chrome-extension://`, `moz-extension://`) and loopback `http(s)` origins by default (override with `CORS_ALLOW_ORIGINS`); no credentials are accepted. Local runs bind `127.0.0.1`, and docker-compose publishes the port on loopback only (`127.0.0.1:8000:8000`), with all model weights baked into the image at build time (no download volume or host model cache needed). `GET /health` reports honest runtime state — `deepfake_status` is one of `ACTIVE_LOCAL`, `ACTIVE_HF_API`, `DISABLED`, or `DEGRADED_MISSING_DEPS`, plus `llm_configured` — and the popup footer renders it live (never hardcoded).
 - Sticker badges are bundled die-cut PNGs (`extension/assets/stickers/*.png`, generated by `scripts/generate_stickers.py`) loaded via `extension/stickers.js` + `chrome.runtime.getURL`, with custom inline SVG fallbacks from the same catalog; the overlay never uses `innerHTML` for dynamic content. Dropping replacement PNGs with the same filenames into `assets/stickers/` swaps the art with zero code changes.
 
 ## Contributors
