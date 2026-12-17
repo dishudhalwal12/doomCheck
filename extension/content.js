@@ -2645,15 +2645,26 @@
   }
 
   function pickCaptureVideo() {
-    if (state.video && state.video.isConnected) {
-      return state.video;
-    }
     var videos = document.querySelectorAll("video");
     var best = null;
     var bestArea = 0;
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
     videos.forEach(function (candidate) {
+      if (!candidate || candidate.readyState < 2) {
+        return;
+      }
       var rect = candidate.getBoundingClientRect();
-      var area = Math.max(0, rect.width) * Math.max(0, rect.height);
+      if (rect.width < 180 || rect.height < 180) {
+        return;
+      }
+      var visibleLeft = Math.max(0, rect.left);
+      var visibleTop = Math.max(0, rect.top);
+      var visibleRight = Math.min(viewportWidth, rect.right);
+      var visibleBottom = Math.min(viewportHeight, rect.bottom);
+      var visibleWidth = Math.max(0, visibleRight - visibleLeft);
+      var visibleHeight = Math.max(0, visibleBottom - visibleTop);
+      var area = visibleWidth * visibleHeight;
       if (area > bestArea) {
         bestArea = area;
         best = candidate;
@@ -2667,16 +2678,14 @@
     if (!video) {
       return { ok: false, error: "no-video" };
     }
-    var count = Math.max(1, Math.min(6, Number(message.count) || 6));
-    var intervalMs = Math.max(600, Number(message.intervalMs) || 650);
+    var intervalMs = 800;
     var maxWidth = Math.max(1280, Number(message.maxWidth) || 1280);
     var maxHeight = Math.max(720, Number(message.maxHeight) || 720);
     var quality = Math.max(0.92, Math.min(1, Number(message.quality) || 0.92));
-    // Keep four widely-spaced captures (~650ms apart) inside the popup's
-    // 2.6s capture timeout so moving faces yield diverse frames.
-    var deadline = Date.now() + 2300;
+    var deadline = Date.now() + 2900;
     var paused = Boolean(video.paused || video.ended || !(video.duration > 0));
-    var wanted = paused ? 1 : Math.min(count, 4);
+    // 4 captures spaced 0.8s apart at native resolution capped 1280x720.
+    var wanted = paused ? 1 : 4;
     var frames = [];
     var timestamps = [];
     var lastTimestamp = null;

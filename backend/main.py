@@ -39,8 +39,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 try:  # Running as a package: uvicorn backend.main:app
     from .deepfake_service import (
+        analyze_audio_bytes,
         analyze_image_bytes,
         analyze_image_url,
+        analyze_video_frames_base64,
         build_deepfake_trigger,
         get_deepfake_runtime_status,
     )
