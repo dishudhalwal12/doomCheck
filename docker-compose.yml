@@ -1,23 +1,29 @@
+# DoomFilter backend — the one command:
+#   docker compose up --build -d
+# (or ./run.sh on macOS/Linux, .\run.ps1 on Windows.)
+# Every model weight is baked into the image at build time (see
+# backend/Dockerfile + backend/scripts/prefetch_models.py), so the container
+# runs fully offline — no host model cache or download volume is needed.
 services:
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: doomfilter-backend:local
     env_file:
       - path: ./backend/.env
         required: false
     environment:
-      # Persistent SQLite cache + ML model downloads across recreates.
-      DB_PATH: /data/doomfilter.db
-      HF_HOME: /root/.cache/huggingface
-      XDG_CACHE_HOME: /root/.cache
+      # All model weights are baked into the image at /opt/doomfilter/models;
+      # no host model cache or download volume is required.
+      HF_HOME: /opt/doomfilter/models/huggingface
+      XDG_CACHE_HOME: /opt/doomfilter/models/cache
+      DOOMFILTER_MODEL_ROOT: /opt/doomfilter/models
+      DEEPFAKE_FFPP_MODEL_PATH: /opt/doomfilter/models/ffpp/efficientnet_b0_ffpp_c23.pth
+      DEEPFAKE_FACELANDMARKER_MODEL_PATH: /opt/doomfilter/models/face_landmarker/face_landmarker.task
+      RAIW_SOURCE_CLASSIFY_WEIGHTS: /opt/doomfilter/models/raiw/multi-provider-source-v12.npz
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
     ports:
       - "127.0.0.1:8000:8000"
-    volumes:
-      - doomcheck_data:/data
-      - doomcheck_cache:/root/.cache
     restart: unless-stopped
-
-volumes:
-  doomcheck_data:
-  doomcheck_cache:

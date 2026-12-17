@@ -364,21 +364,20 @@
     }
   }
 
-  function setForensicsPanel(stateText, faceText, faceKind, lipText, lipKind, risk) {
+  function setForensicsPanel(stateText, headline, kind, reason, risk) {
     if (!els.forensicsPanel) {
       return;
     }
     els.forensicsPanel.dataset.risk = risk ? "true" : "false";
     els.forensicsState.textContent = stateText;
-    els.faceIntegrityValue.textContent = faceText;
-    els.faceIntegrityValue.dataset.kind = faceKind;
-    els.lipSyncValue.textContent = lipText;
-    els.lipSyncValue.dataset.kind = lipKind;
+    els.faceIntegrityValue.textContent = headline;
+    els.faceIntegrityValue.dataset.kind = kind;
     if (els.faceDot) {
-      els.faceDot.dataset.kind = faceKind;
+      els.faceDot.dataset.kind = kind;
     }
-    if (els.lipDot) {
-      els.lipDot.dataset.kind = lipKind;
+    var reasonEl = document.getElementById("forensicsReason");
+    if (reasonEl) {
+      reasonEl.textContent = reason || "";
     }
   }
 
@@ -386,25 +385,95 @@
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "idle";
     }
-    setForensicsPanel("NOT RUN", "—", "unknown", "—", "unknown", false);
+    setForensicsPanel(
+      "NOT RUN",
+      "NOT CHECKED",
+      "unknown",
+      "Run Detect Deepfake to check if this video is fake or real.",
+      false
+    );
   }
 
   function setForensicsAnalyzing() {
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "loading";
     }
-    setForensicsPanel("ANALYZING…", "—", "unknown", "—", "unknown", false);
+    setForensicsPanel(
+      "CHECKING\u2026",
+      "CHECKING FOR DEEPFAKES\u2026",
+      "unknown",
+      "Sampling faces and testing for face-swap or AI manipulation\u2026",
+      false
+    );
   }
 
-  function formatForensicsPercent(score) {
-    var value = Number(score);
-    if (!Number.isFinite(value)) {
-      return "";
+  // Plain-language, color-coded conclusion. Raw model scores stay out of the
+  // main verdict because one detector's percentage can contradict the
+  // consensus result (e.g. "AUTHENTIC" next to "Face-swap 99%").
+  function describeForensics(analysis) {
+    var status = String((analysis && analysis.status) || "").toUpperCase();
+    var verdict = String((analysis && analysis.verdict) || "").toUpperCase();
+    if (status === "FAILED") {
+      return {
+        stateText: "FAILED",
+        headline: "CHECK FAILED",
+        kind: "unknown",
+        risk: false,
+        reason: "The deepfake check could not be completed. Try again."
+      };
     }
-    var clamped = Math.max(0, Math.min(1, value));
-    // Floor (never round a sub-threshold score up to the next integer) so an
-    // AUTHENTIC verdict can never display as "REAL • 45%" when threshold=0.45/0.5.
-    return " • " + String(Math.floor(clamped * 100)) + "%";
+    if (status === "SKIPPED" || verdict === "UNKNOWN" || !verdict) {
+      return {
+        stateText: "NOT RUN",
+        headline: "NOT CHECKED",
+        kind: "unknown",
+        risk: false,
+        reason: "Run Detect Deepfake to check if this video is fake or real."
+      };
+    }
+    if (verdict === "DEEPFAKE_DETECTED") {
+      return {
+        stateText: "FAKE",
+        headline: "FAKE \u2014 DEEPFAKE DETECTED",
+        kind: "risk",
+        risk: true,
+        reason: "Signs of AI generation or face-swap (a face digitally replaced with someone else's) were detected. Treat this video as fake."
+      };
+    }
+    if (verdict === "SUSPICIOUS_MANIPULATION") {
+      return {
+        stateText: "UNCERTAIN",
+        headline: "POSSIBLY FAKE \u2014 SUSPICIOUS",
+        kind: "risk",
+        risk: true,
+        reason: "Some manipulation signals were found, but not enough to confirm a deepfake. Treat this video with caution."
+      };
+    }
+    if (verdict === "NO_FACE_DETECTED") {
+      return {
+        stateText: "UNCERTAIN",
+        headline: "CAN'T TELL \u2014 NO FACE FOUND",
+        kind: "unknown",
+        risk: false,
+        reason: "No clear face was found in the sampled frames, so DoomFilter cannot confirm whether this video is fake or real."
+      };
+    }
+    if (verdict === "AUTHENTIC") {
+      return {
+        stateText: "LIKELY REAL",
+        headline: "NOT FAKE \u2014 LIKELY REAL",
+        kind: "real",
+        risk: false,
+        reason: "No signs of a face-swap (a face digitally replaced with someone else's) or AI generation were found in the sampled frames."
+      };
+    }
+    return {
+      stateText: "UNCERTAIN",
+      headline: "CAN'T TELL",
+      kind: "unknown",
+      risk: false,
+      reason: "DoomFilter could not produce a clear real-or-fake conclusion for this video."
+    };
   }
 
   function formatForensicsCorr(corr) {
@@ -821,63 +890,39 @@
     }
     state.lastDeepfakeAnalysis = analysis;
     var status = String(analysis.status || "").toUpperCase();
-    var verdict = String(analysis.verdict || "").toUpperCase();
     var lipStatus = String(analysis.lip_sync_status || "").toUpperCase();
-    var score = Number(analysis.deepfake_score);
-    // Trust the backend verdict (the single source of truth); never invent a
-    // second, conflicting threshold in the UI (that caused "REAL • 45%").
-    var risk =
-      verdict === "DEEPFAKE_DETECTED" ||
-      verdict === "SUSPICIOUS_MANIPULATION";
+    var conclusion = describeForensics(analysis);
     els.forensicsPanel.dataset.state = status ? status.toLowerCase() : "unknown";
-    els.forensicsPanel.dataset.risk = risk ? "true" : "false";
+    setForensicsPanel(
+      conclusion.stateText,
+      conclusion.headline,
+      conclusion.kind,
+      conclusion.reason,
+      conclusion.risk
+    );
 
-    var stateText = verdict && verdict !== "UNKNOWN" ? verdict.replace(/_/g, " ") : status || "NOT RUN";
-    els.forensicsState.textContent = stateText;
-
-    if (status === "FAILED" || status === "SKIPPED" || verdict === "UNKNOWN") {
-      els.faceIntegrityValue.textContent = "\u2014";
-      els.faceIntegrityValue.dataset.kind = "unknown";
-    } else if (verdict === "NO_FACE_DETECTED") {
-      els.faceIntegrityValue.textContent = "NO FACE";
-      els.faceIntegrityValue.dataset.kind = "unknown";
-    } else if (Number.isFinite(score)) {
-      els.faceIntegrityValue.textContent = (risk ? "DEEPFAKE RISK" : "REAL") + formatForensicsPercent(score);
-      els.faceIntegrityValue.dataset.kind = risk ? "risk" : "real";
-    } else if (verdict === "AUTHENTIC") {
-      els.faceIntegrityValue.textContent = "REAL";
-      els.faceIntegrityValue.dataset.kind = "real";
-    } else {
-      els.faceIntegrityValue.textContent = "—";
-      els.faceIntegrityValue.dataset.kind = "unknown";
+    if (els.lipSyncValue) {
+      if (lipStatus === "LIP_SYNC_MISMATCH") {
+        els.lipSyncValue.textContent = "MISMATCH" + formatForensicsCorr(analysis.lip_sync_correlation);
+        els.lipSyncValue.dataset.kind = "mismatch";
+      } else if (lipStatus === "SYNCED") {
+        els.lipSyncValue.textContent = "SYNCED" + formatForensicsCorr(analysis.lip_sync_correlation);
+        els.lipSyncValue.dataset.kind = "synced";
+      } else if (lipStatus === "NO_SPEECH") {
+        els.lipSyncValue.textContent = "NO SPEECH";
+        els.lipSyncValue.dataset.kind = "unknown";
+      } else {
+        els.lipSyncValue.textContent = "\u2014";
+        els.lipSyncValue.dataset.kind = "unknown";
+      }
     }
-
-    if (lipStatus === "LIP_SYNC_MISMATCH") {
-      els.lipSyncValue.textContent = "MISMATCH" + formatForensicsCorr(analysis.lip_sync_correlation);
-      els.lipSyncValue.dataset.kind = "mismatch";
-    } else if (lipStatus === "SYNCED") {
-      els.lipSyncValue.textContent = "SYNCED" + formatForensicsCorr(analysis.lip_sync_correlation);
-      els.lipSyncValue.dataset.kind = "synced";
-    } else if (lipStatus === "NO_SPEECH") {
-      els.lipSyncValue.textContent = "NO SPEECH";
-      els.lipSyncValue.dataset.kind = "unknown";
-    } else {
-      els.lipSyncValue.textContent = "—";
-      els.lipSyncValue.dataset.kind = "unknown";
-    }
-    if (risk) {
-      els.forensicsPanel.dataset.risk = "true";
+    if (els.lipDot) {
+      els.lipDot.dataset.kind = (els.lipSyncValue && els.lipSyncValue.dataset.kind) || "unknown";
     }
     // SKIPPED (fact-check-only mode placeholder) must not fire lightning
     // mid-scan; completion paths call maybeFireLightning() explicitly.
     if (status === "COMPLETED") {
       maybeFireLightning();
-    }
-    if (els.faceDot) {
-      els.faceDot.dataset.kind = els.faceIntegrityValue.dataset.kind || "unknown";
-    }
-    if (els.lipDot) {
-      els.lipDot.dataset.kind = els.lipSyncValue.dataset.kind || "unknown";
     }
   }
 
@@ -2512,11 +2557,14 @@
       return {
         frames_base64: response.frames_base64.slice(0, 8),
         timestamps_sec: Array.isArray(response.timestamps_sec) ? response.timestamps_sec.slice(0, 8) : [],
-        capture_source: "canvas"
+        capture_source: "canvas",
+        page_metadata: response.page_metadata || null
       };
     }
     if (response && response.tainted) {
-      return captureFramesViaTab(tab, response);
+      var tabFrames = await captureFramesViaTab(tab, response);
+      tabFrames.page_metadata = response.page_metadata || null;
+      return tabFrames;
     }
     return empty;
   }
@@ -2586,6 +2634,9 @@
         deepfakePayload.frame_timestamps_sec = captured.timestamps_sec.slice(0, 8);
         deepfakePayload.capture_source = captured.capture_source || undefined;
       }
+      if (captured.page_metadata) {
+        deepfakePayload.page_metadata = captured.page_metadata;
+      }
       var data = await requestJson(
         "/analyze-deepfake",
         {
@@ -2614,28 +2665,20 @@
         deepfake_analysis: analysis,
         triggers: triggers
       };
+      var conclusion = describeForensics(analysis);
       renderForensics(analysis);
       renderVerdictReport(timeline);
       renderPipelineSteps([{
         step_id: "deepfake",
         status: "done",
         message:
-          "Deepfake forensics: " + String(analysis.verdict || "UNKNOWN").replace(/_/g, " ") +
+          "Deepfake check: " + conclusion.stateText +
           (triggers.length ? " \u2014 checkpoint armed" : ""),
         elapsed_sec: Math.floor((Date.now() - startedAt) / 1000)
       }]);
       maybeFireLightning();
 
       var verdict = String(analysis.verdict || "UNKNOWN").toUpperCase();
-      var risk = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION";
-      var ensembleNote = "";
-      var aiPct = Number(analysis.ai_generated_score);
-      var facePct = Number(analysis.face_swap_score);
-      var ensembleParts = [];
-      if (Number.isFinite(aiPct)) ensembleParts.push("AI-generated " + Math.floor(Math.max(0, Math.min(1, aiPct)) * 100) + "%");
-      if (Number.isFinite(facePct)) ensembleParts.push("Face-swap " + Math.floor(Math.max(0, Math.min(1, facePct)) * 100) + "%");
-      if (analysis.capture_source) ensembleParts.push("via " + String(analysis.capture_source));
-      if (ensembleParts.length) ensembleNote = " " + ensembleParts.join(" \u00b7 ") + ".";
       var armNote = "";
       if (triggers.length) {
         try {
@@ -2654,24 +2697,12 @@
       if (seq !== state.actionSeq) {
         return;
       }
-      if (risk) {
-        setStatus(
-          "error",
-          verdict === "DEEPFAKE_DETECTED" ? "Deepfake detected" : "Suspicious manipulation",
-          (analysis.reason || "Face and lip-sync forensics flagged manipulation.") + ensembleNote + armNote
-        );
+      if (conclusion.risk) {
+        setStatus("error", conclusion.headline, conclusion.reason + armNote);
       } else if (verdict === "NO_FACE_DETECTED") {
-        setStatus(
-          "success",
-          "No face detected",
-          "No clear face was found in the sampled windows, so deepfake detection is inconclusive." + ensembleNote + armNote
-        );
+        setStatus("success", conclusion.headline, conclusion.reason + armNote);
       } else {
-        setStatus(
-          "success",
-          "No deepfake detected",
-          (analysis.reason || "The sampled faces look authentic.") + ensembleNote + armNote
-        );
+        setStatus("success", conclusion.headline, conclusion.reason + armNote);
       }
     } catch (error) {
       if (seq !== state.actionSeq || (error && error.code === "aborted")) {
@@ -2680,7 +2711,13 @@
       clearStatusTimers();
       renderPipelineSteps([]);
       setStatus("error", "Deepfake scan failed", friendlyError(error));
-      setForensicsPanel("FAILED", "\u2014", "unknown", "\u2014", "unknown", false);
+      setForensicsPanel(
+        "FAILED",
+        "CHECK FAILED",
+        "unknown",
+        "The deepfake check could not be completed. Try again.",
+        false
+      );
     } finally {
       clearStatusTimers();
       if (seq === state.actionSeq) {
