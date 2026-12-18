@@ -76,12 +76,51 @@ jobs:
       - name: Write release notes header
         run: |
           cat > release-notes.md <<'EOF'
-          ## Direct download — fastest way to try
+          ## Install DoomFilter ${{ steps.ver.outputs.version }} — Windows · macOS · Linux
 
-          - **Chrome / Brave / Edge:** download `doomfilter-chrome-${{ steps.ver.outputs.version }}.zip` from this release, unzip it, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the unzipped folder.
-          - **Firefox:** download `doomfilter-firefox-${{ steps.ver.outputs.version }}.xpi` from this release and open it with Firefox (or use `about:debugging` → **Load Temporary Add-on** and pick `manifest.json` from the unzipped XPI contents).
-          - **Backend (Docker):** `docker pull ghcr.io/dishudhalwal12/doomcheck-backend:latest` then `docker run -p 8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12/doomcheck-backend:latest` (copy `backend/.env.example` to `backend/.env` and add your LLM key first).
-          - Verify downloads with `SHA256SUMS.txt` from this release.
+          DoomFilter is two pieces: the **browser extension** (below, from this release's assets) and the **local backend** (Docker package or source). The extension talks to the backend at `http://127.0.0.1:8000` — install both.
+
+          ### 1) Extension package
+
+          Download `doomfilter-chrome-${{ steps.ver.outputs.version }}.zip` (Chrome / Brave / Edge) or `doomfilter-firefox-${{ steps.ver.outputs.version }}.xpi` (Firefox) from the Assets of this release, unzip it (every OS below), then load it — the folder you select must contain `manifest.json`:
+
+          **Windows**
+          1. Right-click the `.zip` → **Extract All…** (or in PowerShell: `Expand-Archive .\doomfilter-chrome-${{ steps.ver.outputs.version }}.zip -DestinationPath .\doomfilter`)
+          2. Chrome/Brave/Edge: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, select the extracted `doomfilter` folder, then pin DoomFilter to the toolbar.
+          3. Firefox: unzip the `.xpi` the same way, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and pick `manifest.json` inside the extracted folder. (Temporary add-ons unload on Firefox restart — reload with the same steps after a restart.)
+
+          **macOS**
+          1. Double-click the `.zip` to extract it (or run `unzip doomfilter-chrome-${{ steps.ver.outputs.version }}.zip` in Terminal).
+          2. Chrome/Brave/Edge: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, select the extracted folder, then pin DoomFilter to the toolbar.
+          3. Firefox: unzip the `.xpi` the same way, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and pick `manifest.json` inside the extracted folder (reload after Firefox restarts).
+
+          **Linux**
+          1. Extract it with your file manager, or run `unzip doomfilter-chrome-${{ steps.ver.outputs.version }}.zip` in a terminal.
+          2. Chrome/Brave/Edge: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, select the extracted folder, then pin DoomFilter to the toolbar.
+          3. Firefox: unzip the `.xpi` the same way, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and pick `manifest.json` inside the extracted folder (reload after Firefox restarts).
+
+          Optional checksum check against `SHA256SUMS.txt` — Windows (PowerShell): `(Get-FileHash .\doomfilter-chrome-${{ steps.ver.outputs.version }}.zip).Hash` · macOS: `shasum -a 256 doomfilter-chrome-${{ steps.ver.outputs.version }}.zip` · Linux: `sha256sum -c SHA256SUMS.txt`
+
+          ### 2) Backend package (Docker — Windows · macOS · Linux)
+
+          Prerequisites: **Windows** — Docker Desktop with the WSL 2 backend; **macOS** — Docker Desktop; **Linux** — Docker Engine plus the Compose plugin (see https://docs.docker.com/get-docker/). The image has every model baked in at a pinned revision, so after the first pull it runs fully offline (fact-checking additionally calls your own LLM provider).
+
+          ```bash
+          git clone https://github.com/dishudhalwal12/doomCheck.git && cd doomCheck
+          # Windows (PowerShell):  Copy-Item backend/.env.example backend/.env
+          # macOS / Linux (bash):  cp backend/.env.example backend/.env
+          # then edit backend/.env — set LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
+          # (fact-check only; deepfake detection works with no LLM key)
+
+          docker pull ghcr.io/dishudhalwal12/doomcheck-backend:latest
+          docker run -d --name doomfilter-backend -p 127.0.0.1:8000:8000 --env-file backend/.env ghcr.io/dishudhalwal12/doomcheck-backend:latest
+          ```
+
+          Verify it is up — macOS/Linux: `curl http://127.0.0.1:8000/health` · Windows (PowerShell): `Invoke-RestMethod http://127.0.0.1:8000/health` — expect `"deepfake_status": "ACTIVE_LOCAL"`. Stop it with `docker stop doomfilter-backend && docker rm doomfilter-backend`. To upgrade: `docker pull …:latest`, stop/remove the old container, and run the `docker run` command again. Make sure port 8000 is free first.
+
+          ### 3) Alternative — build backend + load extension from source
+
+          After cloning the repo: **Windows** — `powershell -ExecutionPolicy Bypass -File .\run.ps1` · **macOS/Linux** — `./run.sh` · **any OS** — `docker compose up --build -d`. Then load the extension from the repo's `extension/` folder exactly as in step 1 (no zip needed), and check `curl http://127.0.0.1:8000/health`.
 
           ---
           EOF
