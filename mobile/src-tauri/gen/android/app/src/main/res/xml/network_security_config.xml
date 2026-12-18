@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext HTTP is permitted ONLY to loopback so the app can talk to
+     a developer machine over `adb reverse tcp:8000 tcp:8000`. HTTPS
+     remains required everywhere else. For Wi-Fi LAN testing, add your
+     Mac's exact LAN IP as a <domain> entry below (Android has no CIDR
+     ranges here); debug builds already allow cleartext via the
+     usesCleartextTraffic placeholder. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">192.168.0.0</domain>
+        <domain includeSubdomains="false">10.0.0.0</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

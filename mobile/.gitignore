@@ -1,0 +1,32 @@
+# Dependencies & build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/android/app/build/
+src-tauri/gen/apple/build/
+
+# Secrets & signing
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+*.pem
+*.key
+keystore.properties
+
+# Generated mobile projects are checked in (gen/android, gen/apple);
+# local Gradle/Xcode state is not.
+.gradle/
+xcuserdata/
+*.xcuserstate
+DerivedData/
+
+# Logs & OS/editor files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

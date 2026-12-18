@@ -1,0 +1,29 @@
+/* DoomCheck mobile design tokens — matte black luxury system. */
+:root {
+  color-scheme: dark;
+
+  --dc-canvas: #000000;
+  --dc-sheet: #141518;
+  --dc-card: #1d1f23;
+  --dc-chip-bg: #1a1b1f;
+  --dc-chip-border: rgba(255, 255, 255, 0.08);
+  --dc-specular: rgba(255, 255, 255, 0.07);
+  --dc-pill-dark: #1c1d20;
+
+  --dc-text: #ffffff;
+  --dc-text-2: #8e8e93;
+  --dc-text-3: #636366;
+
+  --dc-verified: #6bbf73;
+  --dc-verified-strong: #22c55e;
+  --dc-flagged: #e11d48;
+  --dc-flagged-soft: #fb7185;
+  --dc-stone: #b5a092;
+
+  --dc-font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter",
+    system-ui, sans-serif;
+  --dc-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --dc-sheet-radius: 32px;
+  --dc-card-radius: 20px;
+}
