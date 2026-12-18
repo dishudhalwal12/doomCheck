@@ -199,7 +199,13 @@ class OpenCVLiveTracker:
     def _create_tracker(
         self, session: _Session, frame: Any, box_px: tuple[int, int, int, int]
     ) -> bool:
-        for name, factory in _native_tracker_factories():
+        factories = _native_tracker_factories()
+        # CSRT/KCF first (most precise); then template-verified PyrLK,
+        # which tracks accurately even on contrib-less CI builds where
+        # MIL drifts on low-texture targets; MIL is the last resort.
+        preferred = [f for f in factories if f[0] != "OpenCV MIL"]
+        mil = [f for f in factories if f[0] == "OpenCV MIL"]
+        for name, factory in preferred:
             try:
                 tracker = factory()
                 if _tracker_init(tracker, frame, box_px):
@@ -209,7 +215,19 @@ class OpenCVLiveTracker:
                     return True
             except Exception:
                 continue
-        return self._init_pyr_lk(session, frame, box_px)
+        if self._init_pyr_lk(session, frame, box_px):
+            return True
+        for name, factory in mil:
+            try:
+                tracker = factory()
+                if _tracker_init(tracker, frame, box_px):
+                    session.tracker = tracker
+                    session.tracker_name = name
+                    session.kind = "native"
+                    return True
+            except Exception:
+                continue
+        return False
 
     def _pyr_lk_step(self, session: _Session, frame: Any) -> tuple[bool, tuple[float, float, float, float] | None]:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

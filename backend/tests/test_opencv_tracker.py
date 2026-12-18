@@ -52,6 +52,30 @@ def test_opencv_tracker_tracks_moving_target():
     assert mgr.active_session_count == 0
 
 
+def test_opencv_tracker_pyr_lk_tracks_without_contrib(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import opencv_tracker as tracker_module
+    from opencv_tracker import OpenCVLiveTracker
+
+    # Simulate a contrib-less CI build: no CSRT/KCF/MIL factories at all.
+    monkeypatch.setattr(tracker_module, "_native_tracker_factories", lambda: [])
+    mgr = OpenCVLiveTracker()
+    init = mgr.init_session(
+        _frame_bytes(cv2, np, 40), {"x": 0.125, "y": 0.3, "w": 0.1875, "h": 0.3}
+    )
+    assert init["tracker_name"] == "OpenCV PyrLK Optical Flow"
+    sid = init["session_id"]
+    last_box = init["box"]
+    for i in range(1, 5):
+        res = mgr.update_session(sid, _frame_bytes(cv2, np, 40 + i * 8, 60 + i * 3))
+        assert res["tracking"] is True, res
+        assert res["box"]["x"] == pytest.approx((40 + i * 8) / 320, abs=0.04), res
+        last_box = res["box"]
+    assert last_box["x"] > init["box"]["x"] + 0.07
+    assert mgr.close_session(sid) is True
+
+
 def test_opencv_tracker_no_fallback_on_corrupt_frame():
     pytest.importorskip("cv2")
     pytest.importorskip("numpy")
