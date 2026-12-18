@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://www.youtube.com/watch?v=GsRZRENzRKk&autoplay=1" target="_blank" rel="noopener noreferrer">
-    <img src="docs/assets/demo-preview.gif" alt="DoomFilter 1-Minute Demo — Click to Watch on YouTube" width="100%" />
+    <img src="docs/assets/demo-preview.webp" alt="DoomFilter 1-Minute Demo — Click to Watch on YouTube" width="100%" />
   </a>
 </p>
 <p align="center">
