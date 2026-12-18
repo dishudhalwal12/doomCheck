@@ -19,8 +19,9 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 if [ -x "$BACKEND_DIR/.venv/bin/python" ]; then
   PY="$BACKEND_DIR/.venv/bin/python"
-elif [ -x "$ROOT_DIR/../DoomCheck/backend/.venv/bin/python" ]; then
-  PY="$ROOT_DIR/../DoomCheck/backend/.venv/bin/python"
+elif [ -x "$ROOT_DIR/../../../Downloads/DoomCheck/backend/.venv/bin/python" ]; then
+  # Orca worktree layout: reuse the main clone's venv read-only.
+  PY="$ROOT_DIR/../../../Downloads/DoomCheck/backend/.venv/bin/python"
 else
   PY="$(command -v python3)"
 fi
