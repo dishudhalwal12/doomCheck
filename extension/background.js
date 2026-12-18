@@ -366,8 +366,35 @@
     }
   }
 
+  function formatScanClock(seconds) {
+    var total = Math.max(0, Math.floor(Number(seconds) || 0));
+    return Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
+  }
+
+  function notifyDeepfakeProgress(tabId, status, message, startedAt, url) {
+    if (!tabId) return;
+    notifyTab(tabId, {
+      type: "DOOMFILTER_SCAN_PROGRESS",
+      videoId: videoIdFromUrl(url || ""),
+      scan: {
+        status: status,
+        videoId: videoIdFromUrl(url || ""),
+        startedAt: startedAt || Date.now(),
+        armed: 0,
+        steps: [{
+          step_id: "deepfake",
+          status: status === "running" ? "running" : "done",
+          message: message,
+          elapsed_sec: 0
+        }]
+      }
+    });
+  }
+
   async function startDeepfakeScan(request) {
     var tabId = request.tabId;
+    if (tabId === undefined || tabId === null) tabId = request.senderTabId;
+    if (tabId === undefined || tabId === null) tabId = request.tabIdFromSender;
     var url = String(request.url || (request.payload && request.payload.url) || "");
     var payload = request.payload && typeof request.payload === "object" ? request.payload : { url: url };
     if (activeDeepfakes.has(tabId)) {
@@ -387,6 +414,11 @@
       updatedAt: Date.now()
     };
     await persistDeepfake(state, controller);
+    var progressMessage = "Analyzing deepfake frames\u2026";
+    if (payload && payload.start_sec !== undefined && payload.start_sec !== null && payload.end_sec !== undefined && payload.end_sec !== null) {
+      progressMessage = "Analyzing ROI frames (" + formatScanClock(payload.start_sec) + "\u2013" + formatScanClock(payload.end_sec) + ")\u2026";
+    }
+    notifyDeepfakeProgress(tabId, "running", progressMessage, state.startedAt, url);
     try {
       // MV3 keepalive: periodic storage writes reset the idle timer while
       // the (non-streaming) fetch is outstanding. No stall abort here:
@@ -401,7 +433,14 @@
         try { controller.abort(); } catch (error) {}
       }, DEEPFAKE_TIMEOUT_MS);
       var headers = { "Content-Type": "application/json" };
-      if (request.apiKey) headers["X-API-Key"] = request.apiKey;
+      var apiKey = request.apiKey || "";
+      if (!apiKey) {
+        try {
+          var storedKey = await ext.storage.local.get({ doomfilterApiKey: "" });
+          apiKey = (storedKey && storedKey.doomfilterApiKey) || "";
+        } catch (error) { apiKey = ""; }
+      }
+      if (apiKey) headers["X-API-Key"] = String(apiKey);
       var response = await fetch(BACKEND_URL + "/analyze-deepfake", {
         method: "POST",
         headers: headers,
@@ -428,6 +467,14 @@
           videoId: videoIdFromUrl(url)
         });
       }
+      notifyDeepfakeProgress(tabId, "complete", "Deepfake scan complete", state.startedAt, url);
+      notifyTab(tabId, {
+        type: "DOOMFILTER_DEEPFAKE_RESULT",
+        videoId: videoIdFromUrl(url),
+        url: url,
+        deepfake_analysis: data.deepfake_analysis || null,
+        triggers: triggers
+      });
     } catch (error) {
       if (error && error.name === "AbortError") {
         if (activeDeepfakes.get(tabId) !== controller) {
@@ -442,6 +489,7 @@
         state.error = error && error.message ? String(error.message) : "Can't reach the DoomFilter backend.";
       }
       state.updatedAt = Date.now();
+      notifyDeepfakeProgress(tabId, "complete", "Deepfake scan finished", state.startedAt, url);
     } finally {
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -453,8 +501,25 @@
 
   ext.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     if (!message || typeof message !== "object") return false;
+    if (message.type === "DOOMFILTER_CAPTURE_TAB_SHOT") {
+      var shotWindowId = (sender && sender.tab && typeof sender.tab.windowId === "number")
+        ? sender.tab.windowId
+        : (typeof message.windowId === "number" ? message.windowId : null);
+      if (!ext.tabs || typeof ext.tabs.captureVisibleTab !== "function" || shotWindowId === null) {
+        sendResponse({ ok: false, error: "capture-unavailable" });
+        return false;
+      }
+      ext.tabs.captureVisibleTab(shotWindowId, { format: "jpeg", quality: 82 }).then(function (dataUrl) {
+        sendResponse({ ok: Boolean(dataUrl), dataUrl: dataUrl || null });
+      }, function (error) {
+        sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+      });
+      return true;
+    }
     if (message.type === "DOOMFILTER_DEEPFAKE_SCAN") {
-      startDeepfakeScan(message).then(function (state) {
+      var scanTabId = message.tabId ?? (sender && sender.tab ? sender.tab.id : undefined);
+      var scanRequest = Object.assign({}, message, { tabId: scanTabId });
+      startDeepfakeScan(scanRequest).then(function (state) {
         sendResponse({
           ok: state.status === "complete",
           data: state.data || null,
@@ -704,6 +769,17 @@
       }
       if (typeof df.face_swap_score === "number") {
         lines.push("Face-swap: " + pct(df.face_swap_score));
+      }
+      if (df.provenance && df.provenance.generative_found) {
+        lines.push("Metadata: C2PA generative credentials found");
+      } else if (df.provenance && df.provenance.c2pa_present) {
+        lines.push("Metadata: C2PA present (camera/generic)");
+      }
+      if (Array.isArray(df.forensic_tags) && df.forensic_tags.length) {
+        lines.push("Tags: " + df.forensic_tags.join(" \u00b7 "));
+      }
+      if (df.plain_reason) {
+        lines.push(df.plain_reason);
       }
       lines.push("Status: " + (df.status || "UNKNOWN"));
       var msg = lines.join("\n");

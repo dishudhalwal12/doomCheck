@@ -71,6 +71,7 @@
       platform: "other",
       platformLabel: "NO TAB",
       scanSupported: false,
+      deepfakeSupported: false,
       detail: "Open a YouTube, X, or Instagram video to analyze."
     };
 
@@ -90,6 +91,7 @@
         platform: "other",
         platformLabel: "BROWSER PAGE",
         scanSupported: false,
+        deepfakeSupported: false,
         detail: "Browser pages can't be scanned or scripted. Open a YouTube, X, or Instagram video."
       };
     }
@@ -109,6 +111,7 @@
         platform: "youtube",
         platformLabel: videoId ? "YOUTUBE" : "YOUTUBE · NO VIDEO",
         scanSupported: Boolean(videoId),
+        deepfakeSupported: Boolean(videoId),
         detail: videoId
           ? "Ready to fact-check or detect deepfakes in this YouTube video."
           : "Open an individual video or Short to enable scanning and deepfake detection."
@@ -121,6 +124,7 @@
         platform: "x",
         platformLabel: isPost ? "X / TWITTER" : "X / TWITTER · NO POST",
         scanSupported: isPost,
+        deepfakeSupported: isPost,
         detail: isPost
           ? "Ready to fact-check or detect deepfakes in this X video post."
           : "Open an individual post with a video to enable scanning and deepfake detection."
@@ -138,6 +142,7 @@
         platform: "instagram",
         platformLabel: isInstagramVideo ? "INSTAGRAM" : "INSTAGRAM · NO VIDEO",
         scanSupported: isInstagramVideo,
+        deepfakeSupported: isInstagramVideo,
         detail: isInstagramVideo
           ? "Ready to fact-check or detect deepfakes in this Instagram reel or video post."
           : "Open an individual reel or video post to enable scanning and deepfake detection."
@@ -148,6 +153,7 @@
       platform: "other",
       platformLabel: "OTHER PAGE",
       scanSupported: false,
+      deepfakeSupported: false,
       detail: "Open a YouTube, X/Twitter, or Instagram video to fact-check or detect deepfakes."
     };
   }
@@ -243,6 +249,8 @@
     els.forensicsState = document.getElementById("forensicsState");
     els.faceIntegrityValue = document.getElementById("faceIntegrityValue");
     els.lipSyncValue = document.getElementById("lipSyncValue");
+    els.forensicTags = document.getElementById("forensicTags");
+    els.forensicPlain = document.getElementById("forensicPlain");
     els.verdictReportPanel = document.getElementById("verdictReportPanel");
     els.verdictSummaryPill = document.getElementById("verdictSummaryPill");
     els.verdictReportList = document.getElementById("verdictReportList");
@@ -387,6 +395,42 @@
       els.forensicsPanel.dataset.state = "idle";
     }
     setForensicsPanel("NOT RUN", "—", "unknown", "—", "unknown", false);
+    if (els.forensicTags) {
+      els.forensicTags.textContent = "";
+    }
+    if (els.forensicPlain) {
+      els.forensicPlain.textContent = "";
+      els.forensicPlain.hidden = true;
+    }
+  }
+
+  var FORENSIC_RISK_TAGS = {
+    "FACE SWAP": true,
+    "AI GENERATED": true,
+    "VOICE CLONE": true,
+    "LIP-SYNC MISMATCH": true,
+    "SYNTHETIC ARTIFACTS": true,
+    "AI METADATA / C2PA": true,
+    "PLATFORM AI LABEL": true
+  };
+
+  function renderForensicTags(analysis) {
+    if (els.forensicTags) {
+      els.forensicTags.textContent = "";
+      var tags = analysis && Array.isArray(analysis.forensic_tags) ? analysis.forensic_tags : [];
+      tags.forEach(function (tag) {
+        var pill = document.createElement("span");
+        pill.className = "forensic-tag" + (FORENSIC_RISK_TAGS[String(tag)] ? " is-risk" : " is-context");
+        pill.textContent = String(tag);
+        els.forensicTags.appendChild(pill);
+      });
+    }
+    if (els.forensicPlain) {
+      var plain = analysis && analysis.plain_verdict ? String(analysis.plain_verdict) : "";
+      var reason = analysis && analysis.plain_reason ? String(analysis.plain_reason) : "";
+      els.forensicPlain.textContent = plain ? plain + (reason ? " \u2014 " + reason : "") : "";
+      els.forensicPlain.hidden = !plain;
+    }
   }
 
   function setForensicsAnalyzing() {
@@ -491,7 +535,10 @@
     if (!triggers.length) {
       var empty = document.createElement("div");
       empty.className = "verdict-item";
-      if (isDeepfakePipeline) {
+      if (isDeepfakePipeline && df.plain_verdict) {
+        empty.textContent = String(df.plain_verdict) + (df.plain_reason ? " \u2014 " + String(df.plain_reason) : "") +
+          (Array.isArray(df.forensic_tags) && df.forensic_tags.length ? " [" + df.forensic_tags.join(" \u00b7 ") + "]" : "");
+      } else if (isDeepfakePipeline) {
         if (dfVerdict === "NO_FACE_DETECTED") {
           empty.textContent = "No clear face was found in the sampled video windows, so deepfake detection is inconclusive.";
         } else if (dfVerdict === "SUSPICIOUS_MANIPULATION") {
@@ -713,6 +760,20 @@
       dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
       dfRow.style.fontWeight = "600";
       body.appendChild(dfRow);
+      if (df.plain_reason) {
+        var dfPlain = document.createElement("div");
+        dfPlain.textContent = String(df.plain_reason);
+        dfPlain.style.color = "rgba(245, 245, 247, 0.85)";
+        body.appendChild(dfPlain);
+      }
+      if (Array.isArray(df.forensic_tags) && df.forensic_tags.length) {
+        var dfTags = document.createElement("div");
+        dfTags.textContent = df.forensic_tags.join(" \u00b7 ");
+        dfTags.style.color = "rgba(245, 245, 247, 0.7)";
+        dfTags.style.fontSize = "11px";
+        dfTags.style.letterSpacing = "0.06em";
+        body.appendChild(dfTags);
+      }
     }
 
     if (!triggers.length) {
@@ -865,6 +926,7 @@
       els.lipSyncValue.textContent = "—";
       els.lipSyncValue.dataset.kind = "unknown";
     }
+    renderForensicTags(analysis);
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
     }
@@ -887,7 +949,7 @@
     // While a scan is running the Scan button becomes Cancel Scan, so it must
     // stay enabled; the deepfake action still waits for the scan to finish.
     els.scanBtn.disabled = !info.scanSupported || (state.busy && !scanning);
-    els.deepfakeBtn.disabled = state.busy || !info.scanSupported;
+    els.deepfakeBtn.disabled = state.busy || !(info.deepfakeSupported || info.scanSupported);
     if (els.floatBtn) {
       els.floatBtn.disabled = !state.lastTimeline;
     }
@@ -899,7 +961,7 @@
           ? "Working…"
           : "Fact-check claims in this video with live web search and arm checkpoints"
       : info.detail;
-    els.deepfakeBtn.title = info.scanSupported
+    els.deepfakeBtn.title = info.deepfakeSupported || info.scanSupported
       ? state.busy
         ? "Working…"
         : "Run deepfake face and lip-sync forensics on this video"
@@ -1083,6 +1145,17 @@
     if (/Failed to fetch|NetworkError|Load failed/i.test(message)) {
       return "Can't reach the DoomFilter backend. Start it with: cd backend && python main.py";
     }
+    if (
+      (state.tabInfo && (state.tabInfo.platform === "x" || state.tabInfo.platform === "instagram")) &&
+      /transcript|caption|audio|yt-dlp|login|403|sign in/i.test(message) &&
+      !/YTDLP_COOKIES_FROM_BROWSER/.test(message)
+    ) {
+      return (
+        message +
+        " X/Instagram audio may be blocked by a login wall \u2014 set YTDLP_COOKIES_FROM_BROWSER=chrome in backend/.env, " +
+        "or use Detect Deepfake, which works directly on browser frames."
+      );
+    }
     return message;
   }
 
@@ -1214,7 +1287,7 @@
       await ext.scripting.insertCSS({ target: { tabId: tabId }, files: ["overlay.css"] });
       await ext.scripting.executeScript({
         target: { tabId: tabId },
-        files: ["stickers.js", "content.js"]
+        files: ["stickers.js", "roi_utils.js", "content.js"]
       });
     } catch (error) {
       var message = error && error.message ? error.message : String(error);
@@ -1852,10 +1925,11 @@
     try {
       var response = await ext.tabs.sendMessage(tabId, { type: "DOOMFILTER_GET_LIVE_CAPTIONS" });
       var segments = sanitizeExtensionSegments(response && response.segments);
+      var trackSource = response && response.transcript_source === "browser_text_tracks";
       return {
         segments: segments,
-        source: segments.length >= 3 ? "live-captions" : "failed",
-        debugReason: segments.length >= 3 ? "live-dom" : "live-captions-" + segments.length + "-segs",
+        source: segments.length >= 3 ? (trackSource ? "browser_text_tracks" : "live-captions") : "failed",
+        debugReason: segments.length >= 3 ? (trackSource ? "text-tracks" : "live-dom") : "live-captions-" + segments.length + "-segs",
         elapsedMs: Date.now() - startedAt
       };
     } catch (error) {
@@ -2090,7 +2164,7 @@
       var existingScan = await fetchBackgroundScanState(tab.id);
       if (
         isLiveBackgroundScan(existingScan) &&
-        existingScan.url === canonicalizeScanUrl(tab.url)
+        existingScan.url === canonicalizeScanUrl(state.resolvedVideoUrl || tab.url)
       ) {
         console.log("[DoomFilter] scan transport: background (resuming)", existingScan.url);
         attachToBackgroundScan(tab, existingScan);
@@ -2099,7 +2173,7 @@
       var scanMessage = {
         type: "DOOMFILTER_START_SCAN",
         tabId: tab.id,
-        url: canonicalizeScanUrl(tab.url),
+        url: canonicalizeScanUrl(state.resolvedVideoUrl || tab.url),
         video_title: cleanVideoTitle(tab) || undefined,
         apiKey: state.apiKeyValue
       };
@@ -2154,7 +2228,7 @@
 
     var seq = ++state.actionSeq;
     var tabId = tab.id;
-    var requestUrl = canonicalizeScanUrl(tab.url);
+    var requestUrl = canonicalizeScanUrl(state.resolvedVideoUrl || tab.url);
 
     clearStatusTimers();
     renderPipelineSteps([]);
@@ -2654,14 +2728,33 @@
     }
     var tab = state.activeTab;
     var info = state.tabInfo;
-    if (!tab || typeof tab.url !== "string" || !info.scanSupported) {
+    if (!tab || typeof tab.url !== "string" || !(info.deepfakeSupported || info.scanSupported)) {
       setStatus("error", "Open a video first", info.detail || "This tab can't be deepfake-scanned.");
       return;
     }
 
+    // Precision flow: open the on-video ROI studio and close the popup so
+    // the whole player is unobstructed. Any injection/ack failure falls
+    // through to the background capture flow below.
+    try {
+      await ensureContentScript(tab.id);
+      var pickerAck = await ext.tabs.sendMessage(tab.id, {
+        type: "DOOMFILTER_OPEN_ROI_PICKER",
+        url: state.resolvedVideoUrl || canonicalizeScanUrl(tab.url),
+        video_title: cleanVideoTitle(tab) || undefined,
+        apiKey: state.apiKeyValue || undefined
+      });
+      if (pickerAck && pickerAck.ok) {
+        window.close();
+        return;
+      }
+    } catch (pickerError) {
+      /* fall through to the popup-driven capture flow */
+    }
+
     var seq = ++state.actionSeq;
     var tabId = tab.id;
-    var requestUrl = canonicalizeScanUrl(tab.url);
+    var requestUrl = canonicalizeScanUrl(state.resolvedVideoUrl || tab.url);
     var startedAt = Date.now();
 
     clearStatusTimers();
@@ -2835,6 +2928,47 @@
     return String(tab.id) + "|" + (typeof tab.url === "string" ? tab.url : "");
   }
 
+  // X/IG feed pages are not canonical video URLs, but the visible feed
+  // <video> is scannable: ping content for its permalink. With a permalink
+  // both actions enable; without one, Detect Deepfake (pure browser-frame
+  // capture) still enables while fact-check stays gated.
+  async function probeFeedVideo(tab) {
+    var info = state.tabInfo;
+    if (!tab || typeof tab.id !== "number" || !info || info.scanSupported) {
+      return;
+    }
+    if (info.platform !== "x" && info.platform !== "instagram") {
+      return;
+    }
+    if (!ext.tabs || typeof ext.tabs.sendMessage !== "function") {
+      return;
+    }
+    var pong = null;
+    try {
+      pong = await ext.tabs.sendMessage(tab.id, { type: "DOOMFILTER_PING" });
+    } catch (error) {
+      return;
+    }
+    if (!pong || !pong.ok || !pong.videoFound) {
+      return;
+    }
+    if (state.activeTab !== tab) {
+      return;
+    }
+    var resolved = typeof pong.resolvedVideoUrl === "string" && pong.resolvedVideoUrl ? pong.resolvedVideoUrl : null;
+    state.resolvedVideoUrl = resolved;
+    state.tabInfo = Object.assign({}, info, {
+      deepfakeSupported: true,
+      scanSupported: Boolean(resolved),
+      platformLabel: info.platform === "x" ? "X \u00b7 FEED VIDEO" : "INSTAGRAM \u00b7 REEL",
+      detail: resolved
+        ? "Feed video ready: fact-check or detect deepfakes on the visible video."
+        : "Detect Deepfake works on this feed video. Open the post or reel to fact-check it."
+    });
+    renderTab();
+    syncControls();
+  }
+
   async function refreshActiveTab() {
     var tab = null;
     try {
@@ -2862,6 +2996,7 @@
         state.abortController = null;
       }
       setBusy(false, null);
+      state.resolvedVideoUrl = null;
       state.lastTimeline = null;
       if (els.verdictReportPanel) {
         els.verdictReportPanel.hidden = true;
@@ -2876,6 +3011,7 @@
     } else {
       syncControls();
     }
+    probeFeedVideo(tab).catch(function () {});
     // Surface a background deepfake scan persisted for this tab (e.g. the
     // popup was closed mid-scan and reopened).
     restoreDeepfakeState(tab).catch(function () {});
@@ -2961,7 +3097,8 @@
       var pctText = "";
       if (Number.isFinite(fake)) pctText += " Fake " + Math.round(Math.max(0, Math.min(1, fake)) * 100) + "%";
       if (Number.isFinite(real)) pctText += " \u00b7 Real " + Math.round(Math.max(0, Math.min(1, real)) * 100) + "%";
-      resultEl.textContent = "\"" + fileLabel + "\" \u2014 " + verdict + pctText + (data && data.duration_sec ? " \u00b7 " + Number(data.duration_sec).toFixed(1) + "s analyzed" : "");
+      var tagSuffix = data && Array.isArray(data.forensic_tags) && data.forensic_tags.length ? " \u00b7 " + data.forensic_tags.join(" \u00b7 ") : "";
+      resultEl.textContent = "\"" + fileLabel + "\" \u2014 " + verdict + pctText + (data && data.duration_sec ? " \u00b7 " + Number(data.duration_sec).toFixed(1) + "s analyzed" : "") + tagSuffix;
       if (verdict.indexOf("CLONE") >= 0 || verdict.indexOf("SUSPICIOUS") >= 0) {
         resultEl.dataset.kind = "danger";
       } else if (data && data.status === "COMPLETED") {

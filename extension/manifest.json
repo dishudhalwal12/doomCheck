@@ -52,6 +52,7 @@
       ],
       "js": [
         "stickers.js",
+        "roi_utils.js",
         "content.js"
       ],
       "css": [

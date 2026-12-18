@@ -154,7 +154,9 @@
     potReadyLocationKey: null,
     liveCaptionSegments: [],
     liveCaptionLocationKey: null,
-    liveCaptionWindow: null
+    liveCaptionWindow: null,
+    roiStudio: null,
+    roiResultCard: null
   };
 
   // -------------------------------------------------------------------------
@@ -253,6 +255,18 @@
         var igMatch = path.match(/^\/(?:reel|reels|p|tv)\/([^/]+)/);
         if (igMatch) {
           return "ig:" + igMatch[1];
+        }
+      }
+
+      var isXHost = host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com");
+      var isIgHost = host === "instagram.com" || host.endsWith(".instagram.com") || host === "instagr.am" || host.endsWith(".instagr.am");
+      if (isXHost || isIgHost) {
+        // Feed pages: key checkpoints/studio lifetime to the resolved
+        // permalink so scrolling to the next post disarms cleanly.
+        var resolvedFeed = null;
+        try { resolvedFeed = resolveActiveVideoPermalink(); } catch (error) { resolvedFeed = null; }
+        if (resolvedFeed) {
+          return (isXHost ? "xfeed:" : "igfeed:") + resolvedFeed;
         }
       }
 
@@ -2658,6 +2672,273 @@
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
+  function platformForCurrentHost() {
+    var host = String((window.location && window.location.hostname) || "").toLowerCase();
+    if (host.indexOf("youtube.com") !== -1 || host.indexOf("youtu.be") !== -1) return "youtube";
+    if (host.indexOf("x.com") !== -1 || host.indexOf("twitter.com") !== -1) return "x";
+    if (host.indexOf("instagram.com") !== -1 || host.indexOf("instagr.am") !== -1) return "instagram";
+    return "other";
+  }
+
+  function closestContainerWith(el, selector) {
+    var node = el;
+    for (var depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+      if (node.tagName && String(node.tagName).toLowerCase() === "article") {
+        return node;
+      }
+      if (node.querySelector) {
+        var found = null;
+        try { found = node.querySelector(selector); } catch (error) { found = null; }
+        if (found && depth > 0) {
+          return node;
+        }
+      }
+    }
+    return el && el.closest ? el.closest("article") : null;
+  }
+
+  // Canonical permalink for the video currently on screen. Feed pages
+  // (X home/profile/search, IG /reels/ scroll) resolve through the article
+  // or reel container that wraps the picked <video> element.
+  function resolveActiveVideoPermalink() {
+    try {
+      var host = String((window.location && window.location.hostname) || "").toLowerCase();
+      var path = window.location.pathname || "/";
+      if (host.indexOf("youtube.com") !== -1 || host.indexOf("youtu.be") !== -1) {
+        var ytId = null;
+        try { ytId = new URLSearchParams(window.location.search).get("v"); } catch (error) { ytId = null; }
+        if (!ytId) {
+          var ytParts = path.split("/").filter(Boolean);
+          if (ytParts.length >= 2 && ["shorts", "live", "embed", "v"].indexOf(ytParts[0]) !== -1) {
+            ytId = ytParts[1];
+          } else if (ytParts.length >= 1 && host.indexOf("youtu.be") !== -1) {
+            ytId = ytParts[0];
+          }
+        }
+        return ytId ? "https://www.youtube.com/watch?v=" + ytId : null;
+      }
+      if (host.indexOf("x.com") !== -1 || host.indexOf("twitter.com") !== -1) {
+        var statusParts = path.split("/").filter(Boolean);
+        var statusIndex = statusParts.indexOf("status") !== -1 ? statusParts.indexOf("status") : statusParts.indexOf("statuses");
+        if (statusIndex > 0 && statusParts[statusIndex + 1]) {
+          return "https://x.com/" + statusParts[statusIndex - 1] + "/status/" + statusParts[statusIndex + 1];
+        }
+        if (statusIndex === 0 && statusParts[1]) {
+          return "https://x.com/i/status/" + statusParts[1];
+        }
+        var video = pickCaptureVideo();
+        var article = video ? closestContainerWith(video, 'a[href*="/status/"]') : null;
+        if (article) {
+          var links = article.querySelectorAll('a[href*="/status/"]');
+          for (var i = 0; i < links.length; i += 1) {
+            var href = links[i].href || "";
+            if (href.indexOf("/analytics") !== -1 || href.indexOf("/photo/") !== -1) {
+              continue;
+            }
+            var linkParts = [];
+            try { linkParts = new URL(href).pathname.split("/").filter(Boolean); } catch (error) { linkParts = []; }
+            var linkStatusIndex = linkParts.indexOf("status") !== -1 ? linkParts.indexOf("status") : linkParts.indexOf("statuses");
+            if (linkStatusIndex > 0 && linkParts[linkStatusIndex + 1]) {
+              return "https://x.com/" + linkParts[linkStatusIndex - 1] + "/status/" + linkParts[linkStatusIndex + 1];
+            }
+          }
+        }
+        return null;
+      }
+      if (host.indexOf("instagram.com") !== -1 || host.indexOf("instagr.am") !== -1) {
+        var igParts = path.split("/").filter(Boolean);
+        if (igParts.length >= 2 && ["reel", "reels", "p", "tv"].indexOf(igParts[0]) !== -1) {
+          if (igParts[1] && igParts[1] !== "audio") {
+            return "https://www.instagram.com/reel/" + igParts[1] + "/";
+          }
+          return window.location.href.split("#")[0];
+        }
+        var igVideo = pickCaptureVideo();
+        var node = igVideo;
+        for (var depth = 0; node && depth < 7; depth += 1, node = node.parentElement) {
+          var link = null;
+          try { link = node.querySelector ? node.querySelector('a[href*="/reel/"], a[href*="/p/"], a[href*="/tv/"]') : null; } catch (error) { link = null; }
+          if (link && link.href) {
+            var linkPath = "";
+            try { linkPath = new URL(link.href).pathname; } catch (error) { linkPath = ""; }
+            var linkIgParts = linkPath.split("/").filter(Boolean);
+            if (linkIgParts.length >= 2 && ["reel", "reels", "p", "tv"].indexOf(linkIgParts[0]) !== -1 && linkIgParts[1] && linkIgParts[1] !== "audio") {
+              return "https://www.instagram.com/reel/" + linkIgParts[1] + "/";
+            }
+          }
+        }
+        return null;
+      }
+    } catch (error) {
+      return null;
+    }
+    return null;
+  }
+
+  function scopedPageText(selectors, maxElements) {
+    var chunks = [];
+    try {
+      for (var s = 0; s < selectors.length; s += 1) {
+        var els = document.querySelectorAll(selectors[s]);
+        var limit = Math.min(els.length, maxElements || 3);
+        for (var i = 0; i < limit; i += 1) {
+          var text = cleanText(els[i].textContent, 4000);
+          if (text) chunks.push(text);
+        }
+        if (chunks.length) break;
+      }
+    } catch (error) {
+      /* best-effort */
+    }
+    return chunks.join(" ").toLowerCase();
+  }
+
+  function detectPlatformAiDisclosure() {
+    var result = { detected: false, label: null };
+    try {
+      var platform = platformForCurrentHost();
+      var scopes = [];
+      var phrases = [];
+      if (platform === "youtube") {
+        scopes = ["#meta-contents", "ytd-watch-metadata-block", "#above-the-fold", "#description-inner", "ytd-expandable-video-description-renderer"];
+        phrases = ["altered or synthetic content", "significantly edited or digitally generated", "digitally generated"];
+      } else if (platform === "instagram") {
+        scopes = ["article header", "article", "header"];
+        phrases = ["made with ai", "ai info"];
+      } else if (platform === "x") {
+        scopes = ["article"];
+        phrases = ["manipulated media", "synthetic media", "ai-generated media", "ai-generated"]; 
+      } else {
+        return result;
+      }
+      var text = scopedPageText(scopes, 3);
+      if (!text && platform === "x") {
+        var video = pickCaptureVideo();
+        var article = video ? closestContainerWith(video, "a") : null;
+        if (article) text = cleanText(article.textContent, 4000).toLowerCase();
+      }
+      for (var i = 0; i < phrases.length; i += 1) {
+        if (text.indexOf(phrases[i]) !== -1) {
+          result = { detected: true, label: phrases[i] };
+          break;
+        }
+      }
+    } catch (error) {
+      /* best-effort */
+    }
+    return result;
+  }
+
+  function collectTextTrackSegments() {
+    var segments = [];
+    try {
+      var video = pickCaptureVideo();
+      if (!video || !video.textTracks) {
+        return segments;
+      }
+      for (var t = 0; t < video.textTracks.length; t += 1) {
+        var track = video.textTracks[t];
+        if (!track || (track.kind !== "captions" && track.kind !== "subtitles")) {
+          continue;
+        }
+        var cues = track.cues;
+        if (!cues || !cues.length) {
+          continue;
+        }
+        var limit = Math.min(cues.length, 2000);
+        for (var i = 0; i < limit; i += 1) {
+          var cue = cues[i];
+          var text = cleanText(cue && cue.text, 1000);
+          if (!text) {
+            continue;
+          }
+          var start = Number(cue.startTime) || 0;
+          var prev = segments[segments.length - 1];
+          if (prev && Math.abs(prev.start - start) < 0.001 && prev.text === text) {
+            continue;
+          }
+          segments.push({ start: start, end: Number(cue.endTime) || start, text: text });
+        }
+        if (segments.length) {
+          break;
+        }
+      }
+    } catch (error) {
+      return segments;
+    }
+    return segments;
+  }
+
+  function sendRuntimeMessage(message) {
+    return new Promise(function (resolve) {
+      try {
+        var pending = ext.runtime.sendMessage(message);
+        if (pending && typeof pending.then === "function") {
+          pending.then(function (value) { resolve(value || null); }, function () { resolve(null); });
+        } else {
+          resolve(pending || null);
+        }
+      } catch (error) {
+        resolve(null);
+      }
+    });
+  }
+
+  function seekVideoTo(video, targetSec, timeoutMs) {
+    return new Promise(function (resolve) {
+      if (!video || !Number.isFinite(Number(targetSec))) {
+        resolve(false);
+        return;
+      }
+      var target = Number(targetSec);
+      if (Math.abs((Number(video.currentTime) || 0) - target) < 0.01 && video.readyState >= 2) {
+        resolve(true);
+        return;
+      }
+      var settled = false;
+      var timer = window.setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        video.removeEventListener("seeked", onSeeked);
+        resolve(false);
+      }, Math.max(50, Number(timeoutMs) || 900));
+      function onSeeked() {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(true);
+      }
+      video.addEventListener("seeked", onSeeked);
+      try {
+        video.currentTime = target;
+      } catch (error) {
+        window.clearTimeout(timer);
+        video.removeEventListener("seeked", onSeeked);
+        resolve(false);
+      }
+    });
+  }
+
+  function nextTwoFrames() {
+    return new Promise(function (resolve) {
+      var count = 0;
+      var raf = typeof window.requestAnimationFrame === "function" ? window.requestAnimationFrame.bind(window) : null;
+      if (!raf) {
+        window.setTimeout(resolve, 32);
+        return;
+      }
+      function step() {
+        count += 1;
+        if (count >= 2) {
+          resolve();
+        } else {
+          raf(step);
+        }
+      }
+      raf(step);
+    });
+  }
+
   function pickCaptureVideo() {
     // Largest *visible* (viewport-clipped) ready video wins — essential on
     // virtualised X/IG feeds with several stacked <video> elements. The
@@ -2714,10 +2995,225 @@
     } catch (error) {
       /* metadata is best-effort; never break capture */
     }
-    return { platform: platform, is_verified_account: isVerified, author_name: author };
+    return {
+      platform: platform,
+      is_verified_account: isVerified,
+      author_name: author,
+      platform_ai_disclosure: detectPlatformAiDisclosure()
+    };
   }
 
+  // Range-seek capture (ROI studio + direct background launch): seeks to
+  // evenly spaced timestamps in [startSec, endSec] with a 900ms per-seek
+  // safety timeout, captures full frames (the backend applies crop_box
+  // exactly once), and falls back to tab screenshots when the canvas is
+  // CORS-tainted (common on X/Instagram media hosts). Without a range this
+  // delegates to the proven playhead capture below.
   async function captureVideoFrames(message) {
+    var startSec = message && message.startSec !== undefined && message.startSec !== null ? Number(message.startSec) : null;
+    var endSec = message && message.endSec !== undefined && message.endSec !== null ? Number(message.endSec) : null;
+    var hasRange = Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec;
+    if (!hasRange) {
+      return captureVideoFramesPlayhead(message || {});
+    }
+    var video = pickCaptureVideo();
+    if (!video) {
+      return { ok: false, error: "no-video" };
+    }
+    var roi = window.DoomFilterROI || null;
+    var count = Math.max(1, Math.min(6, Number(message.count) || 6));
+    var targets = roi && roi.evenlySpacedTimestamps
+      ? roi.evenlySpacedTimestamps(startSec, endSec, count)
+      : [startSec];
+    var maxLongEdge = Math.max(480, Math.min(960, Number(message.maxWidth) || 960));
+    var quality = Math.max(0.5, Math.min(0.85, Number(message.quality) || 0.85));
+    var originalTime = Number(video.currentTime) || 0;
+    var canvas = document.createElement("canvas");
+    var context = canvas.getContext("2d");
+    if (!context) {
+      return { ok: false, error: "canvas-unavailable" };
+    }
+    var frames = [];
+    var timestamps = [];
+    try {
+      for (var i = 0; i < targets.length; i++) {
+        await seekVideoTo(video, targets[i], 900);
+        await nextTwoFrames();
+        if (!(video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0)) {
+          continue;
+        }
+        var scale = Math.min(1, maxLongEdge / Math.max(1, video.videoWidth, video.videoHeight));
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        var dataUrl = null;
+        try {
+          context.drawImage(video, 0, 0, canvas.width, canvas.height);
+          var pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+          var luminance = 0;
+          var samples = 0;
+          for (var p = 0; p < pixels.length; p += 64) {
+            luminance += pixels[p] * 0.299 + pixels[p + 1] * 0.587 + pixels[p + 2] * 0.114;
+            samples += 1;
+          }
+          if (samples > 0 && luminance / samples < 2) {
+            continue;
+          }
+          var qualities = [quality, 0.7, 0.55];
+          for (var qi = 0; qi < qualities.length; qi++) {
+            dataUrl = canvas.toDataURL("image/jpeg", qualities[qi]);
+            var approxBytes = Math.floor(dataUrl.length * 0.75);
+            if (approxBytes <= 480000 || qi === qualities.length - 1) {
+              break;
+            }
+          }
+        } catch (error) {
+          var rect = video.getBoundingClientRect();
+          return {
+            ok: false,
+            tainted: true,
+            video_rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+            device_pixel_ratio: window.devicePixelRatio || 1,
+            paused: Boolean(video.paused),
+            current_time: targets[i],
+            seek_targets: targets,
+            page_metadata: extractPageAuthenticityMetadata()
+          };
+        }
+        if (!dataUrl) {
+          continue;
+        }
+        var comma = dataUrl.indexOf(",");
+        frames.push(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
+        timestamps.push(targets[i]);
+      }
+    } finally {
+      try {
+        if (video.isConnected) {
+          video.currentTime = originalTime;
+        }
+      } catch (error) { /* best-effort restore */ }
+    }
+    if (!frames.length) {
+      return { ok: false, error: "no-frames", page_metadata: extractPageAuthenticityMetadata() };
+    }
+    return {
+      ok: true,
+      frames_base64: frames,
+      timestamps_sec: timestamps,
+      capture_source: "canvas",
+      page_metadata: extractPageAuthenticityMetadata()
+    };
+  }
+
+  // Tainted-canvas fallback that works with the popup closed: hide the ROI
+  // studio, let Chrome paint (two rAFs), take up to 3 tab screenshots at
+  // least 600ms apart (Chrome quota), and crop each to the rendered video
+  // picture rect on a local canvas.
+  async function captureFramesViaTabShots(video, taintInfo) {
+    var frames = [];
+    var timestamps = [];
+    var hiddenHost = null;
+    if (state.roiStudio && state.roiStudio.host) {
+      hiddenHost = state.roiStudio.host;
+      hiddenHost.style.visibility = "hidden";
+    }
+    try {
+      await nextTwoFrames();
+      var targets = (taintInfo && Array.isArray(taintInfo.seek_targets) && taintInfo.seek_targets.length)
+        ? taintInfo.seek_targets.slice()
+        : [Number(video.currentTime) || 0];
+      if (targets.length > 3) {
+        targets = [targets[0], targets[Math.floor(targets.length / 2)], targets[targets.length - 1]];
+      }
+      var roi = window.DoomFilterROI || null;
+      for (var i = 0; i < targets.length; i++) {
+        if (i > 0) {
+          await sleepMs(600);
+        }
+        await seekVideoTo(video, targets[i], 900);
+        await nextTwoFrames();
+        var shot = await sendRuntimeMessage({ type: "DOOMFILTER_CAPTURE_TAB_SHOT" });
+        if (!shot || !shot.ok || !shot.dataUrl) {
+          continue;
+        }
+        var image = await loadImageFromDataUrl(shot.dataUrl);
+        if (!image) {
+          continue;
+        }
+        var rect = video.getBoundingClientRect();
+        var fitted = String(getComputedStyle(video).objectFit || "contain");
+        var elementRect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+        var rendered = roi && roi.computeRenderedVideoRect
+          ? roi.computeRenderedVideoRect({ width: rect.width, height: rect.height }, video.videoWidth, video.videoHeight, fitted)
+          : { x: 0, y: 0, width: rect.width, height: rect.height };
+        var pictureRect = {
+          left: rect.left + rendered.x,
+          top: rect.top + rendered.y,
+          width: rendered.width,
+          height: rendered.height
+        };
+        var crop = roi && roi.computeScreenshotCrop
+          ? roi.computeScreenshotCrop({
+              rect: pictureRect,
+              viewportWidth: window.innerWidth || document.documentElement.clientWidth || 1,
+              viewportHeight: window.innerHeight || document.documentElement.clientHeight || 1,
+              shotWidth: image.naturalWidth || image.width,
+              shotHeight: image.naturalHeight || image.height
+            })
+          : null;
+        if (!crop) {
+          continue;
+        }
+        var maxLongEdge = 960;
+        var scale = Math.min(1, maxLongEdge / Math.max(1, crop.width, crop.height));
+        var canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(crop.width * scale));
+        canvas.height = Math.max(1, Math.round(crop.height * scale));
+        var context = canvas.getContext("2d");
+        if (!context) {
+          continue;
+        }
+        context.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height);
+        var dataUrl = null;
+        var qualities = [0.82, 0.7, 0.55];
+        for (var qi = 0; qi < qualities.length; qi++) {
+          dataUrl = canvas.toDataURL("image/jpeg", qualities[qi]);
+          if (Math.floor(dataUrl.length * 0.75) <= 480000 || qi === qualities.length - 1) {
+            break;
+          }
+        }
+        if (!dataUrl) {
+          continue;
+        }
+        var comma = dataUrl.indexOf(",");
+        frames.push(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
+        timestamps.push(Number(targets[i]) || 0);
+        void elementRect;
+      }
+    } catch (error) {
+      /* screenshot fallback is best-effort; empty frames fail honestly */
+    } finally {
+      if (hiddenHost) {
+        hiddenHost.style.visibility = "";
+      }
+    }
+    return { frames_base64: frames, timestamps_sec: timestamps };
+  }
+
+  function loadImageFromDataUrl(dataUrl) {
+    return new Promise(function (resolve) {
+      try {
+        var image = new Image();
+        image.onload = function () { resolve(image); };
+        image.onerror = function () { resolve(null); };
+        image.src = dataUrl;
+      } catch (error) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function captureVideoFramesPlayhead(message) {
     var video = pickCaptureVideo();
     if (!video) {
       return { ok: false, error: "no-video" };
@@ -2819,6 +3315,641 @@
     };
   }
 
+  // -----------------------------------------------------------------------
+  // ROI selection studio: on-video crop box + dual-handle time-range
+  // picker mounted in an overlay host locked to the <video> rect. All
+  // geometry lives in roi_utils.js (rendered-picture space) so the
+  // normalized crop aligns 1:1 with intrinsic frames and screenshots.
+  // -----------------------------------------------------------------------
+
+  var ROI_RISK_TAGS = {
+    "FACE SWAP": true,
+    "AI GENERATED": true,
+    "VOICE CLONE": true,
+    "LIP-SYNC MISMATCH": true,
+    "SYNTHETIC ARTIFACTS": true,
+    "AI METADATA / C2PA": true,
+    "PLATFORM AI LABEL": true
+  };
+
+  function positionHostToVideo(host, video) {
+    if (!host || !video || !video.isConnected) {
+      return false;
+    }
+    var fs = getFullscreenElement();
+    var fsIsMount = Boolean(fs && fs !== video && fs.nodeType === 1 && typeof fs.appendChild === "function");
+    var containerMount = null;
+    if (!fsIsMount) {
+      try { containerMount = getPlayerContainer(video); } catch (error) { containerMount = null; }
+    }
+    var containerIsMount = Boolean(containerMount && containerMount !== video && containerMount !== fs);
+    var mount = fsIsMount ? fs : containerIsMount ? containerMount : getNormalMount();
+    if (!mount) {
+      return false;
+    }
+    if (host.parentNode !== mount) {
+      try { mount.appendChild(host); } catch (error) { return false; }
+    }
+    var popoverActive = false;
+    if (fsIsMount) {
+      host.classList.add("doomfilter-overlay-host--fullscreen");
+      popoverActive = ensureHostPopover(host);
+    } else {
+      host.classList.remove("doomfilter-overlay-host--fullscreen");
+      releaseHostPopover(host);
+    }
+    var rect = video.getBoundingClientRect();
+    if (fsIsMount || containerIsMount) {
+      var mountRect = mount.getBoundingClientRect();
+      var x1 = Math.max(rect.left, mountRect.left);
+      var y1 = Math.max(rect.top, mountRect.top);
+      var x2 = Math.min(rect.right, mountRect.right);
+      var y2 = Math.min(rect.bottom, mountRect.bottom);
+      var width = Math.max(0, x2 - x1);
+      var height = Math.max(0, y2 - y1);
+      if (width < 2 || height < 2) {
+        host.style.visibility = "hidden";
+        return false;
+      }
+      if (popoverActive) {
+        try {
+          if (typeof host.style.removeProperty === "function") {
+            host.style.removeProperty("left");
+            host.style.removeProperty("top");
+            host.style.removeProperty("width");
+            host.style.removeProperty("height");
+          }
+        } catch (error) { /* ignore */ }
+      } else {
+        host.style.setProperty("position", "absolute", "important");
+        host.style.setProperty("left", (x1 - mountRect.left) + "px", "important");
+        host.style.setProperty("top", (y1 - mountRect.top) + "px", "important");
+        host.style.setProperty("width", width + "px", "important");
+        host.style.setProperty("height", height + "px", "important");
+      }
+      host.style.visibility = "visible";
+      return true;
+    }
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    var vx1 = Math.max(0, rect.left);
+    var vy1 = Math.max(0, rect.top);
+    var vx2 = Math.min(viewportWidth, rect.right);
+    var vy2 = Math.min(viewportHeight, rect.bottom);
+    if (vx2 - vx1 < 2 || vy2 - vy1 < 2) {
+      host.style.visibility = "hidden";
+      return false;
+    }
+    host.style.setProperty("position", "fixed", "important");
+    host.style.setProperty("left", vx1 + "px", "important");
+    host.style.setProperty("top", vy1 + "px", "important");
+    host.style.setProperty("width", (vx2 - vx1) + "px", "important");
+    host.style.setProperty("height", (vy2 - vy1) + "px", "important");
+    host.style.visibility = "visible";
+    return true;
+  }
+
+  function updateRoiBoxEl(st) {
+    if (!st || !st.boxEl) return;
+    var box = st.box || { x: 0, y: 0, w: 1, h: 1 };
+    st.boxEl.style.left = (box.x * 100) + "%";
+    st.boxEl.style.top = (box.y * 100) + "%";
+    st.boxEl.style.width = (box.w * 100) + "%";
+    st.boxEl.style.height = (box.h * 100) + "%";
+    st.boxEl.style.display = st.fullFrame ? "none" : "";
+  }
+
+  function syncRoiToggles(st) {
+    if (!st || !st.els) return;
+    if (st.els.fullBtn) {
+      st.els.fullBtn.setAttribute("aria-pressed", String(Boolean(st.fullFrame)));
+      st.els.fullBtn.classList.toggle("is-on", Boolean(st.fullFrame));
+    }
+    if (st.els.audioBtn) {
+      st.els.audioBtn.setAttribute("aria-pressed", String(Boolean(st.includeAudioLipsync)));
+      st.els.audioBtn.classList.toggle("is-on", Boolean(st.includeAudioLipsync));
+    }
+    updateRoiBoxEl(st);
+  }
+
+  function updateRoiRangeUI(st) {
+    if (!st || !st.els) return;
+    var roi = window.DoomFilterROI || null;
+    if (st.els.rangeWrap) st.els.rangeWrap.hidden = st.isLive;
+    if (st.els.liveLabel) st.els.liveLabel.hidden = !st.isLive;
+    if (st.els.startInput && !st.isLive) st.els.startInput.value = String(st.startSec);
+    if (st.els.endInput && !st.isLive) st.els.endInput.value = String(st.endSec);
+    if (st.els.badge) {
+      st.els.badge.textContent = st.isLive
+        ? "Current Moment (Live)"
+        : roi && roi.formatRangeBadge
+          ? roi.formatRangeBadge(st.startSec, st.endSec)
+          : "";
+    }
+  }
+
+  function positionRoiStudio() {
+    var st = state.roiStudio;
+    if (!st) return;
+    var video = st.video;
+    if (!video || !video.isConnected) {
+      closeRoiStudio({ restore: false });
+      return;
+    }
+    if (getFullscreenElement() === video) {
+      closeRoiStudio({ restore: false });
+      return;
+    }
+    if (currentLocationKey() !== st.locationKey) {
+      closeRoiStudio({ restore: false });
+      return;
+    }
+    if (!positionHostToVideo(st.host, video)) {
+      return;
+    }
+    var roi = window.DoomFilterROI || null;
+    var hostRect = st.host.getBoundingClientRect();
+    var videoRect = video.getBoundingClientRect();
+    var fit = "contain";
+    try { fit = String(getComputedStyle(video).objectFit || "contain"); } catch (error) { fit = "contain"; }
+    var rendered = roi && roi.computeRenderedVideoRect
+      ? roi.computeRenderedVideoRect({ width: videoRect.width, height: videoRect.height }, video.videoWidth, video.videoHeight, fit)
+      : { x: 0, y: 0, width: videoRect.width, height: videoRect.height };
+    st.stage.style.left = (videoRect.left - hostRect.left + rendered.x) + "px";
+    st.stage.style.top = (videoRect.top - hostRect.top + rendered.y) + "px";
+    st.stage.style.width = Math.max(1, rendered.width) + "px";
+    st.stage.style.height = Math.max(1, rendered.height) + "px";
+  }
+
+  function startRoiLoop() {
+    var st = state.roiStudio;
+    if (!st || st.rafId) return;
+    var tick = function () {
+      if (!state.roiStudio || state.roiStudio !== st) return;
+      st.rafId = 0;
+      positionRoiStudio();
+      if (state.roiStudio === st) {
+        st.rafId = window.requestAnimationFrame(tick);
+      }
+    };
+    st.rafId = window.requestAnimationFrame(tick);
+  }
+
+  function closeRoiStudio(options) {
+    var st = state.roiStudio;
+    if (!st) return;
+    state.roiStudio = null;
+    if (st.rafId) {
+      try { cancelAnimationFrame(st.rafId); } catch (error) { /* ignore */ }
+      st.rafId = 0;
+    }
+    if (st.host) {
+      releaseHostPopover(st.host);
+      try { st.host.remove(); } catch (error) { /* ignore */ }
+    }
+    if (options && options.restore && st.video && st.video.isConnected && !st.wasPaused) {
+      try {
+        var played = st.video.play();
+        if (played && typeof played.catch === "function") played.catch(function () {});
+      } catch (error) { /* ignore */ }
+    }
+  }
+
+  function bindRoiInteractions(st) {
+    var host = st.host;
+    var stage = st.stage;
+    var boxEl = st.boxEl;
+    var drag = null;
+    function toNorm(event) {
+      var rect = stage.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      return {
+        x: (event.clientX - rect.left) / rect.width,
+        y: (event.clientY - rect.top) / rect.height
+      };
+    }
+    function applyBox(box) {
+      var roi = window.DoomFilterROI || null;
+      st.box = roi && roi.clampCropBox ? roi.clampCropBox(box) : box;
+      updateRoiBoxEl(st);
+    }
+    boxEl.addEventListener("pointerdown", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      var point = toNorm(event);
+      if (!point) return;
+      try { boxEl.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+      var handle = event.target && event.target.dataset ? event.target.dataset.handle : null;
+      drag = {
+        mode: handle ? "resize" : "move",
+        handle: handle,
+        startPoint: point,
+        startBox: Object.assign({}, st.box)
+      };
+    });
+    stage.addEventListener("pointerdown", function (event) {
+      if (event.target !== stage) return;
+      event.preventDefault();
+      event.stopPropagation();
+      var point = toNorm(event);
+      if (!point) return;
+      try { stage.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+      drag = { mode: "new", anchor: point };
+      st.fullFrame = false;
+      syncRoiToggles(st);
+      applyBox({ x: point.x, y: point.y, w: 0.15, h: 0.15 });
+    });
+    function onMove(event) {
+      if (!drag) return;
+      var point = toNorm(event);
+      if (!point) return;
+      var dx = point.x - drag.startPoint.x;
+      var dy = point.y - drag.startPoint.y;
+      if (drag.mode === "move") {
+        applyBox({
+          x: drag.startBox.x + dx,
+          y: drag.startBox.y + dy,
+          w: drag.startBox.w,
+          h: drag.startBox.h
+        });
+      } else if (drag.mode === "new") {
+        applyBox({
+          x: Math.min(drag.anchor.x, point.x),
+          y: Math.min(drag.anchor.y, point.y),
+          w: Math.abs(point.x - drag.anchor.x),
+          h: Math.abs(point.y - drag.anchor.y)
+        });
+      } else if (drag.mode === "resize") {
+        var box = Object.assign({}, drag.startBox);
+        var right = drag.startBox.x + drag.startBox.w;
+        var bottom = drag.startBox.y + drag.startBox.h;
+        if (drag.handle && drag.handle.indexOf("w") !== -1) {
+          box.x = drag.startBox.x + dx;
+          box.w = right - box.x;
+        }
+        if (drag.handle && drag.handle.indexOf("e") !== -1) {
+          box.w = drag.startBox.w + dx;
+        }
+        if (drag.handle && drag.handle.indexOf("n") !== -1) {
+          box.y = drag.startBox.y + dy;
+          box.h = bottom - box.y;
+        }
+        if (drag.handle && drag.handle.indexOf("s") !== -1) {
+          box.h = drag.startBox.h + dy;
+        }
+        applyBox(box);
+      }
+    }
+    function onUp() { drag = null; }
+    stage.addEventListener("pointermove", onMove);
+    boxEl.addEventListener("pointermove", onMove);
+    stage.addEventListener("pointerup", onUp);
+    boxEl.addEventListener("pointerup", onUp);
+    stage.addEventListener("pointercancel", onUp);
+    boxEl.addEventListener("pointercancel", onUp);
+    ["pointerdown", "mousedown", "mouseup", "click", "dblclick", "touchstart", "touchend", "wheel", "contextmenu"].forEach(function (type) {
+      host.addEventListener(type, function (event) { event.stopPropagation(); });
+    });
+    host.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRoiStudio({ restore: true });
+        return;
+      }
+      event.stopPropagation();
+    });
+    host.addEventListener("keyup", function (event) { event.stopPropagation(); });
+    function rangeHandler(which) {
+      return function () {
+        var roi = window.DoomFilterROI || null;
+        if (!roi || st.isLive) return;
+        var duration = Number(st.video.duration) || 0;
+        var input = which === "start" ? st.els.startInput : st.els.endInput;
+        var value = Number(input.value);
+        if (!Number.isFinite(value)) return;
+        var clamped = roi.clampRange(
+          which === "start" ? value : st.startSec,
+          which === "end" ? value : st.endSec,
+          duration
+        );
+        if (!clamped) return;
+        st.startSec = clamped.startSec;
+        st.endSec = clamped.endSec;
+        updateRoiRangeUI(st);
+        try {
+          st.video.currentTime = which === "start" ? st.startSec : st.endSec;
+        } catch (error) { /* ignore */ }
+      };
+    }
+    if (st.els.startInput) st.els.startInput.addEventListener("input", rangeHandler("start"));
+    if (st.els.endInput) st.els.endInput.addEventListener("input", rangeHandler("end"));
+    st.els.fullBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      st.fullFrame = !st.fullFrame;
+      syncRoiToggles(st);
+    });
+    st.els.audioBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      st.includeAudioLipsync = !st.includeAudioLipsync;
+      syncRoiToggles(st);
+    });
+    st.els.cancelBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      closeRoiStudio({ restore: true });
+    });
+    st.els.analyzeBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      analyzeRoiSelection();
+    });
+  }
+
+  async function openRoiStudio(options) {
+    options = options || {};
+    closeRoiStudio({ restore: true });
+    var video = null;
+    try { video = pickCaptureVideo(); } catch (error) { video = null; }
+    if (!video && state.video && state.video.isConnected) {
+      video = state.video;
+    }
+    if (!video || !video.isConnected) {
+      return { ok: false, error: "no-video" };
+    }
+    var roi = window.DoomFilterROI || null;
+    var duration = Number(video.duration);
+    var isLive = !Number.isFinite(duration) || duration <= 0;
+    var box = roi && roi.defaultCropBox ? roi.defaultCropBox() : { x: 0.16, y: 0.1, w: 0.68, h: 0.74 };
+    var range = isLive ? null : roi && roi.defaultRange ? roi.defaultRange(video.currentTime, duration) : null;
+    var wasPaused = Boolean(video.paused);
+    var host = document.createElement("div");
+    host.className = "doomfilter-overlay-host doomfilter-roi-host";
+    host.setAttribute("data-doomfilter", "roi-studio");
+    host.setAttribute("role", "dialog");
+    host.setAttribute("aria-label", "DoomFilter deepfake selection studio");
+    var stage = createEl("div", "doomfilter-roi-stage");
+    stage.setAttribute("aria-label", "Drag to select the region to analyze");
+    var boxEl = createEl("div", "doomfilter-roi-box");
+    ["nw", "ne", "sw", "se"].forEach(function (name) {
+      var handle = createEl("div", "doomfilter-roi-handle is-" + name);
+      handle.dataset.handle = name;
+      boxEl.appendChild(handle);
+    });
+    stage.appendChild(boxEl);
+    host.appendChild(stage);
+    var dock = createEl("div", "doomfilter-roi-dock");
+    var liveLabel = createEl("span", "doomfilter-roi-live", "Current Moment (Live)");
+    var rangeWrap = createEl("div", "doomfilter-roi-range");
+    var startInput = document.createElement("input");
+    startInput.type = "range";
+    startInput.className = "doomfilter-roi-range-input is-start";
+    startInput.min = "0";
+    startInput.max = String(isLive ? 0 : duration);
+    startInput.step = "0.1";
+    startInput.setAttribute("aria-label", "Selection start");
+    var endInput = document.createElement("input");
+    endInput.type = "range";
+    endInput.className = "doomfilter-roi-range-input is-end";
+    endInput.min = "0";
+    endInput.max = String(isLive ? 0 : duration);
+    endInput.step = "0.1";
+    endInput.setAttribute("aria-label", "Selection end");
+    rangeWrap.appendChild(startInput);
+    rangeWrap.appendChild(endInput);
+    var badge = createEl("span", "doomfilter-roi-badge", "");
+    var actions = createEl("div", "doomfilter-roi-actions");
+    var fullBtn = document.createElement("button");
+    fullBtn.type = "button";
+    fullBtn.className = "doomfilter-roi-chip";
+    fullBtn.textContent = "Full Frame";
+    fullBtn.setAttribute("aria-pressed", "false");
+    var audioBtn = document.createElement("button");
+    audioBtn.type = "button";
+    audioBtn.className = "doomfilter-roi-chip";
+    audioBtn.textContent = "+ Audio/Lip-Sync";
+    audioBtn.setAttribute("aria-pressed", "false");
+    audioBtn.title = "Also run the targeted voice-clone + lip-sync check on the selected range";
+    var analyzeBtn = document.createElement("button");
+    analyzeBtn.type = "button";
+    analyzeBtn.className = "doomfilter-roi-analyze";
+    analyzeBtn.textContent = "\u26a1 Analyze Selection";
+    var cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "doomfilter-roi-chip is-cancel";
+    cancelBtn.textContent = "\u2715 Cancel";
+    [fullBtn, audioBtn, analyzeBtn, cancelBtn].forEach(function (btn) { actions.appendChild(btn); });
+    dock.appendChild(liveLabel);
+    dock.appendChild(rangeWrap);
+    dock.appendChild(badge);
+    dock.appendChild(actions);
+    host.appendChild(dock);
+    var st = {
+      host: host,
+      stage: stage,
+      boxEl: boxEl,
+      video: video,
+      box: box,
+      fullFrame: false,
+      includeAudioLipsync: false,
+      isLive: isLive,
+      startSec: range ? range.startSec : Number(video.currentTime) || 0,
+      endSec: range ? range.endSec : Number(video.currentTime) || 0,
+      wasPaused: wasPaused,
+      locationKey: currentLocationKey(),
+      url: typeof options.url === "string" ? options.url : null,
+      apiKey: typeof options.apiKey === "string" ? options.apiKey : "",
+      videoTitle: typeof options.video_title === "string" ? options.video_title : "",
+      analyzing: false,
+      rafId: 0,
+      els: {
+        liveLabel: liveLabel,
+        rangeWrap: rangeWrap,
+        startInput: startInput,
+        endInput: endInput,
+        badge: badge,
+        fullBtn: fullBtn,
+        audioBtn: audioBtn,
+        analyzeBtn: analyzeBtn,
+        cancelBtn: cancelBtn
+      }
+    };
+    state.roiStudio = st;
+    try { video.pause(); } catch (error) { /* ignore */ }
+    bindRoiInteractions(st);
+    updateRoiBoxEl(st);
+    updateRoiRangeUI(st);
+    positionRoiStudio();
+    startRoiLoop();
+    return { ok: true };
+  }
+
+  function showRoiResultCard(analysis, triggers) {
+    if (state.roiResultCard) {
+      state.roiResultCard.dispose();
+    }
+    var video = state.video && state.video.isConnected ? state.video : null;
+    if (!video) {
+      try { video = pickCaptureVideo(); } catch (error) { video = null; }
+    }
+    if (!video) return;
+    var verdict = String((analysis && analysis.verdict) || "UNKNOWN").toUpperCase();
+    var danger = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION" ||
+      verdict === "VOICE_CLONE_DETECTED" || verdict === "AI_GENERATED";
+    var host = document.createElement("div");
+    host.className = "doomfilter-overlay-host doomfilter-roi-result-host doomfilter-theme-" + (danger ? "danger" : "verified");
+    host.setAttribute("data-doomfilter", "roi-result");
+    var card = createEl("div", "doomfilter-roi-result-card");
+    card.setAttribute("role", "status");
+    var title = createEl("span", "doomfilter-roi-result-title", String((analysis && analysis.plain_verdict) || verdict.replace(/_/g, " ")));
+    card.appendChild(title);
+    var reasonText = String((analysis && (analysis.plain_reason || analysis.reason)) || "");
+    if (reasonText) {
+      card.appendChild(createEl("p", "doomfilter-roi-result-reason", reasonText));
+    }
+    var tags = analysis && Array.isArray(analysis.forensic_tags) ? analysis.forensic_tags : [];
+    if (tags.length) {
+      var tagRow = createEl("div", "doomfilter-roi-result-tags");
+      tags.forEach(function (tag) {
+        var pill = createEl("span", "doomfilter-forensic-tag" + (ROI_RISK_TAGS[String(tag)] ? " is-risk" : " is-context"), String(tag));
+        tagRow.appendChild(pill);
+      });
+      card.appendChild(tagRow);
+    }
+    var closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "doomfilter-roi-result-close";
+    closeBtn.textContent = "\u2715";
+    closeBtn.setAttribute("aria-label", "Dismiss result");
+    card.appendChild(closeBtn);
+    host.appendChild(card);
+    var disposed = false;
+    var intervalId = 0;
+    var dismissTimer = 0;
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (intervalId) window.clearInterval(intervalId);
+      if (dismissTimer) window.clearTimeout(dismissTimer);
+      releaseHostPopover(host);
+      try { host.remove(); } catch (error) { /* ignore */ }
+      if (state.roiResultCard && state.roiResultCard.host === host) {
+        state.roiResultCard = null;
+      }
+    }
+    closeBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      dispose();
+    });
+    state.roiResultCard = { host: host, dispose: dispose };
+    positionHostToVideo(host, video);
+    intervalId = window.setInterval(function () {
+      if (!video.isConnected) {
+        dispose();
+        return;
+      }
+      positionHostToVideo(host, video);
+    }, 300);
+    dismissTimer = window.setTimeout(dispose, 14000);
+    void triggers;
+  }
+
+  async function analyzeRoiSelection() {
+    var st = state.roiStudio;
+    if (!st || st.analyzing) return;
+    st.analyzing = true;
+    var video = st.video;
+    var roi = window.DoomFilterROI || null;
+    var cropBox = st.fullFrame
+      ? { x: 0, y: 0, w: 1, h: 1 }
+      : roi && roi.clampCropBox
+        ? roi.clampCropBox(st.box)
+        : st.box;
+    var range = st.isLive ? null : { startSec: st.startSec, endSec: st.endSec };
+    var includeAudio = Boolean(st.includeAudioLipsync);
+    var apiKey = st.apiKey || "";
+    var requestUrl = st.url || resolveActiveVideoPermalink() || window.location.href;
+    var requestTitle = st.videoTitle || document.title || "";
+    closeRoiStudio({ restore: false });
+    var badgeText = range && roi && roi.formatRangeBadge ? roi.formatRangeBadge(range.startSec, range.endSec) : null;
+    handleScanProgress({
+      status: "running",
+      videoId: currentVideoId(),
+      startedAt: Date.now(),
+      armed: 0,
+      steps: [{
+        step_id: "deepfake",
+        status: "running",
+        message: badgeText ? "Analyzing ROI frames (" + badgeText + ")\u2026" : "Analyzing deepfake frames\u2026",
+        elapsed_sec: 0
+      }]
+    });
+    try {
+      var captureMessage = { count: 6, maxWidth: 960, quality: 0.85 };
+      if (range) {
+        captureMessage.startSec = range.startSec;
+        captureMessage.endSec = range.endSec;
+      }
+      var captured = await captureVideoFrames(captureMessage);
+      var frames = [];
+      var timestamps = [];
+      var captureSource = null;
+      if (captured && captured.ok) {
+        frames = captured.frames_base64 || [];
+        timestamps = captured.timestamps_sec || [];
+        captureSource = "canvas";
+      } else if (captured && captured.tainted) {
+        // Studio is already closed; screenshot shots need no hiding, but the
+        // helper still honors the two-rAF paint rule before each shot.
+        var shots = await captureFramesViaTabShots(video, captured);
+        frames = shots.frames_base64 || [];
+        timestamps = shots.timestamps_sec || [];
+        captureSource = frames.length ? "tab_capture" : null;
+      }
+      if (!frames.length) {
+        handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
+        showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN", plain_verdict: "UNKNOWN \u2014 COULD NOT VERIFY", plain_reason: "No frames could be captured from the selected region. Play the video and try again." }, []);
+        return;
+      }
+      var payload = {
+        url: requestUrl,
+        video_title: requestTitle ? String(requestTitle).slice(0, 300) : undefined,
+        video_frames: frames.slice(0, 8),
+        frame_timestamps_sec: timestamps.slice(0, 8),
+        capture_source: captureSource || undefined,
+        crop_box: cropBox,
+        page_metadata: extractPageAuthenticityMetadata()
+      };
+      if (range) {
+        payload.start_sec = range.startSec;
+        payload.end_sec = range.endSec;
+      }
+      if (includeAudio) {
+        payload.include_audio_lipsync = true;
+      }
+      var response = await sendRuntimeMessage({
+        type: "DOOMFILTER_DEEPFAKE_SCAN",
+        payload: payload,
+        apiKey: apiKey || undefined
+      });
+      if (response && response.ok && response.data) {
+        showRoiResultCard(response.data.deepfake_analysis || {}, response.data.triggers || []);
+        if (Array.isArray(response.data.triggers) && response.data.triggers.length && state.timeline) {
+          state.timeline.deepfake_analysis = response.data.deepfake_analysis || null;
+        }
+      } else {
+        handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
+        showRoiResultCard({
+          status: "FAILED",
+          verdict: "UNKNOWN",
+          plain_verdict: "UNKNOWN \u2014 COULD NOT VERIFY",
+          plain_reason: response && response.error ? String(response.error) : "Deepfake scan failed."
+        }, []);
+      }
+    } catch (error) {
+      handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
+      showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN" }, []);
+    }
+  }
+
   function registerMessageListener() {
     ext.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       if (!message || typeof message !== "object") {
@@ -2826,12 +3957,43 @@
       }
 
       if (message.type === "DOOMFILTER_PING") {
+        var pingVideo = state.video && state.video.isConnected ? state.video : null;
+        if (!pingVideo) {
+          try { pingVideo = pickCaptureVideo(); } catch (error) { pingVideo = null; }
+        }
+        var pingDuration = pingVideo ? Number(pingVideo.duration) : NaN;
         sendResponse({
           ok: true,
           armed: Boolean(state.timeline),
           checkpoints: state.triggers.length,
-          videoFound: Boolean(state.video && state.video.isConnected)
+          videoFound: Boolean(pingVideo),
+          duration: Number.isFinite(pingDuration) ? pingDuration : null,
+          currentTime: pingVideo ? Number(pingVideo.currentTime) || 0 : 0,
+          resolvedVideoUrl: resolveActiveVideoPermalink(),
+          platform: platformForCurrentHost(),
+          isLive: Boolean(pingVideo && (!Number.isFinite(pingDuration) || pingDuration <= 0))
         });
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_OPEN_ROI_PICKER") {
+        openRoiStudio(message).then(function (result) {
+          sendResponse(result || { ok: false, error: "picker-failed" });
+        }).catch(function (error) {
+          sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+        });
+        return true;
+      }
+
+      if (message.type === "DOOMFILTER_DEEPFAKE_RESULT") {
+        try {
+          if (messageVideoIdMatches(message) && message.deepfake_analysis) {
+            showRoiResultCard(message.deepfake_analysis, message.triggers || []);
+          }
+        } catch (error) {
+          /* result card is ambient; persisted popup state still renders */
+        }
+        sendResponse({ ok: true });
         return false;
       }
 
@@ -2898,6 +4060,11 @@
 
       if (message.type === "DOOMFILTER_GET_LIVE_CAPTIONS") {
         try {
+          var trackSegments = collectTextTrackSegments();
+          if (trackSegments.length >= 3) {
+            sendResponse({ ok: true, segments: trackSegments, transcript_source: "browser_text_tracks" });
+            return false;
+          }
           state.captionPollEnabledUntil = Date.now() + 30000;
           sendResponse({ ok: true, segments: getLiveCaptionSegments() });
         } catch (error) {
