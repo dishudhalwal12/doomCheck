@@ -237,6 +237,8 @@ class DeepfakeAnalysis(BaseModel):
     roi_applied: bool = False
     selected_window_sec: list[float] | None = None
     audio_clone_score: float | None = Field(default=None, ge=0, le=1)
+    model_trace: list[dict[str, Any]] = Field(default_factory=list)
+    face_detector_used: str | None = None
 
 
 class TimelineResponse(BaseModel):
@@ -662,15 +664,11 @@ def _is_platform_family_host(url: str) -> bool:
     return any(host == root or host.endswith(f".{root}") for root in roots)
 
 
-@app.post("/analyze-deepfake")
-def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request) -> dict:
-    """Independent deepfake detection pipeline (no LLM / fact-check required).
-
-    Samples multiple windows across the whole video, scores face crops with the
-    ViT deepfake model + FFT auxiliary signal, and returns the analysis plus an
-    optional deepfake overlay trigger.
-    """
-    _enforce_analyze_access(request)
+def _execute_deepfake_scan(
+    payload: AnalyzeDeepfakeRequest,
+    step_callback: Any = None,
+) -> dict:
+    """Shared deepfake scan body for the JSON and NDJSON-stream endpoints."""
     url = payload.url
     try:
         classify_video_url(url)
@@ -716,6 +714,8 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
             if payload.include_audio_lipsync:
                 extra_kwargs["include_audio_lipsync"] = True
                 extra_kwargs["url"] = url
+            if step_callback is not None:
+                extra_kwargs["step_callback"] = step_callback
             if payload.page_metadata is not None:
                 extra_kwargs["page_metadata"] = payload.page_metadata
             if valid_frames:
@@ -737,6 +737,8 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
                 _full_kwargs["windows"] = [[payload.start_sec, payload.end_sec]]
             if payload.crop_box is not None:
                 _full_kwargs["crop_box"] = payload.crop_box
+            if step_callback is not None:
+                _full_kwargs["step_callback"] = step_callback
             analysis = analyze_deepfake_video_full(url, **_full_kwargs)
     except Exception:
         logger.exception("Standalone deepfake scan failed for %s", url)
@@ -772,6 +774,73 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
         "deepfake_trigger": trigger,
         "triggers": triggers,
     }
+
+
+@app.post("/analyze-deepfake")
+def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request) -> dict:
+    """Independent deepfake detection pipeline (no LLM / fact-check required).
+
+    Samples multiple windows across the whole video, scores face crops with the
+    ViT deepfake model + FFT auxiliary signal, and returns the analysis plus an
+    optional deepfake overlay trigger. Backward-compatible JSON endpoint;
+    see /analyze-deepfake/stream for live per-model NDJSON steps.
+    """
+    _enforce_analyze_access(request)
+    return _execute_deepfake_scan(payload)
+
+
+@app.post("/analyze-deepfake/stream")
+def analyze_deepfake_stream_endpoint(payload: AnalyzeDeepfakeRequest, request: Request) -> StreamingResponse:
+    """Live NDJSON deepfake scan: step events per model, then a result event.
+
+    Events: {"type":"step","step_id","status","message","elapsed_sec"}
+    finishing with {"type":"result","payload":<analyze-deepfake JSON>} or
+    {"type":"error","detail":...}. Same request schema and access guard
+    as /analyze-deepfake.
+    """
+    _enforce_analyze_access(request)
+    events: queue.Queue = queue.Queue()
+    started = time.monotonic()
+
+    def _step(step_id: str, status: str, message: str) -> None:
+        events.put({
+            "type": "step",
+            "step_id": step_id,
+            "status": status,
+            "message": message,
+            "elapsed_sec": round(time.monotonic() - started, 3),
+        })
+
+    def _run() -> None:
+        try:
+            result = _execute_deepfake_scan(payload, step_callback=_step)
+            events.put({"type": "result", "payload": result})
+        except HTTPException as exc:
+            events.put({"type": "error", "detail": str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001 - surfaced as NDJSON error event
+            logger.exception("Streaming deepfake scan failed")
+            events.put({"type": "error", "detail": str(exc)})
+
+    def _generate():
+        from concurrent.futures import ThreadPoolExecutor
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(_run)
+        try:
+            while True:
+                try:
+                    event = events.get(timeout=0.1)
+                except queue.Empty:
+                    if future.done():
+                        break
+                    continue
+                yield json.dumps(event) + "\n"
+                if event.get("type") in ("result", "error"):
+                    break
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    return StreamingResponse(_generate(), media_type="application/x-ndjson")
 
 
 @app.post("/analyze-text")

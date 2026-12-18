@@ -150,6 +150,7 @@ def test_new_frame_tracker_ensures_landmarker(monkeypatch):
 def test_new_frame_tracker_ensure_failure_cooldown(monkeypatch):
     import deepfake_service as svc
 
+    monkeypatch.setenv("DEEPFAKE_MODEL_FAILURE_COOLDOWN_SEC", "300")
     calls = {"ensure": 0}
 
     def fake_ensure():
@@ -214,7 +215,7 @@ def test_explicit_windows_bypass_full_scan_choice(monkeypatch):
 
     captured: dict = {}
 
-    def fake_windows(url, windows, resolved_info=None, page_metadata=None, crop_box=None):
+    def fake_windows(url, windows, resolved_info=None, page_metadata=None, crop_box=None, step_callback=None):
         captured["windows"] = windows
         captured["crop_box"] = crop_box
         return {"status": "COMPLETED", "verdict": "AUTHENTIC"}
@@ -517,3 +518,163 @@ def test_prompt_upgrades_present_and_schema_intact():
     assert "NEVER output Arabic or Urdu" in claim
     for key in ("counterevidence_query_en", "primary_query_en", "specific_detail", "importance"):
         assert key in claim
+
+
+# ---------------------------------------------------------------------------
+# Dual-track fusion (Obama scenario, false-positive guard, single model, AI)
+# ---------------------------------------------------------------------------
+
+def test_dual_track_obama_verified_channel_convicts():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.999, 0.941, 0.0, 0.026, 0, 0.0, is_verified=True
+    )
+    assert dual["score"] >= 0.94
+    assert dual["verdict"] == "DEEPFAKE_DETECTED"
+    assert dual["face_swap_track"] == pytest.approx(0.97)
+
+
+def test_dual_track_obama_path_a_integration(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.999] * 3,
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 3, fft=0.0,
+    )
+    monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 150, 150))
+    monkeypatch.setattr(svc, "_is_sharp_crop", lambda crop: True)
+    monkeypatch.setattr(svc, "_ffpp_fake_probabilities", lambda crops: [0.941] * len(crops))
+    monkeypatch.setattr(
+        svc, "_raiw_classify_frames",
+        lambda frames: [{"label": "real", "synthetic_detected": False, "synthetic_probability": 0.026}] * len(frames),
+    )
+    frames = [_jpeg_b64(cv2, np)] * 3
+    result = svc.analyze_video_frames_base64(
+        frames, [1.0, 2.0, 3.0], "canvas",
+        page_metadata={"is_verified_account": True, "platform": "youtube"},
+    )
+    assert result["deepfake_score"] >= 0.94
+    assert result["verdict"] == "DEEPFAKE_DETECTED"
+    assert result["plain_verdict"] == "FAKE \u2014 DEEPFAKE DETECTED"
+    assert "FACE SWAP" in result["forensic_tags"]
+    trace_models = {entry["model"] for entry in result["model_trace"]}
+    assert {"Wvolf ViT", "FF++ EfficientNet", "SigLIP2", "RAIW", "OpenCV FFT"} <= trace_models
+    assert result["face_detector_used"]
+
+
+def test_dual_track_disagreement_real_anchor_stays_authentic():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(0.999, 0.18, 0.0, 0.006, 0, 0.0)
+    assert dual["score"] < 0.50
+    assert dual["verdict"] == "AUTHENTIC"
+    assert "MODEL DISAGREEMENT" in dual["tags"]
+
+
+def test_dual_track_single_wvolf_signal_never_authentic():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(0.99, None, 0.0, None, 0, 0.0)
+    assert dual["verdict"] == "SUSPICIOUS_MANIPULATION"
+    assert "SINGLE MODEL SIGNAL" in dual["tags"]
+    assert dual["score"] == pytest.approx(0.99)
+
+
+def test_dual_track_ai_generated_convicts_on_ai_track():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(0.10, 0.12, 0.92, 0.88, 3, 0.0)
+    assert dual["score"] >= 0.90
+    assert dual["verdict"] == "DEEPFAKE_DETECTED"
+    assert dual["plain_verdict"] == "AI-GENERATED CONTENT"
+
+
+def test_strict_core_model_failure_surfaces_error(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    monkeypatch.delenv("DEEPFAKE_STRICT", raising=False)
+
+    def boom(crops):
+        raise RuntimeError("weights missing")
+
+    _patch_signals(monkeypatch, svc, vit=[], siglip=[], fft=0.0)
+    monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 150, 150))
+    monkeypatch.setattr(svc, "_is_sharp_crop", lambda crop: True)
+    monkeypatch.setattr(svc, "_vit_fake_probabilities", boom)
+    monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", boom)
+    monkeypatch.setattr(svc, "_ffpp_fake_probabilities", boom)
+    frames = [_jpeg_b64(cv2, np)] * 2
+    result = svc.analyze_video_frames_base64(frames, [0.0, 1.0], "canvas")
+    assert result["status"] == "FAILED"
+    assert result["verdict"] == "ERROR"
+    assert result["plain_verdict"] == "SCAN ERROR \u2014 CORE MODELS FAILED"
+    assert "Core visual detectors failed" in result["plain_reason"]
+    error_models = {e["model"] for e in result["model_trace"] if e["status"] == "error"}
+    assert {"Wvolf ViT", "FF++ EfficientNet", "SigLIP2"} <= error_models
+
+
+def test_deepfake_stream_ndjson_steps_then_result(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import json as json_mod
+
+    import deepfake_service as svc
+    import main as api_main
+    from fastapi.testclient import TestClient
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.9, 0.9],
+        siglip=[{"real": 0.95, "deepfake": 0.05, "ai_generated": 0.0}] * 2, fft=0.1,
+    )
+    client = TestClient(api_main.app)
+    frame = _jpeg_b64(cv2, np)
+    events = []
+    with client.stream(
+        "POST", "/analyze-deepfake/stream",
+        json={"url": "https://x.com/home", "video_frames": [frame, frame],
+              "frame_timestamps_sec": [1.0, 2.0], "capture_source": "canvas"},
+    ) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.strip():
+                events.append(json_mod.loads(line))
+    step_ids = [e.get("step_id") for e in events if e.get("type") == "step"]
+    assert {"decode", "faces", "wvolf", "siglip"} <= set(step_ids)
+    assert events[-1]["type"] == "result"
+    payload = events[-1]["payload"]
+    analysis = payload["deepfake_analysis"]
+    assert analysis["model_trace"]
+    assert payload["url"] == "https://x.com/home"
+
+
+def test_ip_block_short_circuits_caption_retries(monkeypatch):
+    import transcript_service as ts
+
+    def boom_not_called(name):
+        def _raise(*a, **k):
+            raise AssertionError(f"{name} must be skipped on IP block")
+        return _raise
+
+    monkeypatch.setattr(
+        ts, "_fetch_youtube_captions",
+        lambda vid: (_ for _ in ()).throw(
+            ts.TranscriptUnavailableError("YouTube blocked the caption request from this network (IP blocked)")
+        ),
+    )
+    monkeypatch.setattr(ts, "_fetch_ytdlp_subtitles", boom_not_called("yt-dlp subs"))
+    monkeypatch.setattr(ts, "_fetch_youtube_timedtext", boom_not_called("timedtext"))
+    monkeypatch.setattr(ts, "_fetch_youtube_captions_any_language", boom_not_called("any-language"))
+    monkeypatch.setattr(
+        ts, "_transcribe_media_url",
+        lambda *a, **k: ([{"start": 0.0, "end": 1.0, "text": "hello"}], "whisper"),
+    )
+    segments, source = ts.fetch_transcript_with_source(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    )
+    assert source == "whisper"
+    assert segments and segments[0]["text"] == "hello"

@@ -98,9 +98,11 @@ def test_frames_median_suspicious_no_trigger(monkeypatch):
     _patch_frame_signals(monkeypatch, svc, vit=[0.9, 0.1, 0.9], siglip=[None, None, None], fft=0.0)
     result = svc.analyze_video_frames_base64(frames, [1.0, 2.0, 3.0], "canvas")
     assert result["status"] == "COMPLETED"
-    # Per-frame fallback fusion 0.65*vit -> [0.585, 0.065, 0.585]; median 0.585.
-    assert result["deepfake_score"] == pytest.approx(0.585)
+    # Dual-track: lone Wvolf track 0.9 with no corroborating family caps at
+    # SUSPICIOUS (never diluted to AUTHENTIC, never convicted alone).
+    assert result["deepfake_score"] == pytest.approx(0.9)
     assert result["verdict"] == "SUSPICIOUS_MANIPULATION"
+    assert "SINGLE MODEL SIGNAL" in result["forensic_tags"]
     assert result["face_swap_score"] == pytest.approx(0.9)
     assert "ai_generated_score" not in result
     assert result["capture_source"] == "canvas"
@@ -588,7 +590,10 @@ def test_ffpp_family_lifts_face_swap_when_sharp(monkeypatch):
     monkeypatch.setattr(svc, "_ffpp_fake_probabilities", lambda crops: [0.95] * len(crops))
     result = svc.analyze_video_frames_base64(frames, [1.0, 2.0, 3.0], "canvas")
     assert result["ffpp_score"] == pytest.approx(0.95)
-    assert result["face_swap_score"] == pytest.approx((0.1 + 0.95) / 2)
+    # Wvolf 0.10 vs FF++ 0.95 is a strong contradiction: dual-track caps the
+    # face-swap track at 0.45 and tags MODEL DISAGREEMENT.
+    assert result["face_swap_score"] == pytest.approx(0.45)
+    assert "MODEL DISAGREEMENT" in result["forensic_tags"]
     assert svc.FFPP_MODEL_ID in result["models_used"]
     assert result["sharp_face_frames"] == 3
 
@@ -629,11 +634,12 @@ def test_frames_mediapipe_tracker_preferred_over_haar(monkeypatch):
     assert result["status"] == "COMPLETED" and result["face_detected"] is True
 
 
-def test_model_failure_cooldown_allows_retry():
+def test_model_failure_cooldown_allows_retry(monkeypatch):
     import time
 
     import deepfake_service as svc
 
+    monkeypatch.setenv("DEEPFAKE_MODEL_FAILURE_COOLDOWN_SEC", "300")
     failed: dict[str, float] = {}
     svc._mark_model_failed(failed, "m")
     assert svc._model_in_failure_cooldown(failed, "m") is True
@@ -753,8 +759,10 @@ def test_raiw_frames_reporting_without_conviction(monkeypatch):
         {"label": "synthetic", "synthetic_detected": True, "synthetic_probability": 0.9}
     ] * len(fs))
     result = svc.analyze_video_frames_base64(frames, [0.0, 0.8, 1.6], "canvas")
-    # RAIW alone (low fused score) must not convict, but is reported.
-    assert result["verdict"] == "AUTHENTIC"
+    # RAIW >=0.85 with >=2 hits is corroborated AI-generation on the AI
+    # track (dual-track rules), so it convicts as AI-GENERATED.
+    assert result["verdict"] == "DEEPFAKE_DETECTED"
+    assert result["plain_verdict"] == "AI-GENERATED CONTENT"
     assert result["raiw_score"] == pytest.approx(0.9)
     assert result["raiw_hits"] == 3
     assert result["ai_generated_score"] == pytest.approx(0.9)
