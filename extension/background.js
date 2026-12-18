@@ -402,12 +402,20 @@
       try { event = JSON.parse(line); } catch (error) { return null; }
       if (!event || typeof event !== "object") return null;
       if (event.type === "step") {
-        collectedSteps.push({
+        var step = {
           step_id: String(event.step_id || ""),
           status: String(event.status || "running"),
           message: String(event.message || ""),
           elapsed_sec: Number(event.elapsed_sec) || 0
-        });
+        };
+        // Structured fields (model/score/latency/face_boxes) ride along so
+        // the content HUD renders live telemetry without parsing prose.
+        if (event.model !== null && typeof event.model !== "undefined") step.model = String(event.model);
+        if (typeof event.score === "number") step.score = event.score;
+        if (event.model_status) step.model_status = String(event.model_status);
+        if (typeof event.latency_ms === "number") step.latency_ms = event.latency_ms;
+        if (Array.isArray(event.face_boxes)) step.face_boxes = event.face_boxes;
+        collectedSteps.push(step);
         if (collectedSteps.length > 40) collectedSteps.splice(0, collectedSteps.length - 40);
         state.updatedAt = Date.now();
         persistDeepfake(state, null).catch(function () {});

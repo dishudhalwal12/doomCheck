@@ -20,6 +20,7 @@
     elapsedTimer: 0,
     scanPhaseTimer: 0,
     scanStartedAt: 0,
+    scanLaunchInFlight: false,
     scanPollTimer: 0,
     streamStatusText: "",
     lastTimeline: null,
@@ -1321,6 +1322,9 @@
 
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
+    if (!state.busy) {
+      state.scanLaunchInFlight = false;
+    }
     state.activeAction = state.busy ? action || null : null;
     var scanning = state.busy && action === "scan";
     var detecting = state.busy && action === "deepfake";
@@ -2846,7 +2850,49 @@
     state.scanPollTimer = setInterval(tick, 700);
   }
 
+  function notifyTabScanSignal(tabId, type) {
+    try {
+      if (tabId && ext.tabs && typeof ext.tabs.sendMessage === "function") {
+        var pending = ext.tabs.sendMessage(tabId, { type: type });
+        if (pending && typeof pending.catch === "function") pending.catch(function () {});
+      }
+    } catch (error) { /* content script may not be injected yet; progress will mount the pill */ }
+  }
+
+  function notifyScanStarted(tab) {
+    try {
+      if (!tab || !tab.id || !ext.tabs || typeof ext.tabs.sendMessage !== "function") return;
+      var videoId = null;
+      try { videoId = extractYouTubeId(new URL(tab.url)); } catch (error) { videoId = null; }
+      var pending = ext.tabs.sendMessage(tab.id, {
+        type: "DOOMFILTER_SCAN_STARTED",
+        url: tab.url || "",
+        videoId: videoId
+      });
+      if (pending && typeof pending.catch === "function") pending.catch(function () {});
+    } catch (error) { /* ambient: background progress mounts the pill regardless */ }
+  }
+
+  function notifyScanEnded(tabId) {
+    notifyTabScanSignal(tabId, "DOOMFILTER_SCAN_ENDED");
+  }
+
+  function revertScanLaunch(message) {
+    state.scanLaunchInFlight = false;
+    notifyScanEnded(state.activeTab && state.activeTab.id);
+    setBusy(false, null);
+    renderPipelineSteps([{
+      step_id: "scan",
+      status: "error",
+      message: String(message || "Scan could not start."),
+      elapsed_sec: 0
+    }]);
+    setStatus("error", "Scanning stopped", String(message || "Scan could not start."));
+  }
+
   function cancelActiveScan() {
+    state.scanLaunchInFlight = false;
+    notifyScanEnded(state.activeTab && state.activeTab.id);
     state.actionSeq += 1;
     clearStatusTimers();
     stopScanPoll();
@@ -2882,19 +2928,43 @@
     if (state.busy) {
       // Click-while-scanning is the Cancel affordance: the reparented
       // #scanBtn reads "Cancel Scan" for both scan and deepfake runs, and
-      // cancelActiveScan stops either transport.
+      // cancelActiveScan stops either transport. This also covers a cancel
+      // during the pre-flight launch below (busy is set synchronously).
       cancelActiveScan();
       return;
     }
+    if (state.scanLaunchInFlight) {
+      return;
+    }
+    // Instant launch (0ms): flip to scanning synchronously BEFORE any
+    // await so the hero expands and the bloom/timer start within one
+    // frame. Transcript harvest + transport selection run behind it.
+    var launchSeq = ++state.actionSeq;
+    state.scanLaunchInFlight = true;
+    setHeroTone("emerald");
+    setPopupPhase("scanning");
+    setBusy(true, "scan");
+    setStatus("loading", "Scanning video...", "Collecting transcript and starting the scan...");
+    function launchAborted() {
+      return launchSeq !== state.actionSeq || !state.scanLaunchInFlight;
+    }
     var tab = state.activeTab;
     var info = state.tabInfo;
-    if (!tab || typeof tab.url !== "string" || !info.scanSupported) {
-      setStatus("error", "Open a video first", info.detail || "This tab can't be scanned.");
+    if (!tab || typeof tab.url !== "string") {
+      revertScanLaunch("Open a video first");
+      return;
+    }
+    // Non-blocking: mount the on-video scan badge immediately, in parallel
+    // with the transcript harvest below.
+    notifyScanStarted(tab);
+    if (!info.scanSupported) {
+      revertScanLaunch(info.detail || "This tab can't be scanned.");
       return;
     }
     var extensionTranscript;
     try {
       await ensureContentScript(tab.id);
+      if (launchAborted()) return;
       // Collect the rescue transcript once, before choosing a transport, so
       // the background worker and the popup-stream fallback send the same hint.
       try {
@@ -2902,15 +2972,18 @@
       } catch (hintError) {
         extensionTranscript = null;
       }
+      if (launchAborted()) return;
       // Reuse a live background scan for this tab/URL instead of aborting it
       // with a duplicate START_SCAN (the classic "Scan cancelled." loop when
       // the popup is reopened mid-scan).
       var existingScan = await fetchBackgroundScanState(tab.id);
+      if (launchAborted()) return;
       if (
         isLiveBackgroundScan(existingScan) &&
         existingScan.url === canonicalizeScanUrl(state.resolvedVideoUrl || tab.url)
       ) {
         console.log("[DoomFilter] scan transport: background (resuming)", existingScan.url);
+        state.scanLaunchInFlight = false;
         attachToBackgroundScan(tab, existingScan);
         return;
       }
@@ -2929,12 +3002,16 @@
         scanMessage.transcript_hint_debug = debugLabelForHint(extensionTranscript);
       }
       var resp = await ext.runtime.sendMessage(scanMessage);
+      if (launchAborted()) return;
       if (!resp || !resp.ok) {
         throw new Error("background unavailable");
       }
+      state.scanLaunchInFlight = false;
       console.log("[DoomFilter] scan transport: background", scanMessage.url);
     } catch (bgErr) {
-      return handleScanClickDirect(false, extensionTranscript);
+      if (launchAborted()) return;
+      state.scanLaunchInFlight = false;
+      return handleScanClickDirect(true, extensionTranscript);
     }
     var seq = ++state.actionSeq;
     clearStatusTimers();

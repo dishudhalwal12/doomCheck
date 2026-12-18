@@ -376,6 +376,57 @@
   // zero-code-change art swap.
   // -------------------------------------------------------------------------
 
+  // Strict conditional routing: VERIFIED/AUTHENTIC always renders
+  // verified_custom.png; every flagged verdict renders
+  // not_verified_custom.png. Missing custom files fall back to the
+  // per-verdict bundled PNG, then to the inline SVG sticker.
+  function stickerStateForVerdict(verdict) {
+    var v = String(verdict || "").toUpperCase();
+    return v === "VERIFIED" || v === "AUTHENTIC" ? "VERIFIED" : "NOT_VERIFIED";
+  }
+
+  function buildConditionalStickerNode(state, fallbackStickerKey) {
+    var catalog = root.DoomFilterStickers;
+    var customFile = null;
+    try {
+      if (catalog && catalog.conditionalFiles) {
+        customFile = catalog.conditionalFiles[state] || null;
+      }
+    } catch (error) {
+      customFile = null;
+    }
+    var runtime = ext && ext.runtime;
+    if (customFile && runtime && typeof runtime.getURL === "function") {
+      var img = document.createElement("img");
+      img.className = "doomfilter-sticker doomfilter-sticker-png";
+      img.alt = state === "VERIFIED" ? "VERIFIED" : "NOT VERIFIED";
+      img.src = runtime.getURL("assets/stickers/" + customFile);
+      var fallbackTried = false;
+      img.addEventListener("error", function () {
+        if (!fallbackTried) {
+          fallbackTried = true;
+          try {
+            var fallbackFile = catalog && typeof catalog.fileFor === "function"
+              ? catalog.fileFor(fallbackStickerKey)
+              : null;
+            if (fallbackFile) {
+              img.src = runtime.getURL("assets/stickers/" + fallbackFile);
+              return;
+            }
+          } catch (error) {
+            /* fall through to the SVG sticker */
+          }
+        }
+        var fallbackNode = buildStickerSvgNode(fallbackStickerKey);
+        if (img.parentNode) {
+          img.parentNode.replaceChild(fallbackNode, img);
+        }
+      });
+      return img;
+    }
+    return buildStickerNode(fallbackStickerKey);
+  }
+
   function buildStickerNode(stickerKey) {
     var catalog = root.DoomFilterStickers;
     var pngFile = null;
@@ -1110,10 +1161,17 @@
     badgeImg.className = "doomfilter-scan-sticker-img";
     badgeImg.alt = "";
     try {
-      badgeImg.src = ext.runtime.getURL("assets/icon.svg");
+      badgeImg.src = ext.runtime.getURL("assets/stickers/doom_real.png");
     } catch (error) {
-      badgeImg.src = "assets/icon.svg";
+      badgeImg.src = "assets/stickers/doom_real.png";
     }
+    badgeImg.addEventListener("error", function () {
+      try {
+        badgeImg.src = ext.runtime.getURL("assets/icon.svg");
+      } catch (error) {
+        badgeImg.src = "assets/icon.svg";
+      }
+    });
     pill.appendChild(badgeImg);
     var tip = document.createElement("span");
     tip.className = "doomfilter-scan-pill-tip";
@@ -1310,7 +1368,7 @@
 
     // Pop-out die-cut PNG sticker overlapping the card's top-left corner.
     var stickerWrap = createEl("div", "doomfilter-sticker-wrap");
-    stickerWrap.appendChild(buildStickerNode(trigger.sticker));
+    stickerWrap.appendChild(buildConditionalStickerNode(stickerStateForVerdict(trigger.verdict), trigger.sticker));
     card.appendChild(stickerWrap);
 
     // Header strip: verdict pill + timestamp badge + dismiss.
@@ -1462,7 +1520,7 @@
   function playCheckpointReveal(host, trigger) {
     var wrap = document.createElement("div");
     wrap.className = "doomfilter-checkpoint-takeover";
-    var stickerNode = buildStickerNode(trigger.sticker);
+    var stickerNode = buildConditionalStickerNode(stickerStateForVerdict(trigger.verdict), trigger.sticker);
     stickerNode.classList.add("doomfilter-checkpoint-sticker");
     wrap.appendChild(stickerNode);
     var caption = String(trigger.badge_tag || VERDICT_LABELS[trigger.verdict] || trigger.verdict || "");
@@ -1512,7 +1570,7 @@
     state.checkpointRevealTimer = window.setTimeout(function () {
       var badge = document.createElement("div");
       badge.className = "doomfilter-checkpoint-badge";
-      badge.appendChild(buildStickerNode(trigger.sticker));
+      badge.appendChild(buildConditionalStickerNode(stickerStateForVerdict(trigger.verdict), trigger.sticker));
       badge.style.visibility = "hidden";
       host.appendChild(badge);
       var fromRect = stickerNode.getBoundingClientRect();
@@ -2613,6 +2671,7 @@
   }
 
   function handleNavigationSignal() {
+    stopFbiHud();
     checkArmedLocationStillValid();
     state.navigationTimers.forEach(function (timer) {
       clearTimeout(timer);
@@ -4288,6 +4347,12 @@
     host.setAttribute("data-doomfilter", "roi-result");
     var card = createEl("div", "doomfilter-roi-result-card");
     card.setAttribute("role", "status");
+    var resultSticker = buildConditionalStickerNode(
+      stickerStateForVerdict(verdict),
+      danger ? "DOOM_CONTEXT" : "VERIFIED_SHIELD"
+    );
+    resultSticker.classList.add("doomfilter-roi-result-sticker");
+    card.appendChild(resultSticker);
     var title = createEl("span", "doomfilter-roi-result-title", String((analysis && analysis.plain_verdict) || verdict.replace(/_/g, " ")));
     card.appendChild(title);
     var reasonText = String((analysis && (analysis.plain_reason || analysis.reason)) || "");
@@ -4349,6 +4414,17 @@
     closeBtn.textContent = "\u2715";
     closeBtn.setAttribute("aria-label", "Dismiss result");
     card.appendChild(closeBtn);
+    var hudToggleBtn = document.createElement("button");
+    hudToggleBtn.type = "button";
+    hudToggleBtn.className = "doomfilter-roi-result-hud-toggle";
+    hudToggleBtn.textContent = state.fbiHud && state.fbiHud.visible === false ? "Show HUD" : "Hide HUD";
+    hudToggleBtn.setAttribute("aria-label", "Toggle face-tracking HUD");
+    hudToggleBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var visible = toggleFbiHud(analysis || {});
+      hudToggleBtn.textContent = visible ? "Hide HUD" : "Show HUD";
+    });
+    card.appendChild(hudToggleBtn);
     host.appendChild(card);
     var disposed = false;
     var intervalId = 0;
@@ -4381,6 +4457,640 @@
     void triggers;
   }
 
+  // -----------------------------------------------------------------------
+  // DoomFilterFbiHud: real-time OpenCV/FBI-terminal face-tracking canvas.
+  // Mounted in its own overlay host pixel-locked to the rendered video
+  // rect; acquiring reticle on Analyze, live model telemetry from NDJSON
+  // steps, locked tracking via FaceDetector (~12Hz) when available and
+  // untainted, otherwise interpolated backend face_boxes by currentTime.
+  // DOM/Canvas only — no innerHTML anywhere.
+  // -----------------------------------------------------------------------
+
+  var FBI_HUD_LERP_ALPHA = 0.22;
+  var FBI_HUD_MODEL_STEPS = {
+    wvolf: true, siglip: true, raiw_fft: true, ffpp: true, v2: true,
+    gend: true, provenance: true, factcheck: true, audio: true
+  };
+
+  function fbiHudReducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (error) {
+      return false;
+    }
+  }
+
+  // Panel placement: right of the box, flipping left near the right edge;
+  // always clamped inside the rendered rect so it can never clip.
+  function fbiPanelPlacement(boxPx, panelW, panelH, rectW, rectH) {
+    var side = "right";
+    var x = boxPx.x + boxPx.w + 14;
+    if (x + panelW > rectW - 8) {
+      side = "left";
+      x = boxPx.x - panelW - 14;
+    }
+    var maxX = Math.max(8, rectW - panelW - 8);
+    var maxY = Math.max(8, rectH - panelH - 8);
+    x = Math.min(maxX, Math.max(8, x));
+    var y = Math.min(maxY, Math.max(8, boxPx.y - 10));
+    return { x: x, y: y, side: side };
+  }
+
+  function fbiRoundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function fbiHudLoadSticker(hud) {
+    var stateName = hud.stickerState || "NOT_VERIFIED";
+    var catalog = root.DoomFilterStickers;
+    var customFile = null;
+    try {
+      if (catalog && catalog.conditionalFiles) {
+        customFile = catalog.conditionalFiles[stateName] || null;
+      }
+    } catch (error) {
+      customFile = null;
+    }
+    var runtime = ext && ext.runtime;
+    if (!runtime || typeof runtime.getURL !== "function") return;
+    var img = new Image();
+    var fallbackTried = false;
+    img.addEventListener("error", function () {
+      if (fallbackTried) return;
+      fallbackTried = true;
+      try {
+        var fallbackFile = catalog && typeof catalog.fileFor === "function"
+          ? catalog.fileFor(stateName === "VERIFIED" ? "VERIFIED_SHIELD" : "DOOM_CONTEXT")
+          : null;
+        if (fallbackFile) {
+          img.src = runtime.getURL("assets/stickers/" + fallbackFile);
+        }
+      } catch (error) { /* HUD verdict text still renders */ }
+    });
+    try {
+      img.src = runtime.getURL("assets/stickers/" + (customFile || (stateName === "VERIFIED" ? "verified_custom.png" : "not_verified_custom.png")));
+    } catch (error) {
+      return;
+    }
+    hud.stickerImg = img;
+  }
+
+  function startFbiHud(video, roiBox) {
+    if (state.fbiHud) {
+      stopFbiHud();
+    }
+    var targetVideo = video && video.isConnected ? video : null;
+    if (!targetVideo) {
+      try { targetVideo = pickCaptureVideo(); } catch (error) { targetVideo = null; }
+    }
+    if (!targetVideo) {
+      return null;
+    }
+    var host = document.createElement("div");
+    host.className = "doomfilter-overlay-host doomfilter-fbi-host";
+    host.setAttribute("data-doomfilter", "fbi-hud");
+    host.setAttribute("aria-hidden", "true");
+    var canvas = document.createElement("canvas");
+    canvas.className = "doomfilter-fbi-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    host.appendChild(canvas);
+    document.body.appendChild(host);
+    var roiNorm = null;
+    if (roiBox && typeof roiBox === "object") {
+      var rx = Number(roiBox.x), ry = Number(roiBox.y), rw = Number(roiBox.w), rh = Number(roiBox.h);
+      if (Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rw) && Number.isFinite(rh) && rw > 0.01 && rh > 0.01) {
+        roiNorm = { x: rx, y: ry, w: rw, h: rh };
+      }
+    }
+    var isFullFrame = !roiNorm || (roiNorm.x <= 0 && roiNorm.y <= 0 && roiNorm.w >= 0.999 && roiNorm.h >= 0.999);
+    var initialBox = isFullFrame
+      ? { x: 0.25, y: 0.22, w: 0.5, h: 0.56 }
+      : roiNorm;
+    var hud = {
+      host: host,
+      canvas: canvas,
+      ctx: canvas.getContext ? canvas.getContext("2d") : null,
+      video: targetVideo,
+      scratch: document.createElement("canvas"),
+      box: Object.assign({}, initialBox),
+      targetBox: Object.assign({}, initialBox),
+      targetDetector: isFullFrame ? "ROI" : "ROI SELECTION",
+      faceBoxes: [],
+      scores: {},
+      mode: "acquiring",
+      verdict: "",
+      danger: false,
+      result: null,
+      stickerState: null,
+      stickerImg: null,
+      visible: true,
+      rafId: 0,
+      locationKey: currentLocationKey(),
+      reducedMotion: fbiHudReducedMotion(),
+      faceDetector: null,
+      clientDisabled: false,
+      detecting: false,
+      lastClientDetectAt: 0,
+      startedAt: Date.now()
+    };
+    try {
+      if (typeof FaceDetector !== "undefined") {
+        hud.faceDetector = new FaceDetector({ fastMode: true });
+      }
+    } catch (error) {
+      hud.faceDetector = null;
+    }
+    state.fbiHud = hud;
+    fbiHudTick();
+    return hud;
+  }
+
+  function stopFbiHud() {
+    var hud = state.fbiHud;
+    if (!hud) {
+      return;
+    }
+    state.fbiHud = null;
+    if (hud.rafId) {
+      try { cancelAnimationFrame(hud.rafId); } catch (error) { /* ignore */ }
+      hud.rafId = 0;
+    }
+    if (hud.host) {
+      releaseHostPopover(hud.host);
+      try { hud.host.remove(); } catch (error) { /* ignore */ }
+    }
+  }
+
+  function fbiHudUpdateStep(step) {
+    var hud = state.fbiHud;
+    if (!hud || !step || typeof step !== "object") {
+      return;
+    }
+    if (Array.isArray(step.face_boxes) && step.face_boxes.length) {
+      hud.faceBoxes = step.face_boxes;
+      var first = step.face_boxes[0];
+      if (first && first.detector) {
+        hud.targetDetector = String(first.detector);
+      }
+    }
+    var stepId = String(step.step_id || "");
+    if (FBI_HUD_MODEL_STEPS[stepId] || step.model) {
+      hud.scores[stepId] = {
+        model: step.model ? String(step.model) : stepId,
+        score: typeof step.score === "number" ? step.score : null,
+        status: String(step.status || ""),
+        modelStatus: step.model_status ? String(step.model_status) : "",
+        latencyMs: typeof step.latency_ms === "number" ? step.latency_ms : null
+      };
+    }
+  }
+
+  function fbiHudUpdateFromSteps(steps) {
+    if (!state.fbiHud || !Array.isArray(steps)) {
+      return;
+    }
+    steps.forEach(fbiHudUpdateStep);
+  }
+
+  function fbiHudSetResult(analysis) {
+    var hud = state.fbiHud;
+    if (!hud) {
+      var video = state.video && state.video.isConnected ? state.video : null;
+      var firstBox = analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length
+        ? analysis.face_boxes[0]
+        : null;
+      hud = startFbiHud(video, firstBox ? { x: firstBox.x, y: firstBox.y, w: firstBox.w, h: firstBox.h } : null);
+      if (!hud) {
+        return;
+      }
+    }
+    var verdict = String((analysis && analysis.verdict) || "UNKNOWN").toUpperCase();
+    hud.mode = "locked";
+    hud.verdict = verdict;
+    hud.result = analysis || null;
+    hud.danger = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION" ||
+      verdict === "VOICE_CLONE_DETECTED" || verdict === "AI_GENERATED";
+    hud.stickerState = stickerStateForVerdict(verdict);
+    if (analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length) {
+      hud.faceBoxes = analysis.face_boxes;
+    }
+    var trace = analysis && Array.isArray(analysis.model_trace) ? analysis.model_trace : [];
+    trace.forEach(function (entry) {
+      if (!entry || !entry.model) return;
+      var name = String(entry.model);
+      var key = null;
+      if (/gend/i.test(name)) key = "gend";
+      else if (/wvolf/i.test(name)) key = "wvolf";
+      else if (/ff\+\+/i.test(name)) key = "ffpp";
+      else if (/siglip/i.test(name)) key = "siglip";
+      else if (/raiw/i.test(name)) key = "raiw_fft";
+      else if (/deep-fake-detector-v2/i.test(name)) key = "v2";
+      else if (/provenance/i.test(name)) key = "provenance";
+      else if (/fact-check/i.test(name)) key = "factcheck";
+      if (key && !hud.scores[key]) {
+        hud.scores[key] = {
+          model: name,
+          score: typeof entry.score === "number" ? entry.score : null,
+          status: "",
+          modelStatus: String(entry.status || ""),
+          latencyMs: typeof entry.latency_ms === "number" ? entry.latency_ms : null
+        };
+      }
+    });
+    fbiHudLoadSticker(hud);
+  }
+
+  function fbiHudBackendTarget(hud) {
+    var boxes = hud.faceBoxes;
+    if (!boxes || !boxes.length) {
+      return null;
+    }
+    var t = Number(hud.video.currentTime);
+    if (!Number.isFinite(t)) {
+      t = 0;
+    }
+    var best = null;
+    var bestDiff = Infinity;
+    boxes.forEach(function (box) {
+      var bt = Number(box.timestamp_sec);
+      if (!Number.isFinite(bt)) return;
+      var diff = Math.abs(bt - t);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        best = box;
+      }
+    });
+    return best;
+  }
+
+  function fbiHudClientDetect(hud) {
+    if (!hud.faceDetector || hud.clientDisabled || hud.detecting) {
+      return;
+    }
+    var now = Date.now();
+    if (now - hud.lastClientDetectAt < 83) {
+      return;
+    }
+    var video = hud.video;
+    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      return;
+    }
+    hud.lastClientDetectAt = now;
+    hud.detecting = true;
+    var scratchW = 320;
+    var scratchH = Math.max(2, Math.round(320 * video.videoHeight / video.videoWidth));
+    hud.scratch.width = scratchW;
+    hud.scratch.height = scratchH;
+    var sctx = hud.scratch.getContext ? hud.scratch.getContext("2d") : null;
+    if (!sctx) {
+      hud.detecting = false;
+      return;
+    }
+    try {
+      sctx.drawImage(video, 0, 0, scratchW, scratchH);
+    } catch (error) {
+      hud.detecting = false;
+      hud.clientDisabled = true;
+      return;
+    }
+    var detectPromise = null;
+    try {
+      detectPromise = hud.faceDetector.detect(hud.scratch);
+    } catch (error) {
+      hud.detecting = false;
+      hud.clientDisabled = true;
+      return;
+    }
+    Promise.resolve(detectPromise).then(function (faces) {
+      hud.detecting = false;
+      if (!state.fbiHud || state.fbiHud !== hud || !Array.isArray(faces) || !faces.length) {
+        return;
+      }
+      var best = null;
+      var bestArea = -1;
+      faces.forEach(function (face) {
+        var bb = face && face.boundingBox;
+        if (!bb) return;
+        var area = Number(bb.width) * Number(bb.height);
+        if (area > bestArea) {
+          bestArea = area;
+          best = bb;
+        }
+      });
+      if (best) {
+        hud.targetBox = {
+          x: Math.min(1, Math.max(0, Number(best.x) / scratchW)),
+          y: Math.min(1, Math.max(0, Number(best.y) / scratchH)),
+          w: Math.min(1, Math.max(0.01, Number(best.width) / scratchW)),
+          h: Math.min(1, Math.max(0.01, Number(best.height) / scratchH))
+        };
+        hud.targetDetector = "FACEDETECTOR";
+      }
+    }).catch(function () {
+      hud.detecting = false;
+      hud.clientDisabled = true;
+    });
+  }
+
+  function fbiHudScoreText(score) {
+    return typeof score === "number" && Number.isFinite(score)
+      ? (Math.max(0, Math.min(1, score)) * 100).toFixed(1) + "%"
+      : "--";
+  }
+
+  function drawFbiHud(hud, geom) {
+    var ctx = hud.ctx;
+    var rectW = geom.rendered.width;
+    var rectH = geom.rendered.height;
+    ctx.clearRect(0, 0, geom.cssW, geom.cssH);
+    if (!hud.visible) {
+      return;
+    }
+    var accent = hud.mode === "locked" ? (hud.danger ? "#E11D48" : "#10B981") : "#10B981";
+    var ox = geom.originX;
+    var oy = geom.originY;
+    var boxPx = {
+      x: ox + hud.box.x * rectW,
+      y: oy + hud.box.y * rectH,
+      w: hud.box.w * rectW,
+      h: hud.box.h * rectH
+    };
+    var now = Date.now();
+    // REC stamp, top-left of the rendered picture.
+    ctx.save();
+    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    var recText = "REC \u25cf DOOM CHECK LIVE FORENSICS";
+    var recW = ctx.measureText(recText).width + 22;
+    fbiRoundRectPath(ctx, ox + 10, oy + 10, recW, 22, 6);
+    ctx.fillStyle = "rgba(7, 9, 11, 0.62)";
+    ctx.fill();
+    ctx.fillStyle = "#FFFFFF";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(recText, ox + 21, oy + 21.5);
+    ctx.fillStyle = "#E11D48";
+    ctx.beginPath();
+    ctx.arc(ox + 16, oy + 21, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    // Dashed perimeter + glowing L-corner brackets + center ticks.
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.75;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([6, 4]);
+    if (!hud.reducedMotion) {
+      ctx.lineDashOffset = -(now / 40) % 20;
+    }
+    ctx.strokeRect(boxPx.x, boxPx.y, boxPx.w, boxPx.h);
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = "round";
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = hud.reducedMotion ? 0 : 8;
+    var arm = 18;
+    var corners = [
+      [boxPx.x, boxPx.y, 1, 1],
+      [boxPx.x + boxPx.w, boxPx.y, -1, 1],
+      [boxPx.x, boxPx.y + boxPx.h, 1, -1],
+      [boxPx.x + boxPx.w, boxPx.y + boxPx.h, -1, -1]
+    ];
+    ctx.beginPath();
+    corners.forEach(function (c) {
+      ctx.moveTo(c[0] + c[2] * arm, c[1]);
+      ctx.lineTo(c[0], c[1]);
+      ctx.lineTo(c[0], c[1] + c[3] * arm);
+    });
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 1.4;
+    var cxTick = boxPx.x + boxPx.w / 2;
+    var cyTick = boxPx.y + boxPx.h / 2;
+    ctx.beginPath();
+    ctx.moveTo(cxTick - 7, cyTick); ctx.lineTo(cxTick - 2, cyTick);
+    ctx.moveTo(cxTick + 2, cyTick); ctx.lineTo(cxTick + 7, cyTick);
+    ctx.moveTo(cxTick, cyTick - 7); ctx.lineTo(cxTick, cyTick - 2);
+    ctx.moveTo(cxTick, cyTick + 2); ctx.lineTo(cxTick, cyTick + 7);
+    ctx.stroke();
+    ctx.restore();
+    // Animated biometric scan beam while acquiring.
+    if (hud.mode === "acquiring" && !hud.reducedMotion && boxPx.h > 4) {
+      var sweep = ((now - hud.startedAt) % 2400) / 2400;
+      var beamY = boxPx.y + sweep * boxPx.h;
+      var beamGrad = ctx.createLinearGradient(0, beamY - 26, 0, beamY);
+      beamGrad.addColorStop(0, "rgba(16, 185, 129, 0)");
+      beamGrad.addColorStop(1, "rgba(16, 185, 129, 0.16)");
+      ctx.save();
+      ctx.fillStyle = beamGrad;
+      ctx.fillRect(boxPx.x, beamY - 26, boxPx.w, 26);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(boxPx.x, beamY);
+      ctx.lineTo(boxPx.x + boxPx.w, beamY);
+      ctx.stroke();
+      ctx.restore();
+    }
+    // Telemetry panel (flips away from the right edge; never clips).
+    var panelW = Math.min(236, Math.max(190, rectW - 16));
+    var panelH = 158;
+    var relBox = { x: boxPx.x - ox, y: boxPx.y - oy, w: boxPx.w, h: boxPx.h };
+    var place = fbiPanelPlacement(relBox, panelW, panelH, rectW, rectH);
+    var px = ox + place.x;
+    var py = oy + place.y;
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    if (place.side === "right") {
+      ctx.moveTo(boxPx.x + boxPx.w, boxPx.y + 14);
+      ctx.lineTo(px, py + 14);
+    } else {
+      ctx.moveTo(boxPx.x, boxPx.y + 14);
+      ctx.lineTo(px + panelW, py + 14);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    fbiRoundRectPath(ctx, px, py, panelW, panelH, 8);
+    ctx.fillStyle = "rgba(7, 9, 11, 0.86)";
+    ctx.fill();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = accent;
+    ctx.fillText("DOOM CHECK // FACE TRACK", px + 10, py + 12);
+    var statusText = hud.mode === "acquiring" ? "SCANNING" : (hud.danger ? "DEEPFAKE" : "VERIFIED");
+    ctx.font = "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+    var pillW = ctx.measureText(statusText).width + 14;
+    fbiRoundRectPath(ctx, px + panelW - pillW - 8, py + 5, pillW, 14, 7);
+    ctx.fillStyle = accent;
+    ctx.fill();
+    ctx.fillStyle = hud.danger ? "#FFFFFF" : "#06281C";
+    ctx.fillText(statusText, px + panelW - pillW - 1, py + 12.5);
+    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
+    var detLabel = String(hud.targetDetector || "ROI").toUpperCase().slice(0, 12);
+    ctx.fillText(detLabel + " \u00b7 [X:" + Math.round(boxPx.x - ox) + " Y:" + Math.round(boxPx.y - oy) + " " + Math.round(boxPx.w) + "x" + Math.round(boxPx.h) + "]", px + 10, py + 30);
+    var result = hud.result || {};
+    var scores = hud.scores || {};
+    function scoreOf(key) {
+      var entry = scores[key];
+      return entry && typeof entry.score === "number" ? entry.score : null;
+    }
+    var visualCore = typeof result.visual_vit_prob === "number" ? result.visual_vit_prob : (scoreOf("gend") !== null ? scoreOf("gend") : scoreOf("wvolf"));
+    var faceSwap = typeof result.face_swap_score === "number" ? result.face_swap_score : (scoreOf("ffpp") !== null ? scoreOf("ffpp") : scoreOf("wvolf"));
+    var aiSynth = typeof result.ai_generated_score === "number" ? result.ai_generated_score : (scoreOf("siglip") !== null ? scoreOf("siglip") : scoreOf("raiw_fft"));
+    var provenanceText = "--";
+    if (result.provenance && typeof result.provenance === "object") {
+      provenanceText = result.provenance.generative_found ? "FLAGGED" : "CLEAN";
+    } else if (scores.provenance) {
+      provenanceText = scores.provenance.score !== null && scores.provenance.score >= 0.5 ? "FLAGGED" : "CLEAN";
+    }
+    var factcheckText = "--";
+    if (result.semantic_check && result.semantic_check.verdict) {
+      factcheckText = String(result.semantic_check.verdict) === "VERIFIED_REAL_EVENT" ? "VERIFIED" : "FLAGGED";
+    } else if (scores.factcheck && (scores.factcheck.modelStatus === "ran" || scores.factcheck.status === "done")) {
+      factcheckText = "DONE";
+    }
+    var rows = [
+      ["VISUAL CORE", fbiHudScoreText(visualCore)],
+      ["FACE-SWAP", fbiHudScoreText(faceSwap)],
+      ["AI-SYNTH", fbiHudScoreText(aiSynth)],
+      ["PROVENANCE", provenanceText],
+      ["FACT-CHECK", factcheckText]
+    ];
+    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    rows.forEach(function (row, i) {
+      var ry = py + 48 + i * 15;
+      ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
+      ctx.textAlign = "left";
+      ctx.fillText(row[0], px + 10, ry);
+      ctx.textAlign = "right";
+      ctx.fillText(row[1], px + panelW - 10, ry);
+      ctx.textAlign = "left";
+    });
+    // Bottom verdict strip with conditional sticker (locked mode).
+    var stripY = py + panelH - 34;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+    ctx.beginPath();
+    ctx.moveTo(px + 10, stripY - 8);
+    ctx.lineTo(px + panelW - 10, stripY - 8);
+    ctx.stroke();
+    var stripTextX = px + 10;
+    if (hud.mode === "locked" && hud.stickerImg && hud.stickerImg.complete && hud.stickerImg.naturalWidth > 0) {
+      try {
+        ctx.drawImage(hud.stickerImg, px + 10, stripY - 8, 28, 28);
+        stripTextX = px + 46;
+      } catch (error) { /* text-only strip */ }
+    }
+    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = hud.mode === "locked" ? accent : "rgba(229, 231, 235, 0.92)";
+    ctx.textAlign = "left";
+    var stripText = hud.mode === "locked"
+      ? hud.verdict.replace(/_/g, " ") + " \u00b7 " + fbiHudScoreText(typeof result.deepfake_score === "number" ? result.deepfake_score : null)
+      : "ANALYZING \u00b7 LIVE";
+    ctx.fillText(stripText, stripTextX, stripY + 6);
+    ctx.restore();
+  }
+
+  function fbiHudTick() {
+    var hud = state.fbiHud;
+    if (!hud) {
+      return;
+    }
+    hud.rafId = 0;
+    var video = hud.video;
+    if (!video || !video.isConnected || currentLocationKey() !== hud.locationKey) {
+      stopFbiHud();
+      return;
+    }
+    if (!positionHostToVideo(hud.host, video)) {
+      hud.rafId = window.requestAnimationFrame(fbiHudTick);
+      return;
+    }
+    var hostRect = hud.host.getBoundingClientRect();
+    var videoRect = video.getBoundingClientRect();
+    var cssW = Math.max(1, Math.round(hostRect.width));
+    var cssH = Math.max(1, Math.round(hostRect.height));
+    var dpr = 1;
+    try { dpr = Math.max(1, window.devicePixelRatio || 1); } catch (error) { dpr = 1; }
+    var targetW = Math.round(cssW * dpr);
+    var targetH = Math.round(cssH * dpr);
+    if (hud.canvas.width !== targetW || hud.canvas.height !== targetH) {
+      hud.canvas.width = targetW;
+      hud.canvas.height = targetH;
+    }
+    var roi = window.DoomFilterROI || null;
+    var fit = "contain";
+    try { fit = String(getComputedStyle(video).objectFit || "contain"); } catch (error) { fit = "contain"; }
+    var rendered = roi && roi.computeRenderedVideoRect
+      ? roi.computeRenderedVideoRect({ width: videoRect.width, height: videoRect.height }, video.videoWidth, video.videoHeight, fit)
+      : { x: 0, y: 0, width: videoRect.width, height: videoRect.height };
+    var ctx = hud.ctx;
+    if (ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // Target selection: live client detection wins while playing; the
+      // backend box keyed to currentTime is the fallback/held pose.
+      if (hud.mode === "locked") {
+        if (hud.faceDetector && !hud.clientDisabled && !video.paused) {
+          fbiHudClientDetect(hud);
+        }
+        if (hud.clientDisabled || !hud.faceDetector || video.paused) {
+          var backendBox = fbiHudBackendTarget(hud);
+          if (backendBox) {
+            hud.targetBox = { x: backendBox.x, y: backendBox.y, w: backendBox.w, h: backendBox.h };
+            if (backendBox.detector) hud.targetDetector = String(backendBox.detector);
+          }
+        }
+      }
+      var alpha = hud.reducedMotion ? 1 : FBI_HUD_LERP_ALPHA;
+      hud.box.x += (hud.targetBox.x - hud.box.x) * alpha;
+      hud.box.y += (hud.targetBox.y - hud.box.y) * alpha;
+      hud.box.w += (hud.targetBox.w - hud.box.w) * alpha;
+      hud.box.h += (hud.targetBox.h - hud.box.h) * alpha;
+      drawFbiHud(hud, {
+        cssW: cssW,
+        cssH: cssH,
+        originX: videoRect.left - hostRect.left + rendered.x,
+        originY: videoRect.top - hostRect.top + rendered.y,
+        rendered: rendered
+      });
+    }
+    if (state.fbiHud === hud) {
+      hud.rafId = window.requestAnimationFrame(fbiHudTick);
+    }
+  }
+
+  function toggleFbiHud(analysis) {
+    if (state.fbiHud) {
+      state.fbiHud.visible = !state.fbiHud.visible;
+      return state.fbiHud.visible;
+    }
+    fbiHudSetResult(analysis || {});
+    return Boolean(state.fbiHud && state.fbiHud.visible);
+  }
+
+  root.DoomFilterFbiHud = Object.freeze({
+    start: startFbiHud,
+    stop: stopFbiHud,
+    updateStep: fbiHudUpdateStep,
+    updateFromSteps: fbiHudUpdateFromSteps,
+    setResult: fbiHudSetResult,
+    toggle: toggleFbiHud,
+    panelPlacement: fbiPanelPlacement
+  });
+
   async function analyzeRoiSelection() {
     var st = state.roiStudio;
     if (!st || st.analyzing) return;
@@ -4407,6 +5117,7 @@
       }
     }
     closeRoiStudio({ restore: false });
+    startFbiHud(video, cropBox);
     var badgeText = range && roi && roi.formatRangeBadge ? roi.formatRangeBadge(range.startSec, range.endSec) : null;
     handleScanProgress({
       status: "running",
@@ -4443,6 +5154,7 @@
         captureSource = frames.length ? "tab_capture" : null;
       }
       if (!frames.length) {
+        stopFbiHud();
         handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
         showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN", plain_verdict: "UNKNOWN \u2014 COULD NOT VERIFY", plain_reason: "No frames could be captured from the selected region. Play the video and try again." }, []);
         return;
@@ -4475,10 +5187,12 @@
       });
       if (response && response.ok && response.data) {
         showRoiResultCard(response.data.deepfake_analysis || {}, response.data.triggers || []);
+        fbiHudSetResult(response.data.deepfake_analysis || {});
         if (Array.isArray(response.data.triggers) && response.data.triggers.length && state.timeline) {
           state.timeline.deepfake_analysis = response.data.deepfake_analysis || null;
         }
       } else {
+        stopFbiHud();
         handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
         showRoiResultCard({
           status: "FAILED",
@@ -4488,6 +5202,7 @@
         }, []);
       }
     } catch (error) {
+      stopFbiHud();
       handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
       showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN" }, []);
     }
@@ -4533,6 +5248,7 @@
         try {
           if (messageVideoIdMatches(message) && message.deepfake_analysis) {
             showRoiResultCard(message.deepfake_analysis, message.triggers || []);
+            fbiHudSetResult(message.deepfake_analysis);
           }
         } catch (error) {
           /* result card is ambient; persisted popup state still renders */
@@ -4551,12 +5267,46 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_SCAN_STARTED") {
+        try {
+          if (messageVideoIdMatches(message)) {
+            handleScanProgress({
+              status: "running",
+              videoId: message.videoId || currentVideoId(),
+              startedAt: Date.now(),
+              armed: 0,
+              steps: [{
+                step_id: "scan",
+                status: "running",
+                message: "Scanning video...",
+                elapsed_sec: 0
+              }]
+            });
+          }
+        } catch (error) {
+          /* badge is ambient; background progress mounts it regardless */
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_SCAN_ENDED") {
+        try {
+          removeScanPill();
+        } catch (error) {
+          /* ambient */
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
       if (message.type === "DOOMFILTER_SCAN_PROGRESS") {
         try {
           if (messageVideoIdMatches(message)) {
             handleScanProgress(Object.assign({}, message.scan, {
               videoId: (message.scan && message.scan.videoId) || message.videoId || null
             }));
+            fbiHudUpdateFromSteps(message.scan && message.scan.steps);
           }
         } catch (error) {
           /* pill is ambient; never break scanning */
@@ -4626,6 +5376,11 @@
   // -------------------------------------------------------------------------
 
   function bindGlobalEvents() {
+    window.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && state.fbiHud) {
+        stopFbiHud();
+      }
+    });
     window.addEventListener("keydown", function (event) {
       if ((event.metaKey || event.ctrlKey) && String(event.key || "").toLowerCase() === "j") {
         if (event.repeat) {

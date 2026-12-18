@@ -114,10 +114,21 @@
     VERIFIED_SHIELD: "verified_shield.png"
   };
 
+  // Real custom artwork (normalized 512x512 RGBA in assets/stickers/).
+  // Routing: SCANNING = active scan badge; VERIFIED = VERIFIED/AUTHENTIC
+  // verdicts; NOT_VERIFIED = every flagged verdict. If a custom file is
+  // missing on disk, content.js falls back to the per-verdict PNG above.
+  var CONDITIONAL_PNG_FILES = {
+    VERIFIED: "verified_custom.png",
+    NOT_VERIFIED: "not_verified_custom.png",
+    SCANNING: "doom_real.png"
+  };
+
   global.DoomFilterStickers = Object.freeze({
     names: Object.freeze(Object.keys(STICKER_SVGS)),
     labels: Object.freeze(STICKER_LABELS),
     pngFiles: Object.freeze(STICKER_PNG_FILES),
+    conditionalFiles: Object.freeze(CONDITIONAL_PNG_FILES),
     has: function (name) {
       return Object.prototype.hasOwnProperty.call(STICKER_SVGS, name);
     },

@@ -1208,6 +1208,49 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
   color: #F5F5F7 !important;
 }
 
+/* FBI face-tracking HUD canvas (point-events pass through to the page). */
+.doomfilter-fbi-host {
+  pointer-events: none !important;
+}
+
+.doomfilter-fbi-canvas {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  pointer-events: none !important;
+}
+
+.doomfilter-roi-result-hud-toggle {
+  -webkit-appearance: none !important;
+  appearance: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  margin: 10px 0 0 !important;
+  padding: 6px 12px !important;
+  border: 1px solid var(--df-accent-border) !important;
+  border-radius: 999px !important;
+  background: var(--df-accent-soft) !important;
+  color: var(--df-accent-ink) !important;
+  font-family: inherit !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  cursor: pointer !important;
+  box-shadow: none !important;
+}
+
+.doomfilter-roi-result-hud-toggle:hover { filter: brightness(1.15) !important; }
+
+.doomfilter-roi-result-sticker {
+  width: 56px !important;
+  height: 56px !important;
+  object-fit: contain !important;
+  display: block !important;
+  margin: 0 0 10px !important;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.5)) !important;
+}
+
 .doomfilter-roi-result-title {
   display: inline-block !important;
   padding: 4px 10px !important;

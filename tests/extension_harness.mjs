@@ -419,5 +419,43 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
     closeIdx !== -1 && settleIdx > closeIdx && removeIdx > settleIdx);
 }
 
+// Instant scan launch, conditional stickers, FBI HUD wiring.
+{
+  const scanStart = popupSrc.indexOf("async function handleScanClick()");
+  const scanEnd = popupSrc.indexOf("async function handleScanClickDirect", scanStart);
+  const scanFn = scanStart === -1 ? "" : popupSrc.slice(scanStart, scanEnd === -1 ? undefined : scanEnd);
+  const phaseIdx = scanFn.indexOf('setPopupPhase("scanning")');
+  const firstAwaitIdx = scanFn.indexOf("await ensureContentScript") !== -1 ? scanFn.indexOf("await ensureContentScript") : scanFn.indexOf("await ");
+  check("scanBtn flips to scanning synchronously before any await",
+    phaseIdx !== -1 && firstAwaitIdx !== -1 && phaseIdx < firstAwaitIdx &&
+    scanFn.includes('setHeroTone("emerald")') && scanFn.includes('"Scanning video..."'));
+  check("scan launch in-flight guard + abort path wired",
+    scanFn.includes("scanLaunchInFlight") && scanFn.includes("launchAborted") && popupSrc.includes("revertScanLaunch"));
+  check("DOOMFILTER_SCAN_STARTED fired non-blocking on scan click", scanFn.includes("notifyScanStarted(tab)"));
+  check("content mounts scan pill on SCAN_STARTED and clears on SCAN_ENDED",
+    contentSrc.includes('"DOOMFILTER_SCAN_STARTED"') && contentSrc.includes('"DOOMFILTER_SCAN_ENDED"') &&
+    contentSrc.includes("removeScanPill()"));
+  const stickersSrc = readExt("stickers.js");
+  check("stickers.js catalogues conditional png files",
+    stickersSrc.includes('VERIFIED: "verified_custom.png"') &&
+    stickersSrc.includes('NOT_VERIFIED: "not_verified_custom.png"') &&
+    stickersSrc.includes('SCANNING: "doom_real.png"'));
+  check("content routes verified/not-verified conditionals + scan badge",
+    contentSrc.includes("buildConditionalStickerNode") && contentSrc.includes("stickerStateForVerdict") &&
+    contentSrc.includes("assets/stickers/doom_real.png"));
+  check("FBI HUD wired (start on analyze, step feed, result lock, cleanup)",
+    contentSrc.includes("DoomFilterFbiHud") && contentSrc.includes("startFbiHud(video, cropBox)") &&
+    contentSrc.includes("fbiHudUpdateFromSteps") && contentSrc.includes("fbiHudSetResult") &&
+    contentSrc.includes("toggleFbiHud"));
+  check("FBI HUD panel flip/clamp + FaceDetector + lerp present",
+    contentSrc.includes("function fbiPanelPlacement") && contentSrc.includes("FaceDetector") &&
+    contentSrc.includes("FBI_HUD_LERP_ALPHA = 0.22"));
+  const navSlice = contentSrc.slice(contentSrc.indexOf("function handleNavigationSignal"), contentSrc.indexOf("function handleNavigationSignal") + 300);
+  check("HUD stops on navigation and Escape",
+    navSlice.includes("stopFbiHud()") && contentSrc.includes('event.key === "Escape" && state.fbiHud'));
+  check("background forwards structured deepfake steps (model/score/face_boxes)",
+    backgroundSrc.includes("step.model") && backgroundSrc.includes("event.face_boxes"));
+}
+
 console.log(`extension_harness: ${passes} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);

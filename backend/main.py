@@ -244,6 +244,7 @@ class DeepfakeAnalysis(BaseModel):
     semantic_check: dict[str, Any] | None = None
     model_trace: list[dict[str, Any]] = Field(default_factory=list)
     face_detector_used: str | None = None
+    face_boxes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class TimelineResponse(BaseModel):
@@ -828,14 +829,35 @@ def analyze_deepfake_stream_endpoint(payload: AnalyzeDeepfakeRequest, request: R
     events: queue.Queue = queue.Queue()
     started = time.monotonic()
 
-    def _step(step_id: str, status: str, message: str) -> None:
-        events.put({
+    def _step(step_id: str, status: str, message: str, extra: Any = None) -> None:
+        event: dict[str, Any] = {
             "type": "step",
             "step_id": step_id,
             "status": status,
             "message": message,
             "elapsed_sec": round(time.monotonic() - started, 3),
-        })
+        }
+        if isinstance(extra, dict):
+            if extra.get("model") is not None:
+                event["model"] = str(extra.get("model"))
+            score = extra.get("score")
+            event["score"] = (
+                round(float(score), 4)
+                if isinstance(score, (int, float)) and not isinstance(score, bool)
+                else None
+            )
+            if extra.get("model_status") is not None:
+                event["model_status"] = str(extra.get("model_status"))
+            latency = extra.get("latency_ms")
+            event["latency_ms"] = (
+                int(latency)
+                if isinstance(latency, (int, float)) and not isinstance(latency, bool)
+                else None
+            )
+            boxes = extra.get("face_boxes")
+            if isinstance(boxes, list):
+                event["face_boxes"] = [dict(box) for box in boxes if isinstance(box, dict)]
+        events.put(event)
 
     def _run() -> None:
         try:
