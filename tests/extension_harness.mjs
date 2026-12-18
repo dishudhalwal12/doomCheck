@@ -362,16 +362,17 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   check("hero heights 248/524/284", popupCss.includes('[data-phase="idle"] .df-hero { height: 248px; }') &&
     popupCss.includes('[data-phase="scanning"] .df-hero { height: 524px; }') &&
     popupCss.includes('[data-phase="result"] .df-hero { height: 284px; }'));
-  check("silk hue-shifted gradients exact (emerald + crimson F43F5E bottom)",
-    popupCss.includes("linear-gradient(180deg, #CCFBF1 0%, #99F6E4 26%, #5EEAD4 54%, #10B981 84%, #059669 100%)") &&
-    popupCss.includes("linear-gradient(180deg, #FCE7F3 0%, #FBCFE8 24%, #FDA4AF 54%, #FB7185 82%, #F43F5E 100%)") &&
-    popupCss.includes("inset 0 1px 0 rgba(255, 255, 255, 0.65)"));
+  check("dark-mode hero gradients exact (rich emerald + vivid crimson)",
+    popupCss.includes("linear-gradient(180deg, #064E3B 0%, #047857 42%, #059669 76%, #10B981 100%)") &&
+    popupCss.includes("linear-gradient(180deg, #9F1239 0%, #BE123C 42%, #E11D48 78%, #FB7185 100%)") &&
+    popupCss.includes("background: #07090B") && popupCss.includes("color: #F5F5F7"));
   check("idle pills opaque 44px radius13, disabled only softens ink", popupCss.includes("height: 44px") &&
     popupCss.includes("border-radius: 13px") && popupCss.includes(".df-primary-btn:disabled { opacity: 1;") &&
     popupCss.includes("color: #9CA3AF"));
-  check("result badge aura 86px feathered + capsule 30px gradient", popupCss.includes("width: 86px") &&
+  check("result badge aura 86px feathered + white capsule 30px on obsidian bar", popupCss.includes("width: 86px") &&
     popupCss.includes("radial-gradient(circle, rgba(255, 255, 255, 0.34)") &&
-    popupCss.includes("linear-gradient(180deg, #27272A 0%, #09090B 100%)") && popupCss.includes("height: 30px"));
+    popupCss.includes("background: #0B0E12") && popupCss.includes("height: 30px"));
+  check("dark dock + on-video card glass tokens", overlayCss.includes("rgba(10, 12, 16, 0.90)") && overlayCss.includes("blur(18px)"));
   check("preview wireframe fallback + quiet platform text", popupHtml.includes("df-wireframe") && popupCss.includes(".df-wire-bar") && popupCss.includes("#previewLabel { margin: 14px 4px 8px; }"));
   check("verdict lines nowrap ellipsis", popupCss.includes("#heroVerdictTitle") && popupCss.includes("#heroVerdictSummary") && popupCss.includes("text-overflow: ellipsis"));
   check("button reparent slots wired", popupHtml.includes('id="scanSlot"') && popupHtml.includes('id="scanCancelSlot"') &&
@@ -400,7 +401,7 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   check("dock tip text is platform shortcut only", contentSrc.includes("Ctrl J") && contentSrc.includes("\\u2318 J") && !contentSrc.includes("\\u2318J DoomFilter"));
   check("keydown shortcut guarded in editables", contentSrc.includes("isContentEditable") && contentSrc.includes("event.repeat"));
   const dockTabSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tab {"), overlayCss.indexOf(".doomfilter-edge-tip {"));
-  check("edge dock 56px white tab with 34px img", dockTabSlice.includes("width: 56px") && dockTabSlice.includes("background: #FFFFFF") && overlayCss.includes(".doomfilter-edge-tab-img {\n  width: 34px"));
+  check("edge dock 56px dark-glass tab with 34px img", dockTabSlice.includes("width: 56px") && dockTabSlice.includes("background: rgba(10, 12, 16, 0.90)") && overlayCss.includes(".doomfilter-edge-tab-img {\n  width: 34px"));
   const tipSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tip {"), overlayCss.indexOf(".doomfilter-edge-tab:hover .doomfilter-edge-tip"));
   check("edge tip #4B4E53 pill with caret", tipSlice.includes("background: #4B4E53") && tipSlice.includes(".doomfilter-edge-tip::after"));
   const cardSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-card {"), overlayCss.indexOf("@keyframes doomfilter-card-in"));
@@ -443,16 +444,24 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   check("content routes verified/not-verified conditionals + scan badge",
     contentSrc.includes("buildConditionalStickerNode") && contentSrc.includes("stickerStateForVerdict") &&
     contentSrc.includes("assets/stickers/doom_real.png"));
-  check("FBI HUD wired (start on analyze, step feed, result lock, cleanup)",
-    contentSrc.includes("DoomFilterFbiHud") && contentSrc.includes("startFbiHud(video, cropBox)") &&
-    contentSrc.includes("fbiHudUpdateFromSteps") && contentSrc.includes("fbiHudSetResult") &&
-    contentSrc.includes("toggleFbiHud"));
-  check("FBI HUD panel flip/clamp + FaceDetector + lerp present",
-    contentSrc.includes("function fbiPanelPlacement") && contentSrc.includes("FaceDetector") &&
-    contentSrc.includes("FBI_HUD_LERP_ALPHA = 0.22"));
+  check("OpenCvHud wired (start on analyze, step feed, result lock, toggle)",
+    contentSrc.includes("DoomFilterOpenCvHud") && contentSrc.includes("startOpenCvHud(video, cropBox)") &&
+    contentSrc.includes("openCvHudUpdateFromSteps") && contentSrc.includes("openCvHudSetResult") &&
+    contentSrc.includes("toggleOpenCvHud"));
+  check("OpenCvHud zero-fallback: no FaceDetector/browser-box tracking, explicit errors",
+    !contentSrc.includes("FaceDetector") && contentSrc.includes("OPENCV_HUD_CROSS_ORIGIN_ERROR") &&
+    contentSrc.includes("OPENCV TRACKER ERROR") && contentSrc.includes("function opencvPanelPlacement") &&
+    contentSrc.includes("OPENCV_HUD_LERP_ALPHA = 0.28"));
+  check("OpenCvHud port pump is single-in-flight and paused-aware",
+    contentSrc.includes('"doomfilter-opencv-track"') && contentSrc.includes("openCvHudSendFrame") &&
+    contentSrc.includes("!video.paused"));
   const navSlice = contentSrc.slice(contentSrc.indexOf("function handleNavigationSignal"), contentSrc.indexOf("function handleNavigationSignal") + 300);
-  check("HUD stops on navigation and Escape",
-    navSlice.includes("stopFbiHud()") && contentSrc.includes('event.key === "Escape" && state.fbiHud'));
+  check("OpenCvHud stops on navigation and Escape",
+    navSlice.includes("stopOpenCvHud()") && contentSrc.includes('event.key === "Escape" && state.opencvHud'));
+  check("background relays OpenCV tracking port with disconnect close",
+    backgroundSrc.includes('"doomfilter-opencv-track"') && backgroundSrc.includes("/track-opencv/init") &&
+    backgroundSrc.includes("/track-opencv/update") && backgroundSrc.includes("/track-opencv/close") &&
+    backgroundSrc.includes("onDisconnect"));
   check("background forwards structured deepfake steps (model/score/face_boxes)",
     backgroundSrc.includes("step.model") && backgroundSrc.includes("event.face_boxes"));
 }

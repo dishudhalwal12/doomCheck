@@ -1,6 +1,6 @@
-/* DoomFilter corner HUD — white frosted checkpoint card anchored at
+/* DoomFilter corner HUD — obsidian dark-glass checkpoint card anchored at
    top:14px/right:14px inside the player so the speaker's face and YouTube
-   captions stay unobstructed. Palette: white frosted glass, ink #111111,
+   captions stay unobstructed. Palette: dark glass rgba(10,12,16,0.90), ink #F5F5F7,
    emerald #22c55e (verified), crimson #E11D48 (alerts). No orange.
    All selectors are namespaced with .doomfilter-* so page styles cannot
    collide. Card + sticker-wrap stay fully inside #movie_player bounds
@@ -75,11 +75,11 @@
 /* Corner HUD card ---------------------------------------------------------- */
 
 .doomfilter-card {
-  --df-text: #111111 !important;
-  --df-muted: rgba(17, 17, 17, 0.68) !important;
-  --df-dim: rgba(17, 17, 17, 0.52) !important;
-  --df-line: rgba(17, 17, 17, 0.12) !important;
-  --df-surface: #FFFFFF !important;
+  --df-text: #F5F5F7 !important;
+  --df-muted: rgba(245, 245, 247, 0.68) !important;
+  --df-dim: rgba(245, 245, 247, 0.52) !important;
+  --df-line: rgba(255, 255, 255, 0.14) !important;
+  --df-surface: #0B0E12 !important;
   position: absolute !important;
   z-index: 3 !important;
   top: 14px !important;
@@ -94,42 +94,19 @@
   overflow-wrap: anywhere !important;
   word-break: break-word !important;
   pointer-events: auto !important;
-  color: #111111 !important;
-  background: rgba(255, 255, 255, 0.92) !important;
+  color: #F5F5F7 !important;
+  background: rgba(10, 12, 16, 0.90) !important;
   border: 1px solid var(--df-accent-border) !important;
   border-radius: 16px !important;
   box-shadow:
-    0 18px 44px rgba(0, 0, 0, 0.28),
+    0 18px 44px rgba(0, 0, 0, 0.55),
     0 0 22px rgba(var(--df-accent-rgb), 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.65) !important;
-  -webkit-backdrop-filter: blur(20px) saturate(150%) !important;
-  backdrop-filter: blur(20px) saturate(150%) !important;
+    inset 0 1px 0 rgba(255, 255, 255, 0.10) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(150%) !important;
+  backdrop-filter: blur(18px) saturate(150%) !important;
   outline: none !important;
   animation: doomfilter-card-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both !important;
 }
-
-/* White-card scoped ink overrides (card children hardcode light-on-dark
-   colors outside the card; scoped rules win on specificity). The 54px top
-   padding reserves the top-right corner for the FLIP badge (44px at
-   top:14px/right:14px), which lands over the card corner as a sticker. */
-.doomfilter-card .doomfilter-headline { color: #111111 !important; }
-.doomfilter-card .doomfilter-claim { color: rgba(17, 17, 17, 0.92) !important; }
-.doomfilter-card .doomfilter-explanation { color: rgba(17, 17, 17, 0.68) !important; }
-.doomfilter-card .doomfilter-checkpoint { background: rgba(17, 17, 17, 0.06) !important; }
-.doomfilter-card .doomfilter-dismiss { background: rgba(17, 17, 17, 0.05) !important; color: rgba(17, 17, 17, 0.72) !important; }
-.doomfilter-card .doomfilter-dismiss:hover { background: rgba(17, 17, 17, 0.12) !important; color: #111111 !important; }
-.doomfilter-card .doomfilter-source { border-color: rgba(17, 17, 17, 0.14) !important; background: rgba(17, 17, 17, 0.05) !important; color: #111111 !important; }
-.doomfilter-card .doomfilter-source:hover { color: #111111 !important; }
-.doomfilter-card .doomfilter-btn-ghost { border-color: rgba(17, 17, 17, 0.18) !important; background: rgba(17, 17, 17, 0.05) !important; color: #111111 !important; }
-.doomfilter-card .doomfilter-btn-ghost:hover { background: rgba(17, 17, 17, 0.11) !important; border-color: rgba(17, 17, 17, 0.26) !important; }
-.doomfilter-card .doomfilter-btn-ghost[aria-pressed="true"] { border-color: rgba(17, 17, 17, 0.10) !important; background: rgba(17, 17, 17, 0.03) !important; color: rgba(17, 17, 17, 0.62) !important; }
-.doomfilter-card .doomfilter-kbd { border-color: rgba(255, 255, 255, 0.45) !important; background: rgba(17, 17, 17, 0.18) !important; }
-.doomfilter-card .doomfilter-btn:focus-visible { outline-color: #111111 !important; }
-.doomfilter-card .doomfilter-sticker-fallback { color: #111111 !important; background: #FFFFFF !important; }
-.doomfilter-card.doomfilter-theme-verified { --df-accent-ink: #047857 !important; }
-.doomfilter-card.doomfilter-theme-danger { --df-accent-ink: #E11D48 !important; }
-.doomfilter-telemetry-neutral { color: rgba(245, 245, 247, 0.66) !important; }
-.doomfilter-card .doomfilter-telemetry-neutral { background: rgba(17, 17, 17, 0.06) !important; border-color: rgba(17, 17, 17, 0.12) !important; color: rgba(17, 17, 17, 0.66) !important; }
 
 @keyframes doomfilter-card-in {
   from {
@@ -1209,11 +1186,11 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
 }
 
 /* FBI face-tracking HUD canvas (point-events pass through to the page). */
-.doomfilter-fbi-host {
+.doomfilter-opencv-host {
   pointer-events: none !important;
 }
 
-.doomfilter-fbi-canvas {
+.doomfilter-opencv-canvas {
   position: absolute !important;
   inset: 0 !important;
   width: 100% !important;
@@ -1471,12 +1448,12 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
   width: 56px !important;
   height: 56px !important;
   border-radius: 16px 0 0 16px !important;
-  border: 1px solid rgba(0, 0, 0, 0.06) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
   border-right: none !important;
-  background: #FFFFFF !important;
-  box-shadow: -4px 8px 24px rgba(0, 0, 0, 0.10), -1px 2px 6px rgba(0, 0, 0, 0.05) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
+  background: rgba(10, 12, 16, 0.90) !important;
+  box-shadow: -4px 8px 24px rgba(0, 0, 0, 0.35), -1px 2px 6px rgba(0, 0, 0, 0.20) !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
   cursor: pointer !important;
   padding: 0 !important;
 }

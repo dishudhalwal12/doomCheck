@@ -14,6 +14,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -329,6 +330,8 @@ class _SlidingWindowRateLimiter:
 
 
 _ANALYZE_RATE_LIMITER = _SlidingWindowRateLimiter()
+_TRACK_RATE_LIMITER = _SlidingWindowRateLimiter()
+_TRACK_RATE_PER_MIN = 1800
 
 
 def _analyze_rate_limit_per_min() -> int:
@@ -375,6 +378,31 @@ def _enforce_analyze_access(request: Request) -> None:
                 detail="Rate limit exceeded for /analyze. Wait a moment and retry.",
                 headers={"Retry-After": str(retry_after)},
             )
+
+
+def _enforce_track_access(request: Request) -> None:
+    """API-key check (same as /analyze) + dedicated high-FPS tracking bucket.
+
+    Tracking runs at ~20 FPS from the extension, so it gets its own
+    generous 1800/min sliding bucket instead of the 15/min analyze limit;
+    the API key is still enforced whenever DOOMFILTER_API_KEY is set.
+    """
+    configured_key = os.getenv("DOOMFILTER_API_KEY", "").strip()
+    if configured_key:
+        provided = (request.headers.get("X-API-Key") or "").strip()
+        if not hmac.compare_digest(provided, configured_key):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing X-API-Key header. Set DOOMFILTER_API_KEY in backend/.env (or leave it empty).",
+            )
+    client_ip = request.client.host if request.client is not None else "unknown"
+    allowed, retry_after = _TRACK_RATE_LIMITER.check("track:" + client_ip, _TRACK_RATE_PER_MIN)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="OpenCV tracking rate limit exceeded. Wait a moment and retry.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 @app.get("/")
@@ -889,6 +917,84 @@ def analyze_deepfake_stream_endpoint(payload: AnalyzeDeepfakeRequest, request: R
             executor.shutdown(wait=False, cancel_futures=True)
 
     return StreamingResponse(_generate(), media_type="application/x-ndjson")
+
+
+class TrackInitRequest(BaseModel):
+    frame_b64: str = Field(min_length=1, max_length=700_000)
+    crop_box: dict[str, Any]
+
+
+class TrackUpdateRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    frame_b64: str = Field(min_length=1, max_length=700_000)
+
+
+class TrackCloseRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+
+
+_TRACK_FRAME_MAX_BYTES = 500 * 1024
+
+
+def _decode_track_frame(frame_b64: str) -> bytes:
+    raw = str(frame_b64 or "").strip().rsplit(",", 1)[-1].strip()
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except Exception:
+        raise HTTPException(status_code=422, detail="frame_b64 is not valid base64") from None
+    if not decoded:
+        raise HTTPException(status_code=422, detail="frame_b64 decoded to an empty frame")
+    if len(decoded) > _TRACK_FRAME_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Tracking frame exceeds the 500 KB limit")
+    return decoded
+
+
+@app.post("/track-opencv/init")
+def track_opencv_init_endpoint(payload: TrackInitRequest, request: Request) -> dict:
+    """Lock a native OpenCV tracker onto the ROI face/item in one frame."""
+    _enforce_track_access(request)
+    from opencv_tracker import LIVE_TRACKER, OpenCVTrackerError
+
+    frame_bytes = _decode_track_frame(payload.frame_b64)
+    try:
+        return LIVE_TRACKER.init_session(frame_bytes, payload.crop_box)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OpenCVTrackerError as exc:
+        status = 503 if "session limit" in str(exc) else 422
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/track-opencv/update")
+def track_opencv_update_endpoint(payload: TrackUpdateRequest, request: Request) -> dict:
+    """Advance one OpenCV tracking session by a single live frame."""
+    _enforce_track_access(request)
+    from opencv_tracker import LIVE_TRACKER, OpenCVTrackerError, SessionNotFoundError
+
+    frame_bytes = _decode_track_frame(payload.frame_b64)
+    try:
+        return LIVE_TRACKER.update_session(payload.session_id, frame_bytes)
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except OpenCVTrackerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/track-opencv/close")
+def track_opencv_close_endpoint(payload: TrackCloseRequest, request: Request) -> dict:
+    """Free an OpenCV tracking session immediately."""
+    _enforce_track_access(request)
+    from opencv_tracker import LIVE_TRACKER, SessionNotFoundError
+
+    try:
+        LIVE_TRACKER.close_session(payload.session_id)
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "session_id": payload.session_id}
 
 
 @app.post("/analyze-text")

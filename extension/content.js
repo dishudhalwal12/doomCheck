@@ -2671,7 +2671,7 @@
   }
 
   function handleNavigationSignal() {
-    stopFbiHud();
+    stopOpenCvHud();
     checkArmedLocationStillValid();
     state.navigationTimers.forEach(function (timer) {
       clearTimeout(timer);
@@ -4417,12 +4417,12 @@
     var hudToggleBtn = document.createElement("button");
     hudToggleBtn.type = "button";
     hudToggleBtn.className = "doomfilter-roi-result-hud-toggle";
-    hudToggleBtn.textContent = state.fbiHud && state.fbiHud.visible === false ? "Show HUD" : "Hide HUD";
-    hudToggleBtn.setAttribute("aria-label", "Toggle face-tracking HUD");
+    hudToggleBtn.textContent = state.opencvHud ? "Stop Tracking" : "Show Tracking";
+    hudToggleBtn.setAttribute("aria-label", "Toggle OpenCV face tracking");
     hudToggleBtn.addEventListener("click", function (event) {
       event.stopPropagation();
-      var visible = toggleFbiHud(analysis || {});
-      hudToggleBtn.textContent = visible ? "Hide HUD" : "Show HUD";
+      var active = toggleOpenCvHud(analysis || {});
+      hudToggleBtn.textContent = active ? "Stop Tracking" : "Show Tracking";
     });
     card.appendChild(hudToggleBtn);
     host.appendChild(card);
@@ -4458,21 +4458,24 @@
   }
 
   // -----------------------------------------------------------------------
-  // DoomFilterFbiHud: real-time OpenCV/FBI-terminal face-tracking canvas.
-  // Mounted in its own overlay host pixel-locked to the rendered video
-  // rect; acquiring reticle on Analyze, live model telemetry from NDJSON
-  // steps, locked tracking via FaceDetector (~12Hz) when available and
-  // untainted, otherwise interpolated backend face_boxes by currentTime.
+  // DoomFilterOpenCvHud: REAL-TIME native OpenCV tracking overlay.
+  // Frames are JPEG-captured from the live <video> and streamed via the
+  // "doomfilter-opencv-track" port to background.js -> backend cv2 tracker.
+  // ZERO FALLBACK: the box only ever comes from INIT_OK/BOX payloads; any
+  // capture/init/frame failure renders an explicit crimson error banner.
   // DOM/Canvas only — no innerHTML anywhere.
   // -----------------------------------------------------------------------
 
-  var FBI_HUD_LERP_ALPHA = 0.22;
-  var FBI_HUD_MODEL_STEPS = {
+  var OPENCV_HUD_LERP_ALPHA = 0.28;
+  var OPENCV_HUD_SEND_INTERVAL_MS = 55;
+  var OPENCV_HUD_CROSS_ORIGIN_ERROR =
+    "OPENCV TRACKING UNAVAILABLE \u2014 CROSS-ORIGIN VIDEO BLOCKED LIVE FRAME ACCESS";
+  var OPENCV_HUD_MODEL_STEPS = {
     wvolf: true, siglip: true, raiw_fft: true, ffpp: true, v2: true,
     gend: true, provenance: true, factcheck: true, audio: true
   };
 
-  function fbiHudReducedMotion() {
+  function opencvHudReducedMotion() {
     try {
       return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
     } catch (error) {
@@ -4480,9 +4483,9 @@
     }
   }
 
-  // Panel placement: right of the box, flipping left near the right edge;
-  // always clamped inside the rendered rect so it can never clip.
-  function fbiPanelPlacement(boxPx, panelW, panelH, rectW, rectH) {
+  // Panel placement: beside the box, flipping left near the right edge and
+  // clamped inside the rendered rect so the tag can never clip.
+  function opencvPanelPlacement(boxPx, panelW, panelH, rectW, rectH) {
     var side = "right";
     var x = boxPx.x + boxPx.w + 14;
     if (x + panelW > rectW - 8) {
@@ -4496,7 +4499,7 @@
     return { x: x, y: y, side: side };
   }
 
-  function fbiRoundRectPath(ctx, x, y, w, h, r) {
+  function opencvRoundRectPath(ctx, x, y, w, h, r) {
     ctx.beginPath();
     ctx.moveTo(x + r, y);
     ctx.arcTo(x + w, y, x + w, y + h, r);
@@ -4506,44 +4509,31 @@
     ctx.closePath();
   }
 
-  function fbiHudLoadSticker(hud) {
-    var stateName = hud.stickerState || "NOT_VERIFIED";
-    var catalog = root.DoomFilterStickers;
-    var customFile = null;
-    try {
-      if (catalog && catalog.conditionalFiles) {
-        customFile = catalog.conditionalFiles[stateName] || null;
-      }
-    } catch (error) {
-      customFile = null;
+  function captureVideoFrameB64(video) {
+    var scratchW = Math.min(480, video.videoWidth || 480);
+    var scratchH = Math.max(2, Math.round(scratchW * (video.videoHeight || 270) / (video.videoWidth || 480)));
+    var scratch = document.createElement("canvas");
+    scratch.width = scratchW;
+    scratch.height = scratchH;
+    var sctx = scratch.getContext("2d");
+    if (!sctx) {
+      throw new Error("OPENCV TRACKER ERROR: frame capture context unavailable");
     }
-    var runtime = ext && ext.runtime;
-    if (!runtime || typeof runtime.getURL !== "function") return;
-    var img = new Image();
-    var fallbackTried = false;
-    img.addEventListener("error", function () {
-      if (fallbackTried) return;
-      fallbackTried = true;
-      try {
-        var fallbackFile = catalog && typeof catalog.fileFor === "function"
-          ? catalog.fileFor(stateName === "VERIFIED" ? "VERIFIED_SHIELD" : "DOOM_CONTEXT")
-          : null;
-        if (fallbackFile) {
-          img.src = runtime.getURL("assets/stickers/" + fallbackFile);
-        }
-      } catch (error) { /* HUD verdict text still renders */ }
-    });
-    try {
-      img.src = runtime.getURL("assets/stickers/" + (customFile || (stateName === "VERIFIED" ? "verified_custom.png" : "not_verified_custom.png")));
-    } catch (error) {
-      return;
-    }
-    hud.stickerImg = img;
+    sctx.drawImage(video, 0, 0, scratchW, scratchH);
+    // Throws SecurityError on cross-origin-tainted video: callers surface
+    // OPENCV_HUD_CROSS_ORIGIN_ERROR explicitly (never a fake box).
+    return scratch.toDataURL("image/jpeg", 0.72);
   }
 
-  function startFbiHud(video, roiBox) {
-    if (state.fbiHud) {
-      stopFbiHud();
+  function openCvHudSetError(hud, message) {
+    hud.error = String(message || "OPENCV TRACKER ERROR");
+    hud.mode = "error";
+    hud.inFlight = false;
+  }
+
+  function startOpenCvHud(video, roiBox) {
+    if (state.opencvHud) {
+      stopOpenCvHud();
     }
     var targetVideo = video && video.isConnected ? video : null;
     if (!targetVideo) {
@@ -4553,11 +4543,11 @@
       return null;
     }
     var host = document.createElement("div");
-    host.className = "doomfilter-overlay-host doomfilter-fbi-host";
-    host.setAttribute("data-doomfilter", "fbi-hud");
+    host.className = "doomfilter-overlay-host doomfilter-opencv-host";
+    host.setAttribute("data-doomfilter", "opencv-hud");
     host.setAttribute("aria-hidden", "true");
     var canvas = document.createElement("canvas");
-    canvas.className = "doomfilter-fbi-canvas";
+    canvas.className = "doomfilter-opencv-canvas";
     canvas.setAttribute("aria-hidden", "true");
     host.appendChild(canvas);
     document.body.appendChild(host);
@@ -4568,55 +4558,93 @@
         roiNorm = { x: rx, y: ry, w: rw, h: rh };
       }
     }
-    var isFullFrame = !roiNorm || (roiNorm.x <= 0 && roiNorm.y <= 0 && roiNorm.w >= 0.999 && roiNorm.h >= 0.999);
-    var initialBox = isFullFrame
-      ? { x: 0.25, y: 0.22, w: 0.5, h: 0.56 }
-      : roiNorm;
     var hud = {
       host: host,
       canvas: canvas,
       ctx: canvas.getContext ? canvas.getContext("2d") : null,
       video: targetVideo,
-      scratch: document.createElement("canvas"),
-      box: Object.assign({}, initialBox),
-      targetBox: Object.assign({}, initialBox),
-      targetDetector: isFullFrame ? "ROI" : "ROI SELECTION",
-      faceBoxes: [],
+      box: null,
+      targetBox: null,
+      hasTarget: false,
+      lost: false,
+      sessionId: null,
+      trackerName: "",
+      targetType: "",
+      latencyMs: null,
+      port: null,
+      inFlight: false,
+      lastSendAt: 0,
+      boxTimes: [],
       scores: {},
-      mode: "acquiring",
+      mode: "starting",
+      error: null,
       verdict: "",
       danger: false,
       result: null,
-      stickerState: null,
-      stickerImg: null,
       visible: true,
+      tearingDown: false,
       rafId: 0,
       locationKey: currentLocationKey(),
-      reducedMotion: fbiHudReducedMotion(),
-      faceDetector: null,
-      clientDisabled: false,
-      detecting: false,
-      lastClientDetectAt: 0,
+      reducedMotion: opencvHudReducedMotion(),
       startedAt: Date.now()
     };
+    state.opencvHud = hud;
+    var firstFrame = null;
     try {
-      if (typeof FaceDetector !== "undefined") {
-        hud.faceDetector = new FaceDetector({ fastMode: true });
-      }
+      firstFrame = captureVideoFrameB64(targetVideo);
     } catch (error) {
-      hud.faceDetector = null;
+      openCvHudSetError(hud, OPENCV_HUD_CROSS_ORIGIN_ERROR);
+      openCvHudTick();
+      return hud;
     }
-    state.fbiHud = hud;
-    fbiHudTick();
+    try {
+      hud.port = ext.runtime.connect({ name: "doomfilter-opencv-track" });
+    } catch (error) {
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String((error && error.message) || error));
+      openCvHudTick();
+      return hud;
+    }
+    if (hud.port && hud.port.onMessage && typeof hud.port.onMessage.addListener === "function") {
+      hud.port.onMessage.addListener(function (message) {
+        openCvHudPortMessage(hud, message);
+      });
+    }
+    if (hud.port && hud.port.onDisconnect && typeof hud.port.onDisconnect.addListener === "function") {
+      hud.port.onDisconnect.addListener(function () {
+        if (state.opencvHud === hud && !hud.tearingDown && !hud.error) {
+          openCvHudSetError(hud, "OPENCV TRACKER ERROR: tracking port disconnected");
+          hud.inFlight = false;
+        }
+      });
+    }
+    try {
+      hud.port.postMessage({ type: "INIT", frame_b64: firstFrame, crop_box: roiNorm });
+      hud.mode = "acquiring";
+    } catch (error) {
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String((error && error.message) || error));
+    }
+    openCvHudTick();
     return hud;
   }
 
-  function stopFbiHud() {
-    var hud = state.fbiHud;
+  function stopOpenCvHud() {
+    var hud = state.opencvHud;
     if (!hud) {
       return;
     }
-    state.fbiHud = null;
+    state.opencvHud = null;
+    hud.tearingDown = true;
+    if (hud.port) {
+      try {
+        if (hud.sessionId) {
+          hud.port.postMessage({ type: "CLOSE", session_id: hud.sessionId });
+        }
+        if (typeof hud.port.disconnect === "function") {
+          hud.port.disconnect();
+        }
+      } catch (error) { /* port already gone; background reaps on disconnect */ }
+      hud.port = null;
+    }
     if (hud.rafId) {
       try { cancelAnimationFrame(hud.rafId); } catch (error) { /* ignore */ }
       hud.rafId = 0;
@@ -4627,20 +4655,73 @@
     }
   }
 
-  function fbiHudUpdateStep(step) {
-    var hud = state.fbiHud;
+  function openCvHudPortMessage(hud, message) {
+    if (state.opencvHud !== hud || !message || typeof message !== "object") {
+      return;
+    }
+    if (message.type === "INIT_OK") {
+      hud.sessionId = message.session_id || hud.sessionId;
+      hud.trackerName = message.tracker_name ? String(message.tracker_name) : hud.trackerName;
+      hud.targetType = message.target_type ? String(message.target_type) : hud.targetType;
+      if (typeof message.latency_ms === "number") {
+        hud.latencyMs = message.latency_ms;
+      }
+      if (message.box && typeof message.box === "object") {
+        hud.targetBox = {
+          x: Number(message.box.x) || 0,
+          y: Number(message.box.y) || 0,
+          w: Number(message.box.w) || 0,
+          h: Number(message.box.h) || 0
+        };
+        hud.box = Object.assign({}, hud.targetBox);
+        hud.hasTarget = hud.targetBox.w > 0 && hud.targetBox.h > 0;
+        hud.lost = false;
+      }
+      if (hud.mode === "starting") {
+        hud.mode = "acquiring";
+      }
+      return;
+    }
+    if (message.type === "BOX") {
+      hud.inFlight = false;
+      if (message.tracker_name) {
+        hud.trackerName = String(message.tracker_name);
+      }
+      if (typeof message.latency_ms === "number") {
+        hud.latencyMs = message.latency_ms;
+      }
+      hud.boxTimes.push(Date.now());
+      hud.boxTimes = hud.boxTimes.filter(function (t) { return Date.now() - t < 1000; });
+      if (message.tracking && message.box && typeof message.box === "object") {
+        hud.targetBox = {
+          x: Number(message.box.x) || 0,
+          y: Number(message.box.y) || 0,
+          w: Number(message.box.w) || 0,
+          h: Number(message.box.h) || 0
+        };
+        if (!hud.box) {
+          hud.box = Object.assign({}, hud.targetBox);
+        }
+        hud.hasTarget = hud.targetBox.w > 0 && hud.targetBox.h > 0;
+        hud.lost = false;
+      } else if (message.lost || message.tracking === false) {
+        hud.lost = true;
+      }
+      return;
+    }
+    if (message.type === "ERROR") {
+      hud.inFlight = false;
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String(message.error || "unknown OpenCV error"));
+    }
+  }
+
+  function openCvHudUpdateStep(step) {
+    var hud = state.opencvHud;
     if (!hud || !step || typeof step !== "object") {
       return;
     }
-    if (Array.isArray(step.face_boxes) && step.face_boxes.length) {
-      hud.faceBoxes = step.face_boxes;
-      var first = step.face_boxes[0];
-      if (first && first.detector) {
-        hud.targetDetector = String(first.detector);
-      }
-    }
     var stepId = String(step.step_id || "");
-    if (FBI_HUD_MODEL_STEPS[stepId] || step.model) {
+    if (OPENCV_HUD_MODEL_STEPS[stepId] || step.model) {
       hud.scores[stepId] = {
         model: step.model ? String(step.model) : stepId,
         score: typeof step.score === "number" ? step.score : null,
@@ -4651,34 +4732,32 @@
     }
   }
 
-  function fbiHudUpdateFromSteps(steps) {
-    if (!state.fbiHud || !Array.isArray(steps)) {
+  function openCvHudUpdateFromSteps(steps) {
+    if (!state.opencvHud || !Array.isArray(steps)) {
       return;
     }
-    steps.forEach(fbiHudUpdateStep);
+    steps.forEach(openCvHudUpdateStep);
   }
 
-  function fbiHudSetResult(analysis) {
-    var hud = state.fbiHud;
+  function openCvHudSetResult(analysis) {
+    var hud = state.opencvHud;
     if (!hud) {
       var video = state.video && state.video.isConnected ? state.video : null;
       var firstBox = analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length
         ? analysis.face_boxes[0]
         : null;
-      hud = startFbiHud(video, firstBox ? { x: firstBox.x, y: firstBox.y, w: firstBox.w, h: firstBox.h } : null);
+      hud = startOpenCvHud(video, firstBox ? { x: firstBox.x, y: firstBox.y, w: firstBox.w, h: firstBox.h } : null);
       if (!hud) {
         return;
       }
     }
     var verdict = String((analysis && analysis.verdict) || "UNKNOWN").toUpperCase();
-    hud.mode = "locked";
     hud.verdict = verdict;
     hud.result = analysis || null;
     hud.danger = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION" ||
       verdict === "VOICE_CLONE_DETECTED" || verdict === "AI_GENERATED";
-    hud.stickerState = stickerStateForVerdict(verdict);
-    if (analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length) {
-      hud.faceBoxes = analysis.face_boxes;
+    if (hud.mode !== "error") {
+      hud.mode = "locked";
     }
     var trace = analysis && Array.isArray(analysis.model_trace) ? analysis.model_trace : [];
     trace.forEach(function (entry) {
@@ -4690,7 +4769,6 @@
       else if (/ff\+\+/i.test(name)) key = "ffpp";
       else if (/siglip/i.test(name)) key = "siglip";
       else if (/raiw/i.test(name)) key = "raiw_fft";
-      else if (/deep-fake-detector-v2/i.test(name)) key = "v2";
       else if (/provenance/i.test(name)) key = "provenance";
       else if (/fact-check/i.test(name)) key = "factcheck";
       if (key && !hud.scores[key]) {
@@ -4703,108 +4781,37 @@
         };
       }
     });
-    fbiHudLoadSticker(hud);
   }
 
-  function fbiHudBackendTarget(hud) {
-    var boxes = hud.faceBoxes;
-    if (!boxes || !boxes.length) {
-      return null;
-    }
-    var t = Number(hud.video.currentTime);
-    if (!Number.isFinite(t)) {
-      t = 0;
-    }
-    var best = null;
-    var bestDiff = Infinity;
-    boxes.forEach(function (box) {
-      var bt = Number(box.timestamp_sec);
-      if (!Number.isFinite(bt)) return;
-      var diff = Math.abs(bt - t);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        best = box;
-      }
-    });
-    return best;
-  }
-
-  function fbiHudClientDetect(hud) {
-    if (!hud.faceDetector || hud.clientDisabled || hud.detecting) {
+  function openCvHudSendFrame(hud) {
+    if (!hud.port || !hud.sessionId || hud.inFlight || hud.error) {
       return;
     }
-    var now = Date.now();
-    if (now - hud.lastClientDetectAt < 83) {
-      return;
-    }
-    var video = hud.video;
-    if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-      return;
-    }
-    hud.lastClientDetectAt = now;
-    hud.detecting = true;
-    var scratchW = 320;
-    var scratchH = Math.max(2, Math.round(320 * video.videoHeight / video.videoWidth));
-    hud.scratch.width = scratchW;
-    hud.scratch.height = scratchH;
-    var sctx = hud.scratch.getContext ? hud.scratch.getContext("2d") : null;
-    if (!sctx) {
-      hud.detecting = false;
+    hud.inFlight = true;
+    hud.lastSendAt = Date.now();
+    var frame = null;
+    try {
+      frame = captureVideoFrameB64(hud.video);
+    } catch (error) {
+      hud.inFlight = false;
+      openCvHudSetError(hud, OPENCV_HUD_CROSS_ORIGIN_ERROR);
       return;
     }
     try {
-      sctx.drawImage(video, 0, 0, scratchW, scratchH);
+      hud.port.postMessage({ type: "FRAME", session_id: hud.sessionId, frame_b64: frame });
     } catch (error) {
-      hud.detecting = false;
-      hud.clientDisabled = true;
-      return;
+      hud.inFlight = false;
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String((error && error.message) || error));
     }
-    var detectPromise = null;
-    try {
-      detectPromise = hud.faceDetector.detect(hud.scratch);
-    } catch (error) {
-      hud.detecting = false;
-      hud.clientDisabled = true;
-      return;
-    }
-    Promise.resolve(detectPromise).then(function (faces) {
-      hud.detecting = false;
-      if (!state.fbiHud || state.fbiHud !== hud || !Array.isArray(faces) || !faces.length) {
-        return;
-      }
-      var best = null;
-      var bestArea = -1;
-      faces.forEach(function (face) {
-        var bb = face && face.boundingBox;
-        if (!bb) return;
-        var area = Number(bb.width) * Number(bb.height);
-        if (area > bestArea) {
-          bestArea = area;
-          best = bb;
-        }
-      });
-      if (best) {
-        hud.targetBox = {
-          x: Math.min(1, Math.max(0, Number(best.x) / scratchW)),
-          y: Math.min(1, Math.max(0, Number(best.y) / scratchH)),
-          w: Math.min(1, Math.max(0.01, Number(best.width) / scratchW)),
-          h: Math.min(1, Math.max(0.01, Number(best.height) / scratchH))
-        };
-        hud.targetDetector = "FACEDETECTOR";
-      }
-    }).catch(function () {
-      hud.detecting = false;
-      hud.clientDisabled = true;
-    });
   }
 
-  function fbiHudScoreText(score) {
+  function openCvHudScoreText(score) {
     return typeof score === "number" && Number.isFinite(score)
-      ? (Math.max(0, Math.min(1, score)) * 100).toFixed(1) + "%"
-      : "--";
+      ? String(Math.round(Math.max(0, Math.min(1, score)) * 100)) + "%"
+      : "--%";
   }
 
-  function drawFbiHud(hud, geom) {
+  function drawOpenCvHud(hud, geom) {
     var ctx = hud.ctx;
     var rectW = geom.rendered.width;
     var rectH = geom.rendered.height;
@@ -4812,9 +4819,66 @@
     if (!hud.visible) {
       return;
     }
-    var accent = hud.mode === "locked" ? (hud.danger ? "#E11D48" : "#10B981") : "#10B981";
     var ox = geom.originX;
     var oy = geom.originY;
+    if (hud.error) {
+      var bannerW = Math.min(Math.max(260, rectW - 24), 580);
+      var bannerH = 52;
+      var bannerX = ox + Math.max(8, (rectW - bannerW) / 2);
+      var bannerY = oy + 12;
+      ctx.save();
+      opencvRoundRectPath(ctx, bannerX, bannerY, bannerW, bannerH, 10);
+      ctx.fillStyle = "rgba(7, 9, 11, 0.94)";
+      ctx.fill();
+      ctx.strokeStyle = "#E11D48";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.fillStyle = "#FB7185";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      var fontSize = 12;
+      ctx.font = "700 " + fontSize + "px ui-monospace, SFMono-Regular, Menlo, monospace";
+      while (fontSize > 8 && ctx.measureText(hud.error).width > bannerW - 20) {
+        fontSize -= 1;
+        ctx.font = "700 " + fontSize + "px ui-monospace, SFMono-Regular, Menlo, monospace";
+      }
+      ctx.fillText(hud.error, bannerX + bannerW / 2, bannerY + bannerH / 2);
+      ctx.restore();
+      return;
+    }
+    var locked = hud.mode === "locked";
+    var accent = hud.lost
+      ? "#FB7185"
+      : locked
+        ? (hud.danger ? "#E11D48" : "#10B981")
+        : "#34D399";
+    // Top-left terminal stamp.
+    ctx.save();
+    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    var stampText = "\u25cf LIVE OPENCV TRACKING";
+    var stampW = ctx.measureText(stampText).width + 22;
+    opencvRoundRectPath(ctx, ox + 10, oy + 10, stampW, 22, 6);
+    ctx.fillStyle = "rgba(7, 9, 11, 0.62)";
+    ctx.fill();
+    ctx.fillStyle = "#FFFFFF";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(stampText, ox + 20, oy + 21.5);
+    ctx.fillStyle = "#E11D48";
+    ctx.beginPath();
+    ctx.arc(ox + 16, oy + 21, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    if (!hud.hasTarget || !hud.box) {
+      ctx.save();
+      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("OPENCV LOCKING...", ox + rectW / 2, oy + rectH / 2);
+      ctx.restore();
+      return;
+    }
     var boxPx = {
       x: ox + hud.box.x * rectW,
       y: oy + hud.box.y * rectH,
@@ -4822,32 +4886,13 @@
       h: hud.box.h * rectH
     };
     var now = Date.now();
-    // REC stamp, top-left of the rendered picture.
-    ctx.save();
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    var recText = "REC \u25cf DOOM CHECK LIVE FORENSICS";
-    var recW = ctx.measureText(recText).width + 22;
-    fbiRoundRectPath(ctx, ox + 10, oy + 10, recW, 22, 6);
-    ctx.fillStyle = "rgba(7, 9, 11, 0.62)";
-    ctx.fill();
-    ctx.fillStyle = "#FFFFFF";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(recText, ox + 21, oy + 21.5);
-    ctx.fillStyle = "#E11D48";
-    ctx.beginPath();
-    ctx.arc(ox + 16, oy + 21, 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    // Dashed perimeter + glowing L-corner brackets + center ticks.
     ctx.save();
     ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.75;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([6, 4]);
-    if (!hud.reducedMotion) {
-      ctx.lineDashOffset = -(now / 40) % 20;
+    if (hud.lost) {
+      ctx.setLineDash([6, 4]);
     }
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 1;
     ctx.strokeRect(boxPx.x, boxPx.y, boxPx.w, boxPx.h);
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
@@ -4855,7 +4900,7 @@
     ctx.lineCap = "round";
     ctx.shadowColor = accent;
     ctx.shadowBlur = hud.reducedMotion ? 0 : 8;
-    var arm = 18;
+    var arm = 20;
     var corners = [
       [boxPx.x, boxPx.y, 1, 1],
       [boxPx.x + boxPx.w, boxPx.y, -1, 1],
@@ -4874,22 +4919,22 @@
     var cxTick = boxPx.x + boxPx.w / 2;
     var cyTick = boxPx.y + boxPx.h / 2;
     ctx.beginPath();
-    ctx.moveTo(cxTick - 7, cyTick); ctx.lineTo(cxTick - 2, cyTick);
-    ctx.moveTo(cxTick + 2, cyTick); ctx.lineTo(cxTick + 7, cyTick);
-    ctx.moveTo(cxTick, cyTick - 7); ctx.lineTo(cxTick, cyTick - 2);
-    ctx.moveTo(cxTick, cyTick + 2); ctx.lineTo(cxTick, cyTick + 7);
+    ctx.moveTo(cxTick - 6, cyTick); ctx.lineTo(cxTick - 2, cyTick);
+    ctx.moveTo(cxTick + 2, cyTick); ctx.lineTo(cxTick + 6, cyTick);
+    ctx.moveTo(cxTick, cyTick - 6); ctx.lineTo(cxTick, cyTick - 2);
+    ctx.moveTo(cxTick, cyTick + 2); ctx.lineTo(cxTick, cyTick + 6);
     ctx.stroke();
     ctx.restore();
-    // Animated biometric scan beam while acquiring.
-    if (hud.mode === "acquiring" && !hud.reducedMotion && boxPx.h > 4) {
-      var sweep = ((now - hud.startedAt) % 2400) / 2400;
+    // Laser scan beam while analysis is running.
+    if (!locked && !hud.reducedMotion && boxPx.h > 4) {
+      var sweep = ((now - hud.startedAt) % 2200) / 2200;
       var beamY = boxPx.y + sweep * boxPx.h;
-      var beamGrad = ctx.createLinearGradient(0, beamY - 26, 0, beamY);
-      beamGrad.addColorStop(0, "rgba(16, 185, 129, 0)");
-      beamGrad.addColorStop(1, "rgba(16, 185, 129, 0.16)");
+      var beamGrad = ctx.createLinearGradient(0, beamY - 24, 0, beamY);
+      beamGrad.addColorStop(0, "rgba(52, 211, 153, 0)");
+      beamGrad.addColorStop(1, "rgba(52, 211, 153, 0.18)");
       ctx.save();
       ctx.fillStyle = beamGrad;
-      ctx.fillRect(boxPx.x, beamY - 26, boxPx.w, 26);
+      ctx.fillRect(boxPx.x, beamY - 24, boxPx.w, 24);
       ctx.strokeStyle = accent;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
@@ -4898,11 +4943,11 @@
       ctx.stroke();
       ctx.restore();
     }
-    // Telemetry panel (flips away from the right edge; never clips).
-    var panelW = Math.min(236, Math.max(190, rectW - 16));
-    var panelH = 158;
+    // Floating live telemetry tag (leader line, flips, never clips).
+    var panelW = Math.min(250, Math.max(205, rectW - 16));
+    var panelH = 104;
     var relBox = { x: boxPx.x - ox, y: boxPx.y - oy, w: boxPx.w, h: boxPx.h };
-    var place = fbiPanelPlacement(relBox, panelW, panelH, rectW, rectH);
+    var place = opencvPanelPlacement(relBox, panelW, panelH, rectW, rectH);
     var px = ox + place.x;
     var py = oy + place.y;
     ctx.save();
@@ -4911,16 +4956,16 @@
     ctx.globalAlpha = 0.85;
     ctx.beginPath();
     if (place.side === "right") {
-      ctx.moveTo(boxPx.x + boxPx.w, boxPx.y + 14);
-      ctx.lineTo(px, py + 14);
+      ctx.moveTo(boxPx.x + boxPx.w, boxPx.y + boxPx.h * 0.18);
+      ctx.lineTo(px, py + 16);
     } else {
-      ctx.moveTo(boxPx.x, boxPx.y + 14);
-      ctx.lineTo(px + panelW, py + 14);
+      ctx.moveTo(boxPx.x, boxPx.y + boxPx.h * 0.18);
+      ctx.lineTo(px + panelW, py + 16);
     }
     ctx.stroke();
     ctx.globalAlpha = 1;
-    fbiRoundRectPath(ctx, px, py, panelW, panelH, 8);
-    ctx.fillStyle = "rgba(7, 9, 11, 0.86)";
+    opencvRoundRectPath(ctx, px, py, panelW, panelH, 8);
+    ctx.fillStyle = "rgba(7, 9, 11, 0.88)";
     ctx.fill();
     ctx.strokeStyle = accent;
     ctx.lineWidth = 1;
@@ -4928,95 +4973,77 @@
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
     ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = accent;
-    ctx.fillText("DOOM CHECK // FACE TRACK", px + 10, py + 12);
-    var statusText = hud.mode === "acquiring" ? "SCANNING" : (hud.danger ? "DEEPFAKE" : "VERIFIED");
-    ctx.font = "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
-    var pillW = ctx.measureText(statusText).width + 14;
-    fbiRoundRectPath(ctx, px + panelW - pillW - 8, py + 5, pillW, 14, 7);
-    ctx.fillStyle = accent;
-    ctx.fill();
-    ctx.fillStyle = hud.danger ? "#FFFFFF" : "#06281C";
-    ctx.fillText(statusText, px + panelW - pillW - 1, py + 12.5);
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    hud.boxTimes = hud.boxTimes.filter(function (t) { return now - t < 1000; });
+    var fps = hud.boxTimes.length;
+    var trackerLabel = hud.trackerName ? String(hud.trackerName).toUpperCase() : "OPENCV";
+    var latencyText = typeof hud.latencyMs === "number" ? hud.latencyMs + "ms" : "--ms";
     ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
-    var detLabel = String(hud.targetDetector || "ROI").toUpperCase().slice(0, 12);
-    ctx.fillText(detLabel + " \u00b7 [X:" + Math.round(boxPx.x - ox) + " Y:" + Math.round(boxPx.y - oy) + " " + Math.round(boxPx.w) + "x" + Math.round(boxPx.h) + "]", px + 10, py + 30);
+    ctx.fillText(trackerLabel + " \u00b7 " + fps + " FPS \u00b7 " + latencyText, px + 10, py + 13);
     var result = hud.result || {};
     var scores = hud.scores || {};
     function scoreOf(key) {
       var entry = scores[key];
       return entry && typeof entry.score === "number" ? entry.score : null;
     }
-    var visualCore = typeof result.visual_vit_prob === "number" ? result.visual_vit_prob : (scoreOf("gend") !== null ? scoreOf("gend") : scoreOf("wvolf"));
+    var visualCore = scoreOf("gend") !== null ? scoreOf("gend") : scoreOf("wvolf");
     var faceSwap = typeof result.face_swap_score === "number" ? result.face_swap_score : (scoreOf("ffpp") !== null ? scoreOf("ffpp") : scoreOf("wvolf"));
     var aiSynth = typeof result.ai_generated_score === "number" ? result.ai_generated_score : (scoreOf("siglip") !== null ? scoreOf("siglip") : scoreOf("raiw_fft"));
-    var provenanceText = "--";
-    if (result.provenance && typeof result.provenance === "object") {
-      provenanceText = result.provenance.generative_found ? "FLAGGED" : "CLEAN";
-    } else if (scores.provenance) {
-      provenanceText = scores.provenance.score !== null && scores.provenance.score >= 0.5 ? "FLAGGED" : "CLEAN";
-    }
-    var factcheckText = "--";
-    if (result.semantic_check && result.semantic_check.verdict) {
-      factcheckText = String(result.semantic_check.verdict) === "VERIFIED_REAL_EVENT" ? "VERIFIED" : "FLAGGED";
-    } else if (scores.factcheck && (scores.factcheck.modelStatus === "ran" || scores.factcheck.status === "done")) {
-      factcheckText = "DONE";
-    }
-    var rows = [
-      ["VISUAL CORE", fbiHudScoreText(visualCore)],
-      ["FACE-SWAP", fbiHudScoreText(faceSwap)],
-      ["AI-SYNTH", fbiHudScoreText(aiSynth)],
-      ["PROVENANCE", provenanceText],
-      ["FACT-CHECK", factcheckText]
-    ];
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    rows.forEach(function (row, i) {
-      var ry = py + 48 + i * 15;
-      ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
-      ctx.textAlign = "left";
-      ctx.fillText(row[0], px + 10, ry);
-      ctx.textAlign = "right";
-      ctx.fillText(row[1], px + panelW - 10, ry);
-      ctx.textAlign = "left";
-    });
-    // Bottom verdict strip with conditional sticker (locked mode).
-    var stripY = py + panelH - 34;
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
-    ctx.beginPath();
-    ctx.moveTo(px + 10, stripY - 8);
-    ctx.lineTo(px + panelW - 10, stripY - 8);
-    ctx.stroke();
-    var stripTextX = px + 10;
-    if (hud.mode === "locked" && hud.stickerImg && hud.stickerImg.complete && hud.stickerImg.naturalWidth > 0) {
-      try {
-        ctx.drawImage(hud.stickerImg, px + 10, stripY - 8, 28, 28);
-        stripTextX = px + 46;
-      } catch (error) { /* text-only strip */ }
-    }
     ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = hud.mode === "locked" ? accent : "rgba(229, 231, 235, 0.92)";
-    ctx.textAlign = "left";
-    var stripText = hud.mode === "locked"
-      ? hud.verdict.replace(/_/g, " ") + " \u00b7 " + fbiHudScoreText(typeof result.deepfake_score === "number" ? result.deepfake_score : null)
-      : "ANALYZING \u00b7 LIVE";
-    ctx.fillText(stripText, stripTextX, stripY + 6);
+    if (locked) {
+      var pct = typeof result.deepfake_score === "number"
+        ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+        : "--%";
+      ctx.fillStyle = accent;
+      ctx.fillText(
+        hud.danger
+          ? "\u2716 FAKE \u2014 DEEPFAKE (" + pct + ")"
+          : "\u2714 REAL \u2014 AUTHENTIC (" + pct + ")",
+        px + 10,
+        py + 36
+      );
+    } else if (hud.lost) {
+      ctx.fillStyle = "#FB7185";
+      ctx.fillText("RE-ACQUIRING TARGET...", px + 10, py + 36);
+    } else {
+      ctx.fillStyle = accent;
+      ctx.fillText("\u25cf SCANNING " + (hud.targetType === "face" ? "FACE" : "ITEM") + "...", px + 10, py + 36);
+    }
+    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
+    ctx.fillText(
+      "VISUAL CORE " + openCvHudScoreText(visualCore) +
+      " \u00b7 FACE-SWAP " + openCvHudScoreText(faceSwap) +
+      " \u00b7 AI-SYNTH " + openCvHudScoreText(aiSynth),
+      px + 10,
+      py + 58
+    );
+    if (locked) {
+      ctx.fillStyle = accent;
+      ctx.fillText(
+        hud.danger ? "FAKE \u00b7 DEEPFAKE DETECTED" : "REAL \u00b7 AUTHENTIC",
+        px + 10,
+        py + 80
+      );
+    } else {
+      ctx.fillStyle = "rgba(229, 231, 235, 0.75)";
+      ctx.fillText(hud.lost ? "OPENCV LOST \u00b7 RE-ACQUIRING" : "ANALYZING \u00b7 OPENCV LOCK", px + 10, py + 80);
+    }
     ctx.restore();
   }
 
-  function fbiHudTick() {
-    var hud = state.fbiHud;
+  function openCvHudTick() {
+    var hud = state.opencvHud;
     if (!hud) {
       return;
     }
     hud.rafId = 0;
     var video = hud.video;
     if (!video || !video.isConnected || currentLocationKey() !== hud.locationKey) {
-      stopFbiHud();
+      stopOpenCvHud();
       return;
     }
     if (!positionHostToVideo(hud.host, video)) {
-      hud.rafId = window.requestAnimationFrame(fbiHudTick);
+      hud.rafId = window.requestAnimationFrame(openCvHudTick);
       return;
     }
     var hostRect = hud.host.getBoundingClientRect();
@@ -5040,26 +5067,19 @@
     var ctx = hud.ctx;
     if (ctx) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      // Target selection: live client detection wins while playing; the
-      // backend box keyed to currentTime is the fallback/held pose.
-      if (hud.mode === "locked") {
-        if (hud.faceDetector && !hud.clientDisabled && !video.paused) {
-          fbiHudClientDetect(hud);
-        }
-        if (hud.clientDisabled || !hud.faceDetector || video.paused) {
-          var backendBox = fbiHudBackendTarget(hud);
-          if (backendBox) {
-            hud.targetBox = { x: backendBox.x, y: backendBox.y, w: backendBox.w, h: backendBox.h };
-            if (backendBox.detector) hud.targetDetector = String(backendBox.detector);
-          }
-        }
+      // Frame pump: ~18Hz, one request in flight, paused while paused.
+      if (hud.port && hud.sessionId && !hud.error && !hud.inFlight && !video.paused &&
+          Date.now() - hud.lastSendAt >= OPENCV_HUD_SEND_INTERVAL_MS) {
+        openCvHudSendFrame(hud);
       }
-      var alpha = hud.reducedMotion ? 1 : FBI_HUD_LERP_ALPHA;
-      hud.box.x += (hud.targetBox.x - hud.box.x) * alpha;
-      hud.box.y += (hud.targetBox.y - hud.box.y) * alpha;
-      hud.box.w += (hud.targetBox.w - hud.box.w) * alpha;
-      hud.box.h += (hud.targetBox.h - hud.box.h) * alpha;
-      drawFbiHud(hud, {
+      if (hud.box && hud.targetBox) {
+        var alpha = OPENCV_HUD_LERP_ALPHA;
+        hud.box.x += (hud.targetBox.x - hud.box.x) * alpha;
+        hud.box.y += (hud.targetBox.y - hud.box.y) * alpha;
+        hud.box.w += (hud.targetBox.w - hud.box.w) * alpha;
+        hud.box.h += (hud.targetBox.h - hud.box.h) * alpha;
+      }
+      drawOpenCvHud(hud, {
         cssW: cssW,
         cssH: cssH,
         originX: videoRect.left - hostRect.left + rendered.x,
@@ -5067,28 +5087,35 @@
         rendered: rendered
       });
     }
-    if (state.fbiHud === hud) {
-      hud.rafId = window.requestAnimationFrame(fbiHudTick);
+    if (state.opencvHud === hud) {
+      hud.rafId = window.requestAnimationFrame(openCvHudTick);
     }
   }
 
-  function toggleFbiHud(analysis) {
-    if (state.fbiHud) {
-      state.fbiHud.visible = !state.fbiHud.visible;
-      return state.fbiHud.visible;
+  function toggleOpenCvHud(analysis) {
+    if (state.opencvHud) {
+      stopOpenCvHud();
+      return false;
     }
-    fbiHudSetResult(analysis || {});
-    return Boolean(state.fbiHud && state.fbiHud.visible);
+    var video = state.video && state.video.isConnected ? state.video : null;
+    var firstBox = analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length
+      ? analysis.face_boxes[0]
+      : null;
+    startOpenCvHud(video, firstBox ? { x: firstBox.x, y: firstBox.y, w: firstBox.w, h: firstBox.h } : null);
+    if (state.opencvHud && analysis) {
+      openCvHudSetResult(analysis);
+    }
+    return Boolean(state.opencvHud);
   }
 
-  root.DoomFilterFbiHud = Object.freeze({
-    start: startFbiHud,
-    stop: stopFbiHud,
-    updateStep: fbiHudUpdateStep,
-    updateFromSteps: fbiHudUpdateFromSteps,
-    setResult: fbiHudSetResult,
-    toggle: toggleFbiHud,
-    panelPlacement: fbiPanelPlacement
+  root.DoomFilterOpenCvHud = Object.freeze({
+    start: startOpenCvHud,
+    stop: stopOpenCvHud,
+    updateStep: openCvHudUpdateStep,
+    updateFromSteps: openCvHudUpdateFromSteps,
+    setResult: openCvHudSetResult,
+    toggle: toggleOpenCvHud,
+    panelPlacement: opencvPanelPlacement
   });
 
   async function analyzeRoiSelection() {
@@ -5117,7 +5144,7 @@
       }
     }
     closeRoiStudio({ restore: false });
-    startFbiHud(video, cropBox);
+    startOpenCvHud(video, cropBox);
     var badgeText = range && roi && roi.formatRangeBadge ? roi.formatRangeBadge(range.startSec, range.endSec) : null;
     handleScanProgress({
       status: "running",
@@ -5154,7 +5181,7 @@
         captureSource = frames.length ? "tab_capture" : null;
       }
       if (!frames.length) {
-        stopFbiHud();
+        stopOpenCvHud();
         handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
         showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN", plain_verdict: "UNKNOWN \u2014 COULD NOT VERIFY", plain_reason: "No frames could be captured from the selected region. Play the video and try again." }, []);
         return;
@@ -5187,12 +5214,12 @@
       });
       if (response && response.ok && response.data) {
         showRoiResultCard(response.data.deepfake_analysis || {}, response.data.triggers || []);
-        fbiHudSetResult(response.data.deepfake_analysis || {});
+        openCvHudSetResult(response.data.deepfake_analysis || {});
         if (Array.isArray(response.data.triggers) && response.data.triggers.length && state.timeline) {
           state.timeline.deepfake_analysis = response.data.deepfake_analysis || null;
         }
       } else {
-        stopFbiHud();
+        stopOpenCvHud();
         handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
         showRoiResultCard({
           status: "FAILED",
@@ -5202,7 +5229,7 @@
         }, []);
       }
     } catch (error) {
-      stopFbiHud();
+      stopOpenCvHud();
       handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
       showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN" }, []);
     }
@@ -5248,7 +5275,7 @@
         try {
           if (messageVideoIdMatches(message) && message.deepfake_analysis) {
             showRoiResultCard(message.deepfake_analysis, message.triggers || []);
-            fbiHudSetResult(message.deepfake_analysis);
+            openCvHudSetResult(message.deepfake_analysis);
           }
         } catch (error) {
           /* result card is ambient; persisted popup state still renders */
@@ -5306,7 +5333,7 @@
             handleScanProgress(Object.assign({}, message.scan, {
               videoId: (message.scan && message.scan.videoId) || message.videoId || null
             }));
-            fbiHudUpdateFromSteps(message.scan && message.scan.steps);
+            openCvHudUpdateFromSteps(message.scan && message.scan.steps);
           }
         } catch (error) {
           /* pill is ambient; never break scanning */
@@ -5377,8 +5404,8 @@
 
   function bindGlobalEvents() {
     window.addEventListener("keydown", function (event) {
-      if (event.key === "Escape" && state.fbiHud) {
-        stopFbiHud();
+      if (event.key === "Escape" && state.opencvHud) {
+        stopOpenCvHud();
       }
     });
     window.addEventListener("keydown", function (event) {

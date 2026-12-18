@@ -76,6 +76,100 @@
     }
   }
 
+  // --- OpenCV live-tracking relay (content.js <-> backend, via long-lived
+  // port) ------------------------------------------------------------------
+  // The page CSP cannot fetch 127.0.0.1 directly, so the content HUD
+  // streams INIT/FRAME messages here and we POST them to the dedicated
+  // /track-opencv/* endpoints, posting INIT_OK/BOX/ERROR straight back.
+  // Disconnect (tab close, HUD teardown) always closes the server session.
+  var trackApiKeyPromise = null;
+  function trackApiKey() {
+    if (!trackApiKeyPromise) {
+      trackApiKeyPromise = (async function () {
+        try {
+          if (ext.storage && ext.storage.local) {
+            var stored = await ext.storage.local.get({ doomfilterApiKey: "" });
+            return String((stored && stored.doomfilterApiKey) || "");
+          }
+        } catch (error) { /* fall through to keyless */ }
+        return "";
+      })();
+    }
+    return trackApiKeyPromise;
+  }
+
+  async function callTrackEndpoint(path, body) {
+    var headers = { "Content-Type": "application/json" };
+    var apiKey = await trackApiKey();
+    if (apiKey) headers["X-API-Key"] = apiKey;
+    var response = await fetch(BACKEND_URL + path, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(body),
+      cache: "no-store"
+    });
+    var data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (!response.ok) {
+      throw new Error((data && data.detail) || ("HTTP " + response.status));
+    }
+    return data || {};
+  }
+
+  if (ext.runtime && typeof ext.runtime.onConnect === "object" && ext.runtime.onConnect && typeof ext.runtime.onConnect.addListener === "function") {
+    ext.runtime.onConnect.addListener(function (port) {
+      if (!port || port.name !== "doomfilter-opencv-track") {
+        return;
+      }
+      var sessionId = null;
+      function safePost(message) {
+        try { port.postMessage(message); } catch (error) { /* port already gone */ }
+      }
+      function postError(error) {
+        safePost({ type: "ERROR", error: String((error && error.message) || error) });
+      }
+      if (port.onMessage && typeof port.onMessage.addListener === "function") {
+        port.onMessage.addListener(function (message) {
+          if (!message || typeof message !== "object") return;
+          if (message.type === "INIT") {
+            callTrackEndpoint("/track-opencv/init", {
+              frame_b64: String(message.frame_b64 || ""),
+              crop_box: message.crop_box || null
+            }).then(function (data) {
+              sessionId = data.session_id || sessionId;
+              safePost(Object.assign({ type: "INIT_OK" }, data));
+            }).catch(postError);
+          } else if (message.type === "FRAME") {
+            var frameSessionId = message.session_id || sessionId;
+            callTrackEndpoint("/track-opencv/update", {
+              session_id: frameSessionId || "",
+              frame_b64: String(message.frame_b64 || "")
+            }).then(function (data) {
+              safePost(Object.assign({ type: "BOX", session_id: frameSessionId || null }, data));
+            }).catch(postError);
+          } else if (message.type === "CLOSE") {
+            var closeSessionId = message.session_id || sessionId;
+            sessionId = null;
+            if (closeSessionId) {
+              callTrackEndpoint("/track-opencv/close", { session_id: closeSessionId })
+                .then(function () { safePost({ type: "CLOSED", session_id: closeSessionId }); })
+                .catch(function () {});
+            }
+          }
+        });
+      }
+      if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+        port.onDisconnect.addListener(function () {
+          if (sessionId) {
+            var orphanSessionId = sessionId;
+            sessionId = null;
+            callTrackEndpoint("/track-opencv/close", { session_id: orphanSessionId }).catch(function () {});
+          }
+        });
+      }
+    });
+  }
+
   function notifyTab(tabId, message) {
     if (!tabId || !ext.tabs || typeof ext.tabs.sendMessage !== "function") return;
     try {
