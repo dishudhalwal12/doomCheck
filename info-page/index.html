@@ -1,0 +1,1198 @@
+<!DOCTYPE html>
+<html lang="en" data-fx="on">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#030504">
+  <title>DoomCheck — Multimodal Misinformation &amp; Deepfake Detection | Team Extension</title>
+  <meta name="description" content="DoomCheck is a real-time browser extension combining 100% local CPU deepfake forensics with live internet-grounded fact-checking across YouTube, X, and Instagram. Built by Team Extension for ML Sprint 2026: Doomsnight · Tier 3: Doom’s Protocol.">
+  <meta property="og:title" content="DoomCheck — Multimodal Misinformation &amp; Deepfake Detection">
+  <meta property="og:description" content="Local CPU deepfake forensics + live internet-grounded fact-checking for YouTube, X and Instagram. Team Extension · ML Sprint 2026: Doomsnight.">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800;900&family=Grenze+Gotisch:wght@600;700;800;900&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#slide-01">Skip to main content</a>
+
+  <canvas id="storm" class="storm-canvas" aria-hidden="true"></canvas>
+  <div class="vignette" aria-hidden="true"></div>
+
+  <header class="topbar" id="topbar">
+    <a class="brand" href="#slide-01" aria-label="DoomCheck — back to slide 01">
+      <img class="brand-logo" src="assets/doom-logo.jpg" alt="" width="36" height="45" decoding="async">
+      <span class="brand-text">
+        <span class="brand-name">DoomCheck</span>
+        <span class="brand-sub">ML Sprint 2026 // Tier 3</span>
+      </span>
+    </a>
+
+    <nav class="topnav" aria-label="Slide sections">
+      <div class="topnav-links" id="topnavLinks">
+        <a class="topnav-link" href="#slide-01" data-nav-slide="1"><span class="topnav-num">01</span><span class="topnav-label">Title</span></a>
+        <a class="topnav-link" href="#slide-02" data-nav-slide="2"><span class="topnav-num">02</span><span class="topnav-label">Team</span></a>
+        <a class="topnav-link" href="#slide-03" data-nav-slide="3"><span class="topnav-num">03</span><span class="topnav-label">Problem</span></a>
+        <a class="topnav-link" href="#slide-04" data-nav-slide="4"><span class="topnav-num">04</span><span class="topnav-label">Solution</span></a>
+        <a class="topnav-link" href="#slide-05" data-nav-slide="5"><span class="topnav-num">05</span><span class="topnav-label">Data</span></a>
+        <a class="topnav-link" href="#slide-06" data-nav-slide="6"><span class="topnav-num">06</span><span class="topnav-label">Approach</span></a>
+        <a class="topnav-link" href="#slide-07" data-nav-slide="7"><span class="topnav-num">07</span><span class="topnav-label">Build</span></a>
+        <a class="topnav-link" href="#slide-08" data-nav-slide="8"><span class="topnav-num">08</span><span class="topnav-label">Results</span></a>
+        <a class="topnav-link" href="#slide-09" data-nav-slide="9"><span class="topnav-num">09</span><span class="topnav-label">Use</span></a>
+        <a class="topnav-link" href="#slide-10" data-nav-slide="10"><span class="topnav-num">10</span><span class="topnav-label">Future</span></a>
+        <a class="topnav-link" href="#slide-11" data-nav-slide="11"><span class="topnav-num">11</span><span class="topnav-label">Thanks</span></a>
+        <a class="topnav-link" href="#slide-12" data-nav-slide="12"><span class="topnav-num">12</span><span class="topnav-label">Links</span></a>
+      </div>
+    </nav>
+
+    <div class="topbar-actions">
+      <span class="topbar-current" id="topbarCurrent" aria-hidden="true">01 / 12</span>
+      <button class="fx-toggle" id="fxToggle" type="button" aria-pressed="true" aria-label="Visual effects: lightning, flash and screen shake">
+        <span class="fx-dot" aria-hidden="true"></span>
+        <span id="fxLabel">FX: ON</span>
+      </button>
+      <a class="topbar-icon" href="https://github.com/dishudhalwal12/doomCheck" target="_blank" rel="noopener noreferrer" aria-label="Open the DoomCheck GitHub repository in a new tab" data-link-key="github">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.3 11.3 0 0 0-3.57 22.02c.57.1.78-.25.78-.55v-1.93c-3.17.69-3.84-1.35-3.84-1.35-.52-1.32-1.27-1.67-1.27-1.67-1.03-.71.08-.69.08-.69 1.14.08 1.75 1.18 1.75 1.18 1.02 1.74 2.67 1.24 3.32.95.1-.74.4-1.24.72-1.53-2.54-.29-5.2-1.27-5.2-5.63 0-1.25.44-2.26 1.17-3.06-.12-.29-.51-1.45.11-3.02 0 0 .95-.31 3.12 1.17a10.8 10.8 0 0 1 5.68 0c2.16-1.48 3.11-1.17 3.11-1.17.62 1.57.23 2.73.11 3.02.73.8 1.17 1.81 1.17 3.06 0 4.37-2.67 5.33-5.21 5.62.41.36.78 1.06.78 2.14v3.17c0 .3.2.66.79.55A11.3 11.3 0 0 0 12 .7Z"/></svg>
+      </a>
+    </div>
+    <div class="topbar-progress" id="topbarProgress" aria-hidden="true"></div>
+  </header>
+
+  <nav class="slide-rail" id="slideRail" aria-label="Slide progress rail">
+    <ol class="rail-list">
+      <li><a class="rail-link" href="#slide-01" data-slide="1" title="01 — Project Title"><span class="rail-num">01</span><span class="rail-label">Project Title</span></a></li>
+      <li><a class="rail-link" href="#slide-02" data-slide="2" title="02 — Team"><span class="rail-num">02</span><span class="rail-label">Team</span></a></li>
+      <li><a class="rail-link" href="#slide-03" data-slide="3" title="03 — Problem Statement"><span class="rail-num">03</span><span class="rail-label">Problem Statement</span></a></li>
+      <li><a class="rail-link" href="#slide-04" data-slide="4" title="04 — Proposed Solution"><span class="rail-num">04</span><span class="rail-label">Proposed Solution</span></a></li>
+      <li><a class="rail-link" href="#slide-05" data-slide="5" title="05 — Dataset Information"><span class="rail-num">05</span><span class="rail-label">Dataset Information</span></a></li>
+      <li><a class="rail-link" href="#slide-06" data-slide="6" title="06 — AI/ML Approach"><span class="rail-num">06</span><span class="rail-label">AI/ML Approach</span></a></li>
+      <li><a class="rail-link" href="#slide-07" data-slide="7" title="07 — Technical Implementation"><span class="rail-num">07</span><span class="rail-label">Technical Implementation</span></a></li>
+      <li><a class="rail-link" href="#slide-08" data-slide="8" title="08 — Results &amp; Evaluations"><span class="rail-num">08</span><span class="rail-label">Results &amp; Evaluations</span></a></li>
+      <li><a class="rail-link" href="#slide-09" data-slide="9" title="09 — Practical Application"><span class="rail-num">09</span><span class="rail-label">Practical Application</span></a></li>
+      <li><a class="rail-link" href="#slide-10" data-slide="10" title="10 — Future Scope"><span class="rail-num">10</span><span class="rail-label">Future Scope</span></a></li>
+      <li><a class="rail-link" href="#slide-11" data-slide="11" title="11 — Acknowledgement"><span class="rail-num">11</span><span class="rail-label">Acknowledgement</span></a></li>
+      <li><a class="rail-link" href="#slide-12" data-slide="12" title="12 — Links &amp; Footer"><span class="rail-num">12</span><span class="rail-label">Links &amp; Footer</span></a></li>
+    </ol>
+  </nav>
+
+  <main class="deck" id="deck">
+
+    <!-- ============================== SLIDE 01 — HERO ============================== -->
+    <section class="slide slide-hero" id="slide-01" data-slide="1" data-title="Project Title" aria-labelledby="hero-title">
+      <div class="hero-backdrop" aria-hidden="true">
+        <img class="hero-backdrop-img" src="assets/doom-landing.webp" alt="" width="736" height="1308" fetchpriority="high" decoding="async">
+      </div>
+      <div class="slide-inner">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <div class="event-badge reveal" data-impact style="--delay: 0ms">
+              <span class="event-badge-dot" aria-hidden="true"></span>
+              <span>GDG on Campus NSEC</span>
+              <span class="event-sep" aria-hidden="true">•</span>
+              <span>ML Sprint 2026: Doomsnight</span>
+              <span class="event-sep" aria-hidden="true">•</span>
+              <span class="tier-track">Tier 3: Doom’s Protocol</span>
+            </div>
+
+            <h1 class="hero-title" id="hero-title" data-text="DoomCheck">DoomCheck</h1>
+
+            <p class="hero-subtitle reveal" style="--delay: 150ms">Multimodal Misinformation &amp; Deepfake Detection System</p>
+
+            <p class="hero-tagline reveal" style="--delay: 220ms">Real-time browser extension combining <strong>100% local CPU deepfake forensics</strong> with <strong>live internet-grounded fact-checking</strong> across YouTube, X, and Instagram.</p>
+
+            <div class="hero-ctas reveal" style="--delay: 290ms">
+              <a class="btn btn-primary" href="#slide-06" data-impact>
+                Explore Architecture
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+              </a>
+              <a class="btn btn-secondary" href="https://github.com/dishudhalwal12/doomCheck" target="_blank" rel="noopener noreferrer" data-impact data-link-key="github">
+                View GitHub Repo
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M19 14v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
+              </a>
+              <a class="btn btn-ghost" href="#slide-08" data-impact>
+                Jump to Results
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>
+              </a>
+            </div>
+
+            <dl class="hero-telemetry reveal" style="--delay: 350ms">
+              <div>
+                <dt>Deepfake inference</dt>
+                <dd>100% local CPU</dd>
+              </div>
+              <div>
+                <dt>Platforms</dt>
+                <dd>YouTube · X · Instagram</dd>
+              </div>
+              <div>
+                <dt>LLM key for forensics</dt>
+                <dd>Not required</dd>
+              </div>
+              <div>
+                <dt>Extension</dt>
+                <dd>Manifest V3 · v1.3.0</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 02 — TEAM ============================== -->
+    <section class="slide" id="slide-02" data-slide="2" data-title="Team" aria-labelledby="slide-02-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 02 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Team</span></p>
+          <h2 class="slide-title" id="slide-02-title">Team Extension</h2>
+          <p class="slide-lead">Two builders behind DoomCheck — and the complete problem and solution we are building for.</p>
+        </header>
+
+        <div class="team-layout">
+          <div class="team-grid" aria-label="Team members">
+            <article class="member-card member-card--minimal reveal" style="--delay: 60ms">
+              <h3 class="member-name">Divyanshu Saini</h3>
+              <p class="member-school">Delhi University</p>
+            </article>
+            <article class="member-card member-card--minimal reveal" style="--delay: 130ms">
+              <h3 class="member-name">Pulkit Khowal</h3>
+              <p class="member-school">Jaipur Engineering College</p>
+            </article>
+          </div>
+
+          <article class="panel project-brief reveal" style="--delay: 150ms" aria-labelledby="project-brief-title">
+            <div class="panel-head">
+              <span class="panel-kicker">Tier 3 // Doom’s Protocol</span>
+              <span class="panel-badge panel-badge--green">Problem + solution</span>
+            </div>
+            <h3 class="panel-title" id="project-brief-title">Misinformation and synthetic media, verified in real time</h3>
+
+            <div class="brief-columns">
+              <div class="brief-block">
+                <h4>The problem statement</h4>
+                <p><strong>Multimodal Misinformation &amp; Deepfake Detection System.</strong> The increasing use of AI-generated content and manipulated images, videos, and text has made identifying misinformation increasingly difficult. Detecting fabricated information and verifying content authenticity across multiple media formats remains a major challenge.</p>
+              </div>
+              <div class="brief-block">
+                <h4>What DoomCheck builds</h4>
+                <p>A Manifest V3 browser extension plus a local FastAPI backend for YouTube, X and Instagram. Two engines sit behind one honest verdict: a live misinformation fact-checker for spoken claims and a 100% local CPU deepfake forensics pipeline for video, images and voice clips — no GPU cloud required.</p>
+              </div>
+            </div>
+
+            <ul class="brief-focus" aria-label="Core focus areas">
+              <li>
+                <span class="focus-dot" aria-hidden="true"></span>
+                <div>
+                  <strong>Misinformation &amp; live fact-checking</strong>
+                  <p>Transcript windows → timestamped claims → live primary + counterevidence search → cited verdicts with auto-pause checkpoints.</p>
+                </div>
+              </li>
+              <li>
+                <span class="focus-dot" aria-hidden="true"></span>
+                <div>
+                  <strong>Deepfake detection for video &amp; images</strong>
+                  <p>FF++ EfficientNet-B0 face-swap + raiw ONNX AI-source + FFT + MediaPipe on captured video frames, single-image checks through raiw, and standalone voice-clone audio forensics.</p>
+                </div>
+              </li>
+            </ul>
+
+            <p class="project-brief-note">Outcome: an honest 3-tier verdict — <strong>Deepfake / High Risk</strong>, <strong>Inconclusive — Verify with Fact-Checker</strong> or <strong>No Strong Signal</strong> — with clickable sources and the footage kept local.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 03 — PROBLEM STATEMENT ============================== -->
+    <section class="slide" id="slide-03" data-slide="3" data-title="Problem Statement" aria-labelledby="slide-03-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 03 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Problem Statement</span></p>
+          <h2 class="slide-title" id="slide-03-title">Problem Statement</h2>
+          <p class="slide-lead">The official Tier 3: Doom’s Protocol brief names the exact failure mode DoomCheck was built to close.</p>
+        </header>
+
+        <blockquote class="brief-panel reveal">
+          <span class="brief-mark" aria-hidden="true">“</span>
+          <p class="brief-heading">MULTIMODAL MISINFORMATION &amp; DEEPFAKE DETECTION SYSTEM</p>
+          <p class="brief-body">— The increasing use of AI-generated content and manipulated images, videos, and text has made identifying misinformation increasingly difficult. Detecting fabricated information and verifying content authenticity across multiple media formats remains a major challenge.</p>
+          <footer class="brief-source">
+            <span>Official problem statement · Tier 3: Doom’s Protocol</span>
+            <span class="brief-stamp">Verbatim // ML Sprint 2026</span>
+          </footer>
+        </blockquote>
+
+        <div class="pain-grid">
+          <article class="pain-card reveal" style="--delay: 70ms">
+            <div class="pain-top">
+              <span class="pain-index">Pain 01</span>
+              <svg class="pain-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V5a1 1 0 0 1 1-1h3"/><path d="M20 8V5a1 1 0 0 0-1-1h-3"/><path d="M4 16v3a1 1 0 0 0 1 1h3"/><path d="M20 16v3a1 1 0 0 1-1 1h-3"/><circle cx="12" cy="11" r="3"/><path d="M8.5 17.5c.8-1.5 2-2.2 3.5-2.2s2.7.7 3.5 2.2"/></svg>
+            </div>
+            <h3>Viral face-swaps &amp; AI-generated video clips on social feeds</h3>
+            <p>Manipulated faces and synthetic clips spread through short-form feeds faster than manual review or slow cloud pipelines can follow.</p>
+            <p class="pain-tag">Synthetic faces · feed-speed distribution</p>
+          </article>
+
+          <article class="pain-card reveal" style="--delay: 130ms">
+            <div class="pain-top">
+              <span class="pain-index">Pain 02</span>
+              <svg class="pain-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="8" height="16" rx="1"/><rect x="13" y="4" width="8" height="16" rx="1"/><path d="M11 4v16"/><path d="m8 9 2 2-2 2"/><path d="m16 9-2 2 2 2"/></svg>
+            </div>
+            <h3>Out-of-context “cheapfakes” &amp; split-screen news collages</h3>
+            <p>Real footage is cropped, re-captioned or stitched beside unrelated panels so a genuine quote appears to prove something that never happened.</p>
+            <p class="pain-tag">Context loss · collage framing</p>
+          </article>
+
+          <article class="pain-card reveal" style="--delay: 190ms">
+            <div class="pain-top">
+              <span class="pain-index">Pain 03</span>
+              <svg class="pain-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h9a4 4 0 0 0 .7-7.94A6 6 0 0 0 5.2 8.6 4.7 4.7 0 0 0 7 18Z"/><path d="M12 8v4"/><path d="M12 15h.01"/><path d="m4 4 16 16"/></svg>
+            </div>
+            <h3>Heavy cloud &amp; GPU detectors that are too expensive or slow for everyday users</h3>
+            <p>Server-side video downloads, GPU bills and privacy trade-offs keep authenticity checks out of reach for a viewer scanning a single post.</p>
+            <p class="pain-tag">Cost · latency · privacy</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 04 — PROPOSED SOLUTION ============================== -->
+    <section class="slide" id="slide-04" data-slide="4" data-title="Proposed Solution" aria-labelledby="slide-04-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 04 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Proposed Solution</span></p>
+          <h2 class="slide-title" id="slide-04-title">Proposed Solution</h2>
+          <p class="slide-lead">DoomCheck (shipping as the DoomFilter v1.3.0 extension) pairs a browser capture surface with two independent engines and an honest, abstention-friendly verdict.</p>
+        </header>
+
+        <div class="solution-grid">
+          <article class="panel solution-extension reveal" style="--delay: 40ms">
+            <div class="panel-head">
+              <span class="panel-kicker">01 // Browser Surface</span>
+              <span class="panel-badge">Manifest V3</span>
+            </div>
+            <h3 class="panel-title">An on-demand scan button on YouTube, X and Instagram</h3>
+            <p>The content script finds the largest visible <code>&lt;video&gt;</code> and captures visible frames directly through a <code>&lt;canvas&gt;</code>. When CORS taints the canvas, the popup falls back to <code>captureVisibleTab</code> and crops the visible player rect. No server-side video download is needed on the browser path.</p>
+            <div class="action-grid" aria-label="Extension actions">
+              <div class="action-row">
+                <strong><span class="action-icon action-icon--green" aria-hidden="true"></span>Scan This Video</strong>
+                <span>Live fact-check via <code>/analyze</code> or <code>/analyze/stream</code>.</span>
+              </div>
+              <div class="action-row">
+                <strong><span class="action-icon action-icon--steel" aria-hidden="true"></span>Detect Deepfake</strong>
+                <span>Local forensics via <code>POST /analyze-deepfake</code>; no LLM key.</span>
+              </div>
+            </div>
+            <dl class="capture-facts" aria-label="Browser frame capture facts">
+              <div><dt>Frame cadence</dt><dd>4 @ 0.8 s</dd></div>
+              <div><dt>Frame cap</dt><dd>≤ 1280×720 · JPEG 0.92</dd></div>
+              <div><dt>API limit</dt><dd>≤ 8 frames · 500 KB each</dd></div>
+            </dl>
+            <div class="feature-chips">
+              <span class="feature-chip">YouTube · X · Instagram</span>
+              <span class="feature-chip">Canvas capture</span>
+              <span class="feature-chip">captureVisibleTab fallback</span>
+              <span class="feature-chip">Popup + on-video overlay</span>
+            </div>
+          </article>
+
+          <article class="panel solution-verdict reveal" style="--delay: 100ms">
+            <div class="panel-head">
+              <span class="panel-kicker">04 // Unified Presentation</span>
+              <span class="panel-badge">Honest 3-tier</span>
+            </div>
+            <h3 class="panel-title">A verdict that says when it does not know</h3>
+            <ul class="tier-list" aria-label="Three-tier verdict mapping">
+              <li class="tier-row">
+                <span class="tier-dot tier-dot--alert" aria-hidden="true"></span>
+                <div><strong>Deepfake / High Risk</strong><code>DEEPFAKE_DETECTED</code></div>
+              </li>
+              <li class="tier-row">
+                <span class="tier-dot tier-dot--steel" aria-hidden="true"></span>
+                <div><strong>Inconclusive — Verify with Fact-Checker</strong><code>SUSPICIOUS_MANIPULATION · NO_FACE_DETECTED · UNKNOWN</code></div>
+              </li>
+              <li class="tier-row">
+                <span class="tier-dot tier-dot--green" aria-hidden="true"></span>
+                <div><strong>No Strong Signal</strong><code>AUTHENTIC</code></div>
+              </li>
+            </ul>
+            <p>Confident detection arms a checkpoint: the video auto-pauses, a verdict card overlays the player, sources are clickable and a short voice script reads aloud. Borderline or unexaminable clips are never labelled fake — they route to the fact-checker.</p>
+          </article>
+
+          <article class="panel solution-local reveal" style="--delay: 140ms">
+            <div class="panel-head">
+              <span class="panel-kicker">02 // Engine 1 — Local Deepfake Forensics</span>
+              <span class="panel-badge panel-badge--green">CPU only</span>
+            </div>
+            <h3 class="panel-title">Deepfake forensics that stays in memory</h3>
+            <p>Browser-captured frames are decoded locally and scored by a small specialist team: EfficientNet-B0 trained on FaceForensics++ C23 for face-swaps, <code>raiw-source-classify</code> (ONNX) for AI-generated frames, an FFT grid-artifact score, and MediaPipe FaceLandmarker for face crops and optional lip-sync. Without browser frames, the backend samples up to three 4-second windows across the URL.</p>
+            <p>Standalone image checks use raiw only (<code>POST /analyze-image</code>); voice-clone checks run through MelodyMachine V2 on ≤10 s of 16 kHz audio (<code>POST /analyze-audio</code>).</p>
+            <div class="stat-row" aria-label="Local engine facts">
+              <div class="stat"><strong>0 cloud calls</strong><span>on the deepfake path</span></div>
+              <div class="stat"><strong>CPU only</strong><span>EfficientNet-B0 + ONNX</span></div>
+              <div class="stat"><strong>No LLM key</strong><span>for forensics</span></div>
+            </div>
+            <p class="panel-note">The OpenCV Canny/contour split-panel extractor (<code>extract_panels</code>) is implemented as a helper in <code>deepfake_service.py</code> for collage frames; it is not currently wired into the verdict gate. Optional lip-sync is off by default.</p>
+          </article>
+
+          <article class="panel solution-fact reveal" style="--delay: 190ms">
+            <div class="panel-head">
+              <span class="panel-kicker">03 // Engine 2 — Live Fact-Checking</span>
+              <span class="panel-badge">Live · no cache</span>
+            </div>
+            <h3 class="panel-title">Claim extraction → primary + counterevidence search → cited verdict</h3>
+            <p>The transcript layer uses <code>youtube-transcript-api</code>, signed <code>timedtext</code>, extension-supplied captions or <code>faster-whisper base</code>. Overlapping 90-second windows extract 3–5 specifically anchored claims with a neutral primary query and a separate counterevidence query. Live search merges <code>ddgs</code> (brave/yahoo), Google News RSS and Wikipedia; an OpenAI-compatible LLM then returns <code>VERIFIED</code>, <code>FALSE</code>, <code>MISLEADING</code> or <code>OUT_OF_CONTEXT</code> with cited sources.</p>
+            <ol class="mini-flow" aria-label="Fact-check stages">
+              <li>Transcript</li>
+              <li>Claims</li>
+              <li>Primary + counterevidence search</li>
+              <li>Cited verdict</li>
+            </ol>
+            <p class="panel-note">Only claims with sufficient live evidence become timestamps/checkpoints, so a scan can arm fewer checkpoints than claims spoken. Every scan is fresh — there is no cache. The same API exposes <code>POST /analyze-text</code> for selected text.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 05 — DATASET INFORMATION ============================== -->
+    <section class="slide" id="slide-05" data-slide="5" data-title="Dataset Information" aria-labelledby="slide-05-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 05 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Dataset Information</span></p>
+          <h2 class="slide-title" id="slide-05-title">Dataset Information</h2>
+          <p class="slide-lead">What the local specialists were trained on, what the repository actually measures, and what still needs to be logged.</p>
+        </header>
+
+        <div class="dataset-grid">
+          <article class="panel corpus-panel reveal" style="--delay: 40ms">
+            <div class="panel-head">
+              <span class="panel-kicker">Upstream Corpora</span>
+              <span class="panel-badge">Pinned model revisions</span>
+            </div>
+            <h3 class="panel-title">Training and evidence sources</h3>
+            <ul class="corpus-list">
+              <li>
+                <div class="corpus-head"><h3>FaceForensics++ C23</h3><span class="corpus-tag">Face-swap</span></div>
+                <p>Training source for <code>Xicor9/efficientnet-b0-ffpp-c23</code>, the binary face-swap classifier applied to sharp 224×224 face crops. Checkpoint revision is pinned in <code>MODEL_REVISIONS</code>.</p>
+              </li>
+              <li>
+                <div class="corpus-head"><h3>raiw multi-provider synthetic-source corpus</h3><span class="corpus-tag">AI-generated</span></div>
+                <p>Packaged with <code>wiltodelta/raiw-source-classify</code> (multi-provider-source-v12, ONNX). Returns an AI-made probability, a yes/no synthetic flag and a guessed generator/source family for every full frame.</p>
+              </li>
+              <li>
+                <div class="corpus-head"><h3>MelodyMachine fake-audio corpus</h3><span class="corpus-tag">Voice clone</span></div>
+                <p>Packaged with <code>MelodyMachine/Deepfake-audio-detection-V2</code>. Used only by the standalone <code>POST /analyze-audio</code> check on ≤10 s of 16 kHz mono audio — not inside video scans.</p>
+              </li>
+              <li>
+                <div class="corpus-head"><h3>Live web evidence</h3><span class="corpus-tag corpus-tag--steel">Not training data</span></div>
+                <p>Fact-check grounding is retrieved live per claim from <code>ddgs</code> (brave/yahoo), Google News RSS, Wikipedia and optionally Tavily. Each claim runs a neutral primary query plus a dedicated counterevidence query.</p>
+              </li>
+            </ul>
+          </article>
+
+          <div class="dataset-side">
+            <article class="panel benchmark-card reveal" style="--delay: 100ms">
+              <div class="panel-head">
+                <span class="panel-kicker">Measured in Repository</span>
+                <span class="panel-badge panel-badge--green">Logged</span>
+              </div>
+              <h3 class="panel-title">Local balanced image benchmark</h3>
+              <p><strong data-bench="dataset">Hemg/deepfake-and-real-images</strong> · <span data-bench="split">local balanced subset</span> · <span data-metric="numReal">—</span> real + <span data-metric="numFake">—</span> fake = <span data-metric="total">—</span> images · threshold <span data-metric="threshold">—</span>.</p>
+              <p class="mono-note">Scorer: offline <code>score_face_image</code> — 0.65 Wvolf ViT + 0.35 FFT. This benchmark scorer is not the live FF++/raiw verdict path.</p>
+              <dl class="mini-metrics">
+                <div><dt>Accuracy</dt><dd data-metric="accuracyPct">—</dd></div>
+                <div><dt>Recall (fake)</dt><dd data-metric="recallPct">—</dd></div>
+                <div><dt>False positives</dt><dd><span data-metric="numReal">—</span> real → <span data-metric="fp">—</span> FP</dd></div>
+                <div><dt>Mean latency</dt><dd data-metric="latencyMean">—</dd></div>
+              </dl>
+              <a class="text-link" href="#slide-08">Open the full confusion matrix <span aria-hidden="true">↘</span></a>
+            </article>
+
+            <article class="panel pending-panel reveal" style="--delay: 160ms">
+              <div class="panel-head">
+                <span class="panel-kicker">Social Calibration Target</span>
+                <span class="panel-badge panel-badge--pending" data-live-badge>Pending</span>
+              </div>
+              <h3 class="panel-title">Balanced real vs. manipulated clips</h3>
+              <p>Target matrix across YouTube, X and Instagram: official speeches, newsroom broadcasts, face-swaps and AI-generated media. <strong>No social-platform CSV is committed yet</strong> — these rows stay unfilled until the evaluation is logged.</p>
+              <table class="pending-table">
+                <thead><tr><th scope="col">Slice</th><th scope="col">Platform</th><th scope="col">Status</th></tr></thead>
+                <tbody>
+                  <tr><td>Official speeches</td><td>YouTube</td><td><span class="status-pending">Awaiting CSV</span></td></tr>
+                  <tr><td>Newsroom broadcasts</td><td>X / YouTube</td><td><span class="status-pending">Awaiting CSV</span></td></tr>
+                  <tr><td>Face-swap clips</td><td>Instagram / X</td><td><span class="status-pending">Awaiting CSV</span></td></tr>
+                  <tr><td>AI-generated media</td><td>Reels / Shorts</td><td><span class="status-pending">Awaiting CSV</span></td></tr>
+                </tbody>
+              </table>
+              <p class="tiny-note"><span class="status-pending">[UPDATE FROM EVAL CSV]</span> Add counts and scores in <code>METRICS_CONFIG.benchmark.liveSocialBenchmark</code>.</p>
+            </article>
+          </div>
+        </div>
+
+        <article class="panel pipeline-panel reveal" style="--delay: 120ms">
+          <div class="panel-head">
+            <span class="panel-kicker">Preprocessing Pipeline</span>
+            <span class="panel-badge">On-device capture → CPU inference</span>
+          </div>
+          <h3 class="panel-title">From a visible video frame to specialist scores</h3>
+          <ol class="pipeline-steps">
+            <li>
+              <span class="step-num">01</span>
+              <h3>Select the visible video</h3>
+              <p>The content script picks the largest visible <code>&lt;video&gt;</code>, shadow roots included. Playing videos yield up to 4 frames spaced 0.8 s apart; paused videos yield 1 frame. Frames are capped at 1280×720, JPEG quality 0.92.</p>
+            </li>
+            <li>
+              <span class="step-num">02</span>
+              <h3>Decode and full-frame pass</h3>
+              <p>FastAPI accepts up to 8 frames, each ≤500 KB decoded; invalid or oversized frames are dropped. raiw ONNX scores every full frame at native resolution without requiring a face.</p>
+            </li>
+            <li>
+              <span class="step-num">03</span>
+              <h3>Gate and crop faces</h3>
+              <p>MediaPipe FaceLandmarker (OpenCV Haar fallback) locates face boxes. Faces narrower than 100 px are rejected; the crop is padded 1.3×, resized to 224×224 RGB, and rejected when Laplacian variance is below 60 (blur).</p>
+            </li>
+            <li>
+              <span class="step-num">04</span>
+              <h3>Score and aggregate</h3>
+              <p>FF++ median across ≥2 sharp crops, FFT grid score per crop, raiw median/hits/label. Optional lip-sync needs ≥5 mouth samples and is off by default. A Canny/contour <code>extract_panels</code> helper exists for split-screen collages.</p>
+            </li>
+          </ol>
+          <p class="panel-note">URL fallback: when no browser frames are supplied, the backend samples up to <code>DEEPFAKE_SCAN_WINDOWS</code> (default 3) evenly spread 4-second windows and decodes frames at 720 px target height. Tainted-canvas tab capture uses JPEG quality 0.82. The split-panel extractor is a helper, not part of the current verdict gate.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 06 — AI/ML APPROACH ============================== -->
+    <section class="slide" id="slide-06" data-slide="6" data-title="AI/ML Approach" aria-labelledby="slide-06-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 06 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">AI/ML Approach</span></p>
+          <h2 class="slide-title" id="slide-06-title">AI/ML Approach</h2>
+          <p class="slide-lead">Four lightweight specialists run in parallel, then meet a conservative decision layer. Select any node to inspect its model, rule and code path.</p>
+        </header>
+
+        <div class="flowchart reveal" aria-label="Interactive architecture flowchart">
+          <button class="flow-node flow-root" type="button" data-node="capture" aria-pressed="false">
+            <span class="flow-node-top"><span class="flow-node-tag">Input</span><span class="flow-node-mark">IN</span></span>
+            <span class="flow-node-name">Browser Frame &amp; Text Capture</span>
+            <span class="flow-node-meta">content.js · popup.js · transcript layer (captions / timedtext / Whisper)</span>
+          </button>
+
+          <svg class="flow-svg flow-svg--split" viewBox="0 0 1200 64" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M600 0 V20"/>
+            <path d="M143 20 H1057"/>
+            <path d="M143 20 V64"/><path d="M448 20 V64"/><path d="M752 20 V64"/><path d="M1057 20 V64"/>
+            <circle cx="600" cy="20" r="3"/><circle cx="143" cy="20" r="3"/><circle cx="448" cy="20" r="3"/><circle cx="752" cy="20" r="3"/><circle cx="1057" cy="20" r="3"/>
+          </svg>
+
+          <div class="flow-branches" role="group" aria-label="Parallel forensic and fact-check branches">
+            <button class="flow-node flow-branch is-active" type="button" data-node="faceswap" aria-pressed="true">
+              <span class="flow-node-top"><span class="flow-node-tag">Branch 01</span><span class="flow-node-mark">FS</span></span>
+              <span class="flow-node-name">Face-Swap Specialist</span>
+              <span class="flow-node-model">Xicor9/efficientnet-b0-ffpp-c23</span>
+              <span class="flow-node-meta">FF++ C23 · EfficientNet-B0 · PyTorch CPU</span>
+              <span class="flow-node-rule">Median ≥ 0.78 across ≥ 2 sharp crops</span>
+            </button>
+
+            <button class="flow-node flow-branch" type="button" data-node="aigen" aria-pressed="false">
+              <span class="flow-node-top"><span class="flow-node-tag">Branch 02</span><span class="flow-node-mark">AI</span></span>
+              <span class="flow-node-name">AI-Generated Frame Specialist</span>
+              <span class="flow-node-model">wiltodelta/raiw-source-classify</span>
+              <span class="flow-node-meta">ONNX · every full frame · source-family label</span>
+              <span class="flow-node-rule">≥ 2 flagged frames at ≥ 0.80 probability</span>
+            </button>
+
+            <button class="flow-node flow-branch" type="button" data-node="panels" aria-pressed="false">
+              <span class="flow-node-top"><span class="flow-node-tag">Branch 03</span><span class="flow-node-mark">PA</span></span>
+              <span class="flow-node-name">Split-Screen &amp; Audio Forensics</span>
+              <span class="flow-node-model">OpenCV Canny/contour · MelodyMachine V2</span>
+              <span class="flow-node-meta">Panel helper · standalone audio endpoint</span>
+              <span class="flow-node-rule">Canny panels (helper) · audio ≤ 10 s</span>
+            </button>
+
+            <button class="flow-node flow-branch" type="button" data-node="fact" aria-pressed="false">
+              <span class="flow-node-top"><span class="flow-node-tag">Branch 04</span><span class="flow-node-mark">FC</span></span>
+              <span class="flow-node-name">Misinformation &amp; Claim Grounding</span>
+              <span class="flow-node-model">LLM claim windows + ddgs / Google News / Wikipedia</span>
+              <span class="flow-node-meta">90 s overlapping windows · two-phase</span>
+              <span class="flow-node-rule">Primary + counterevidence → cited verdict</span>
+            </button>
+          </div>
+
+          <svg class="flow-svg flow-svg--merge" viewBox="0 0 1200 64" preserveAspectRatio="none" aria-hidden="true">
+            <path d="M143 0 V44"/><path d="M448 0 V44"/><path d="M752 0 V44"/><path d="M1057 0 V44"/>
+            <path d="M143 44 H1057"/>
+            <path d="M600 44 V64"/>
+            <circle cx="143" cy="44" r="3"/><circle cx="448" cy="44" r="3"/><circle cx="752" cy="44" r="3"/><circle cx="1057" cy="44" r="3"/><circle cx="600" cy="44" r="3"/>
+          </svg>
+
+          <button class="flow-node flow-fusion" type="button" data-node="fusion" aria-pressed="false">
+            <span class="flow-node-top"><span class="flow-node-tag">Decision Layer</span><span class="flow-node-mark">FX</span></span>
+            <span class="flow-node-name">Low-FPR Calibrated Fusion &amp; 3-Tier Verdict</span>
+            <span class="flow-node-meta">FF++ + raiw tier rules · fact-check evidence gate · honest abstention</span>
+          </button>
+
+          <ul class="flow-outputs" aria-label="Three-tier output">
+            <li class="verdict-chip verdict-chip--alert"><strong><span class="chip-dot" aria-hidden="true"></span>Deepfake / High Risk</strong><code>DEEPFAKE_DETECTED</code></li>
+            <li class="verdict-chip verdict-chip--steel"><strong><span class="chip-dot" aria-hidden="true"></span>Inconclusive — Verify with Fact-Checker</strong><code>SUSPICIOUS_MANIPULATION · NO_FACE_DETECTED · UNKNOWN</code></li>
+            <li class="verdict-chip verdict-chip--green"><strong><span class="chip-dot" aria-hidden="true"></span>No Strong Signal</strong><code>AUTHENTIC</code></li>
+          </ul>
+        </div>
+
+        <div class="flow-detail panel reveal" id="flowDetail" aria-live="polite" style="--delay: 80ms">
+          <div class="flow-detail-head">
+            <div>
+              <p class="panel-kicker" id="flowDetailKicker">Branch 01 · Face-swap specialist</p>
+              <h3 class="flow-detail-title" id="flowDetailTitle">Face-Swap Specialist</h3>
+              <p class="flow-detail-model mono" id="flowDetailModel">Xicor9/efficientnet-b0-ffpp-c23</p>
+            </div>
+            <span class="flow-detail-badge" id="flowDetailBadge">PyTorch CPU</span>
+          </div>
+          <div class="flow-detail-body">
+            <p id="flowDetailBody">EfficientNet-B0 fine-tuned on FaceForensics++ C23 scores each sharp face crop and the batch median drives the face-swap signal. It never sees full frames or text.</p>
+            <dl class="flow-detail-grid">
+              <div><dt>What it sees</dt><dd id="flowDetailSees">1.3× padded 224×224 RGB face crops, ≥100 px wide, Laplacian variance ≥60; median across at least two sharp crops.</dd></div>
+              <div><dt>Decision rule</dt><dd id="flowDetailRule">Median ≥ 0.78 with ≥2 sharp face crops → DEEPFAKE_DETECTED. Median 0.55–0.77 → SUSPICIOUS_MANIPULATION.</dd></div>
+              <div><dt>Code path</dt><dd id="flowDetailPath"><code>deepfake_service.py</code> → <code>_ffpp_face_crop</code>, <code>_ffpp_fake_probabilities</code>, <code>_local_deepfake_verdict</code>.</dd></div>
+              <div><dt>Scope note</dt><dd id="flowDetailNote">Fail-soft: a missing model leaves its signal null instead of guessing. The separate offline benchmark scorer uses the ViT+FFT helper path, not this verdict.</dd></div>
+            </dl>
+          </div>
+        </div>
+
+        <aside class="design-note reveal" style="--delay: 120ms" aria-labelledby="design-note-title">
+          <p class="panel-kicker">Architecture rationale</p>
+          <h3 id="design-note-title">Why specialists and low-FPR calibration — not one ViT or an LLM wrapper</h3>
+          <div class="design-note-grid">
+            <div>
+              <h4>Compression breaks single cues</h4>
+              <p>Social platforms re-encode and downscale video with H.264/VP9, stripping the high-frequency grid patterns FFT scoring looks for. Pairing a face-crop specialist (FF++) with a full-frame AI-source specialist (raiw) is more robust than trusting one spatial or spectral signal.</p>
+            </div>
+            <div>
+              <h4>False alarms are product failures</h4>
+              <p>Live deepfake tiers demand repeated evidence — FF++ median ≥0.78 across at least two sharp faces, or at least two raiw-flagged frames at ≥0.80. When nothing examinable exists, the pipeline reports NO_FACE_DETECTED or UNKNOWN instead of guessing, and borderline clips route to the fact-checker.</p>
+            </div>
+            <div>
+              <h4>CPU-first economics</h4>
+              <p>EfficientNet-B0 and ONNX raiw run on CPU without GPU or cloud bills, and captured frames stay in memory. The LLM is reserved for claim grounding over live sources — it never decides whether pixels are synthetic.</p>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 07 — TECHNICAL IMPLEMENTATION ============================== -->
+    <section class="slide" id="slide-07" data-slide="7" data-title="Technical Implementation" aria-labelledby="slide-07-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 07 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Technical Implementation</span></p>
+          <h2 class="slide-title" id="slide-07-title">Technical Implementation</h2>
+          <p class="slide-lead">One extension, one local FastAPI service and a pinned model set — assembled for low-spec machines and three different social platforms.</p>
+        </header>
+
+        <div class="impl-grid">
+          <article class="panel stack-panel reveal" style="--delay: 40ms">
+            <div class="panel-head">
+              <span class="panel-kicker">Technology Stack</span>
+              <span class="panel-badge">Pinned revisions</span>
+            </div>
+
+            <div class="stack-group">
+              <h3 class="stack-group-title">Client</h3>
+              <div class="badge-grid">
+                <span class="tech-badge tech-badge--green">Chrome Extension Manifest V3</span>
+                <span class="tech-badge">Vanilla JS + Canvas</span>
+                <span class="tech-badge">captureVisibleTab</span>
+                <span class="tech-badge">Chrome + Firefox</span>
+                <span class="tech-badge">SpeechSynthesis overlay</span>
+              </div>
+            </div>
+            <div class="stack-group">
+              <h3 class="stack-group-title">Local forensics</h3>
+              <div class="badge-grid">
+                <span class="tech-badge tech-badge--green">FastAPI 2.0.0</span>
+                <span class="tech-badge">Python 3.10–3.12</span>
+                <span class="tech-badge">PyTorch CPU</span>
+                <span class="tech-badge">EfficientNet-B0 (FF++ C23)</span>
+                <span class="tech-badge">ONNX Runtime</span>
+                <span class="tech-badge">raiw-source-classify 0.13.0</span>
+                <span class="tech-badge">MediaPipe FaceLandmarker</span>
+                <span class="tech-badge">OpenCV</span>
+                <span class="tech-badge">NumPy / SciPy FFT</span>
+                <span class="tech-badge">MelodyMachine audio V2</span>
+              </div>
+            </div>
+            <div class="stack-group">
+              <h3 class="stack-group-title">Fact-check pipeline</h3>
+              <div class="badge-grid">
+                <span class="tech-badge tech-badge--green">OpenAI-compatible LLM</span>
+                <span class="tech-badge">ddgs (brave / yahoo)</span>
+                <span class="tech-badge">Google News RSS</span>
+                <span class="tech-badge">Wikipedia API</span>
+                <span class="tech-badge">Tavily (optional)</span>
+                <span class="tech-badge">youtube-transcript-api</span>
+                <span class="tech-badge">faster-whisper base</span>
+                <span class="tech-badge">yt-dlp (URL fallback)</span>
+              </div>
+            </div>
+            <div class="stack-group">
+              <h3 class="stack-group-title">Ops &amp; delivery</h3>
+              <div class="badge-grid">
+                <span class="tech-badge">Docker + Compose</span>
+                <span class="tech-badge">GHCR image</span>
+                <span class="tech-badge">GitHub Actions CI</span>
+                <span class="tech-badge">pytest · ruff · web-ext lint</span>
+                <span class="tech-badge">Static HTML/CSS/JS deck</span>
+              </div>
+            </div>
+          </article>
+
+          <div class="wins-column">
+            <article class="panel win-card reveal" style="--delay: 80ms">
+              <div class="win-head">
+                <span class="win-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 5 13h6l-1 9 9-12h-6l0-8Z"/></svg></span>
+                <h3>Zero marginal cloud cost, 100% local ML on low-spec PCs</h3>
+              </div>
+              <p>EfficientNet-B0 FF++ and ONNX raiw run on CPU; deepfake scans need no GPU and no LLM key. Docker pre-downloads every pinned model at build time, so the container runs offline with identical weights.</p>
+            </article>
+
+            <article class="panel win-card reveal" style="--delay: 130ms">
+              <div class="win-head">
+                <span class="win-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M7 9h10"/><path d="M7 13h6"/><path d="m15 15 2 2"/></svg></span>
+                <h3>No yt-dlp server IP blocks on the browser path</h3>
+              </div>
+              <p>On YouTube, X and Instagram the extension sends browser-captured frames straight to <code>POST /analyze-deepfake</code> in memory. <code>yt-dlp</code> + <code>ffmpeg</code> remain only as the URL fallback (web_safari/visionos clients, optional cookies).</p>
+            </article>
+
+            <article class="panel win-card reveal" style="--delay: 180ms">
+              <div class="win-head">
+                <span class="win-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h10"/><circle cx="18.5" cy="17" r="2.5"/></svg></span>
+                <h3>One unified pipeline for YouTube, X and Instagram</h3>
+              </div>
+              <p>Manifest content scripts cover all three platforms; the popup normalizes URL detection, frame capture, status, overlay and separate deepfake/fact-check state. A single FastAPI contract serves both engines.</p>
+            </article>
+
+            <article class="panel endpoint-panel reveal" style="--delay: 220ms">
+              <div class="panel-head">
+                <span class="panel-kicker">API Surface</span>
+                <span class="panel-badge">FastAPI 2.0.0</span>
+              </div>
+              <ul class="endpoint-list">
+                <li><code>POST /analyze-deepfake</code><span>frames or URL → FF++ + raiw + FFT</span></li>
+                <li><code>POST /analyze-image</code><span>single image → raiw full-frame check</span></li>
+                <li><code>POST /analyze-audio</code><span>≤10 s clip → MelodyMachine V2</span></li>
+                <li><code>POST /analyze</code> · <code>/analyze/stream</code><span>claims → live search → verdicts</span></li>
+                <li><code>POST /analyze-text</code><span>selected text → claim verification</span></li>
+                <li><code>GET /health</code><span>honest runtime + model status</span></li>
+              </ul>
+            </article>
+          </div>
+        </div>
+
+        <div class="gallery-head reveal">
+          <h3 class="gallery-title">Interface Showcase</h3>
+        </div>
+        <div class="gallery-grid">
+          <figure class="shot-card reveal" style="--delay: 60ms">
+            <div class="shot-frame">
+              <img class="shot-img" data-shot="fake" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="DoomFilter popup and checkpoint overlay showing a Deepfake Detected alert" loading="lazy" decoding="async">
+              <div class="shot-fallback" data-fallback="fake" aria-hidden="true">
+                <div class="mock-top">
+                  <span class="mock-dots"><i></i><i></i><i></i></span>
+                  <span class="mock-title">DoomFilter // Popup</span>
+                  <span class="mock-tag">UI mockup</span>
+                </div>
+                <div class="mock-body">
+                  <div class="mock-verdict mock-verdict--alert">
+                    <span class="mock-eyebrow">Deepfake analysis</span>
+                    <strong>DEEPFAKE DETECTED</strong>
+                    <span class="mock-sub">Checkpoint armed · video paused at 00:41</span>
+                  </div>
+                  <div class="mock-score-row">
+                    <div class="mock-ring mock-ring--alert"><span>92<small>%</small></span></div>
+                    <div class="mock-telemetry">
+                      <div><span>Face-swap median</span><b>0.91</b></div>
+                      <div><span>raiw AI hits</span><b>3 / 4</b></div>
+                      <div><span>Sharp face crops</span><b>4</b></div>
+                      <div><span>FFT grid score</span><b>0.42</b></div>
+                    </div>
+                  </div>
+                  <div class="mock-signal-grid">
+                    <div><span>Capture</span><b>Canvas frames · 1280×720</b></div>
+                    <div><span>Checkpoint</span><b>00:41 · pause + voice</b></div>
+                  </div>
+                  <div class="mock-foot"><span class="mock-pill mock-pill--alert">Pause + voice alert</span><span>CPU-only · 0 cloud calls</span></div>
+                </div>
+              </div>
+            </div>
+            <figcaption>
+              <span class="shot-caption-title">Deepfake checkpoint — alert state</span>
+              <span class="shot-caption-meta">Popup + overlay · crimson reserved for detection · replace with <code>assets/screenshot-fake.png</code></span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card reveal" style="--delay: 120ms">
+            <div class="shot-frame">
+              <img class="shot-img" data-shot="real" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="DoomFilter popup showing an authentic no-strong-signal report with telemetry" loading="lazy" decoding="async">
+              <div class="shot-fallback" data-fallback="real" aria-hidden="true">
+                <div class="mock-top">
+                  <span class="mock-dots"><i></i><i></i><i></i></span>
+                  <span class="mock-title">DoomFilter // Popup</span>
+                  <span class="mock-tag">UI mockup</span>
+                </div>
+                <div class="mock-body">
+                  <div class="mock-verdict mock-verdict--safe">
+                    <span class="mock-eyebrow">Deepfake analysis</span>
+                    <strong>AUTHENTIC</strong>
+                    <span class="mock-sub">No strong signal · no checkpoint armed</span>
+                  </div>
+                  <div class="mock-score-row">
+                    <div class="mock-ring mock-ring--safe"><span>0.08</span></div>
+                    <div class="mock-telemetry">
+                      <div><span>FF++ median</span><b>0.06</b></div>
+                      <div><span>raiw hits</span><b>0 / 4</b></div>
+                      <div><span>Sharp face crops</span><b>3</b></div>
+                      <div><span>FFT grid score</span><b>0.08</b></div>
+                    </div>
+                  </div>
+                  <div class="mock-signal-grid">
+                    <div><span>Capture</span><b>Canvas frames · 1280×720</b></div>
+                    <div><span>Verdict</span><b>No checkpoint armed</b></div>
+                  </div>
+                  <div class="mock-foot"><span class="mock-pill mock-pill--safe">No pause</span><span>captured frames · in memory</span></div>
+                </div>
+              </div>
+            </div>
+            <figcaption>
+              <span class="shot-caption-title">No-strong-signal report</span>
+              <span class="shot-caption-meta">Forensics telemetry panel · replace with <code>assets/screenshot-real.png</code></span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card reveal" style="--delay: 180ms">
+            <div class="shot-frame">
+              <img class="shot-img" data-shot="factcheck" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="DoomFilter live fact-check overlay card with claim context and clickable sources" loading="lazy" decoding="async">
+              <div class="shot-fallback" data-fallback="factcheck" aria-hidden="true">
+                <div class="mock-top">
+                  <span class="mock-dots"><i></i><i></i><i></i></span>
+                  <span class="mock-title">Overlay // Checkpoint</span>
+                  <span class="mock-tag">UI mockup</span>
+                </div>
+                <div class="mock-body">
+                  <div class="mock-card">
+                    <span class="mock-eyebrow">Live fact-check · 00:18 · source-cited</span>
+                    <strong class="mock-headline">Claim missing original context</strong>
+                    <p class="mock-claim">"The policy passed in 2024" — the full speech was from 2019 and referred to a different bill.</p>
+                    <div class="mock-sources"><span>Source 01 · Official transcript</span><span>Source 02 · News report</span></div>
+                  </div>
+                  <div class="mock-source-rows">
+                    <div><b>01</b><span>Official transcript<small>Confirms the 2019 bill context</small></span></div>
+                    <div><b>02</b><span>News report<small>Full speech clip and original date</small></span></div>
+                  </div>
+                  <div class="mock-foot"><span class="mock-btn">Resume Video</span><span>voice readout · clickable sources</span></div>
+                </div>
+              </div>
+            </div>
+            <figcaption>
+              <span class="shot-caption-title">Live fact-check checkpoint</span>
+              <span class="shot-caption-meta">Timestamped card with sources · replace with <code>assets/screenshot-factcheck.png</code></span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 08 — RESULTS & EVALUATIONS ============================== -->
+    <section class="slide" id="slide-08" data-slide="8" data-title="Results &amp; Evaluations" aria-labelledby="slide-08-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 08 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Results &amp; Evaluations</span></p>
+          <h2 class="slide-title" id="slide-08-title">Results &amp; Evaluations</h2>
+          <p class="slide-lead">Every number below is rendered from the logged benchmark in the repository and the single <code>METRICS_CONFIG</code> object in <code>app.js</code>. Scope is stated before the score.</p>
+        </header>
+
+        <div class="provenance panel reveal" role="note">
+          <span class="panel-badge panel-badge--green">Logged benchmark</span>
+          <p><strong data-bench="dataset">Hemg/deepfake-and-real-images</strong> · <span data-bench="split">local balanced subset</span> · <span data-metric="numReal">—</span> real + <span data-metric="numFake">—</span> fake = <span data-metric="total">—</span> images · threshold <span data-metric="threshold">—</span> · generated <time data-metric="generatedAt">—</time>. <span class="provenance-note">Scorer: offline <code>score_face_image</code> — 0.65 Wvolf ViT + 0.35 FFT late fusion. The live <code>/analyze-deepfake</code> verdict uses FF++/raiw tier rules; the two scores are not directly comparable.</span></p>
+        </div>
+
+        <div class="kpi-grid" aria-label="Benchmark KPI cards">
+          <article class="kpi-card reveal" style="--delay: 40ms">
+            <div class="kpi-top"><span class="kpi-label">Accuracy</span></div>
+            <div class="kpi-value" data-metric="accuracyPct">—</div>
+            <div class="kpi-sub"><span class="kpi-raw">raw <span data-metric="accuracyRaw">—</span></span><span class="kpi-meter"><span class="kpi-meter-fill" data-meter="accuracy" style="width:0%"></span></span></div>
+          </article>
+          <article class="kpi-card reveal" style="--delay: 90ms">
+            <div class="kpi-top"><span class="kpi-label">Precision</span></div>
+            <div class="kpi-value" data-metric="precisionPct">—</div>
+            <div class="kpi-sub"><span class="kpi-raw">raw <span data-metric="precisionRaw">—</span></span><span class="kpi-meter"><span class="kpi-meter-fill" data-meter="precision" style="width:0%"></span></span></div>
+          </article>
+          <article class="kpi-card reveal" style="--delay: 140ms">
+            <div class="kpi-top"><span class="kpi-label">Recall</span></div>
+            <div class="kpi-value" data-metric="recallPct">—</div>
+            <div class="kpi-sub"><span class="kpi-raw">raw <span data-metric="recallRaw">—</span></span><span class="kpi-meter"><span class="kpi-meter-fill" data-meter="recall" style="width:0%"></span></span></div>
+          </article>
+          <article class="kpi-card reveal" style="--delay: 190ms">
+            <div class="kpi-top"><span class="kpi-label">F1-Score</span></div>
+            <div class="kpi-value" data-metric="f1Pct">—</div>
+            <div class="kpi-sub"><span class="kpi-raw">raw <span data-metric="f1Raw">—</span></span><span class="kpi-meter"><span class="kpi-meter-fill" data-meter="f1" style="width:0%"></span></span></div>
+          </article>
+        </div>
+
+        <div class="telemetry-strip panel reveal" style="--delay: 120ms" aria-label="Benchmark telemetry">
+          <div class="telemetry-cell"><span class="telemetry-label">Avg CPU latency</span><strong data-metric="latencyMean">—</strong><span class="telemetry-sub">mean per sample</span></div>
+          <div class="telemetry-cell"><span class="telemetry-label">Median latency</span><strong data-metric="latencyMedian">—</strong><span class="telemetry-sub">per sample</span></div>
+          <div class="telemetry-cell"><span class="telemetry-label">P95 latency</span><strong data-metric="latencyP95">—</strong><span class="telemetry-sub">per sample</span></div>
+          <div class="telemetry-cell"><span class="telemetry-label">ROC-AUC</span><strong data-metric="rocAuc">—</strong><span class="telemetry-sub">separability</span></div>
+          <div class="telemetry-cell"><span class="telemetry-label">Evaluation set</span><strong data-metric="total">—</strong><span class="telemetry-sub"><span data-metric="numReal">—</span> real + <span data-metric="numFake">—</span> fake</span></div>
+        </div>
+
+        <div class="results-grid">
+          <div class="matrix-panel panel reveal" style="--delay: 60ms">
+            <div class="panel-head">
+              <span class="panel-kicker">Confusion Matrix</span>
+              <span class="panel-badge">Positive class = fake</span>
+            </div>
+            <table class="matrix" aria-describedby="matrix-note">
+              <thead>
+                <tr>
+                  <th scope="col">Actual ↓ / Predicted →</th>
+                  <th scope="col">Predicted real</th>
+                  <th scope="col">Predicted fake</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Actual real (<span data-metric="numReal">—</span>)</th>
+                  <td class="cm-cell cm-cell--correct">
+                    <span class="cm-count" data-cm="tn">—</span>
+                    <span class="cm-tag">TN · passed</span>
+                    <span class="cm-note">True negative</span>
+                  </td>
+                  <td class="cm-cell cm-cell--error">
+                    <span class="cm-count" data-cm="fp">—</span>
+                    <span class="cm-tag">FP · false alarm</span>
+                    <span class="cm-note">Real flagged fake</span>
+                  </td>
+                </tr>
+                <tr>
+                  <th scope="row">Actual fake (<span data-metric="numFake">—</span>)</th>
+                  <td class="cm-cell cm-cell--error">
+                    <span class="cm-count" data-cm="fn">—</span>
+                    <span class="cm-tag">FN · missed</span>
+                    <span class="cm-note">Fake called real</span>
+                  </td>
+                  <td class="cm-cell cm-cell--correct">
+                    <span class="cm-count" data-cm="tp">—</span>
+                    <span class="cm-tag">TP · caught</span>
+                    <span class="cm-note">True positive</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p class="matrix-note" id="matrix-note">Rows are ground truth and columns are predicted labels at threshold <span data-metric="threshold">—</span>. <span id="matrixSummary">—</span></p>
+          </div>
+
+          <div class="error-panel">
+            <article class="panel error-card reveal" style="--delay: 110ms">
+              <h3>Domain shift: social compression changes the signal</h3>
+              <p>YouTube, X and Instagram re-encode uploads with H.264/VP9 and downscale them. That strips the high-frequency grid cues FFT scoring relies on and blurs small faces. The pipeline refuses to score unexaminable crops — faces narrower than 100 px or Laplacian variance below 60 are discarded — and the live verdict pairs face-crop FF++ with full-frame raiw instead of trusting FFT alone.</p>
+            </article>
+            <article class="panel error-card reveal" style="--delay: 160ms">
+              <h3>Calibration: why real broadcasts matter more than a flashy recall</h3>
+              <p>The logged <span data-metric="total">—</span>-image run reached <span data-metric="recallPct">—</span> fake recall but flagged <span data-metric="fp">—</span> of <span data-metric="numReal">—</span> reals at threshold <span data-metric="threshold">—</span>, which is why precision landed at <span data-metric="precisionPct">—</span>. The live deepfake path therefore uses conservative, low-FPR-oriented gates — FF++ median ≥0.78 across at least two sharp faces, or at least two raiw-flagged frames at ≥0.80 — plus abstention. One weak cue never produces a fake label.</p>
+            </article>
+            <article class="panel error-card reveal" style="--delay: 210ms">
+              <h3>Borderline clips route to the fact-checker</h3>
+              <p>SUSPICIOUS_MANIPULATION, NO_FACE_DETECTED and UNKNOWN do not arm deepfake checkpoints; the interface labels them <em>Inconclusive — Verify with Fact-Checker</em>. The independent fact-check pipeline verifies claims against live primary and counterevidence sources and arms a checkpoint only when evidence is sufficient — so the extension can pause on a false or out-of-context claim without calling the video a deepfake.</p>
+            </article>
+          </div>
+        </div>
+
+        <p class="pending-note reveal"><span class="status-pending">[UPDATE FROM EVAL CSV]</span> <span id="liveSocialSummary">No live social-platform benchmark (YouTube / X / Instagram) is logged in the repository yet. Add it under <code>METRICS_CONFIG.benchmark.liveSocialBenchmark</code> in <code>app.js</code>; this note and the KPI cards are driven by that single object.</span></p>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 09 — PRACTICAL APPLICATION ============================== -->
+    <section class="slide" id="slide-09" data-slide="9" data-title="Practical Application" aria-labelledby="slide-09-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 09 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Practical Application</span></p>
+          <h2 class="slide-title" id="slide-09-title">Practical Application</h2>
+          <p class="slide-lead">A local-first verification layer for the people who meet viral clips first — and a clean contract for teams that need to scale it later.</p>
+        </header>
+
+        <div class="usecase-grid">
+          <article class="panel usecase-card reveal" style="--delay: 40ms">
+            <div class="usecase-head">
+              <span class="usecase-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/></svg></span>
+              <span class="usecase-kicker">For viewers</span>
+            </div>
+            <h3>Everyday social media users</h3>
+            <p>Open the extension on a YouTube video, X post or Instagram reel, then run Detect Deepfake locally or Scan This Video for live fact-checked claims. Frames stay on the local machine and the verdict appears beside the video you are already watching.</p>
+            <p class="usecase-foot"><span>No cloud image upload</span><span>Works on CPU</span></p>
+          </article>
+
+          <article class="panel usecase-card reveal" style="--delay: 100ms">
+            <div class="usecase-head">
+              <span class="usecase-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V9"/><path d="M9 19V5"/><path d="M14 19v-7"/><path d="M19 19V8"/><path d="M3 21h18"/><path d="M12 3c2.5 1.2 4 2.8 4 4.6"/></svg></span>
+              <span class="usecase-kicker">For newsrooms</span>
+            </div>
+            <h3>Journalists &amp; newsrooms</h3>
+            <p>Triage viral user-submitted clips and split-screen reels in seconds. Timestamped checkpoints, clickable sources and a clear risk tier give an editor a fast first pass before human verification and publication.</p>
+            <p class="usecase-foot"><span>Timestamped cards</span><span>Sources attached</span></p>
+          </article>
+
+          <article class="panel usecase-card reveal" style="--delay: 160ms">
+            <div class="usecase-head">
+              <span class="usecase-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H9l-4 3v-3H6a2 2 0 0 1-2-2V6Z"/><path d="M8 12v1a2 2 0 0 0 2 2h1v3l3-3h2a2 2 0 0 0 2-2V8"/></svg></span>
+              <span class="usecase-kicker">For shared feeds</span>
+            </div>
+            <h3>Messaging &amp; misinformation mitigation</h3>
+            <p>Stop out-of-context “cheapfakes” before they travel. The fact-checker compares a spoken claim against primary sources and dedicated counterevidence searches, restoring missing date, speaker or context and pausing playback at the exact claim.</p>
+            <p class="usecase-foot"><span>Context restored</span><span>Primary + counterevidence</span></p>
+          </article>
+
+          <article class="panel usecase-card reveal" style="--delay: 220ms">
+            <div class="usecase-head">
+              <span class="usecase-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 20 6v6c0 4.5-3.2 7.5-8 9-4.8-1.5-8-4.5-8-9V6l8-3Z"/><path d="M9.5 12.2 11.3 14l3.4-3.6"/></svg></span>
+              <span class="usecase-kicker">For builders</span>
+            </div>
+            <h3>Privacy-first, SaaS-ready deployment</h3>
+            <p>Keep footage on the local machine for free with Docker Compose, or put the same FastAPI contract behind a private API for enterprise moderation. Pinned weights and a documented health endpoint make deployments predictable.</p>
+            <p class="usecase-foot"><span>Local first</span><span>API-ready</span></p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 10 — FUTURE SCOPE ============================== -->
+    <section class="slide" id="slide-10" data-slide="10" data-title="Future Scope" aria-labelledby="slide-10-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 10 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Future Scope</span></p>
+          <h2 class="slide-title" id="slide-10-title">Future Scope</h2>
+          <p class="slide-lead">Where the protocol goes after this sprint — from the share sheet to the browser runtime and signed camera provenance.</p>
+        </header>
+
+        <div class="roadmap">
+          <ol class="roadmap-list">
+            <li class="roadmap-item reveal" style="--delay: 50ms">
+              <span class="roadmap-node" aria-hidden="true">01</span>
+              <article class="panel roadmap-card">
+                <p class="panel-kicker">Mobile · Next</p>
+                <h3>Mobile “Share-to-Verify” App</h3>
+                <p>An Android &amp; iOS target that hooks into the OS Share Sheet so WhatsApp and Instagram forwards open directly into a local deepfake + fact-check scan.</p>
+                <p class="roadmap-milestone"><span>First milestone</span>Share Sheet → queue → verdict</p>
+              </article>
+            </li>
+            <li class="roadmap-item reveal" style="--delay: 110ms">
+              <span class="roadmap-node" aria-hidden="true">02</span>
+              <article class="panel roadmap-card">
+                <p class="panel-kicker">Temporal · Research</p>
+                <h3>Temporal Video Forensics</h3>
+                <p>Move beyond sparse frame sampling with lightweight frame-sequence, optical-flow and LSTM cues designed for modern text-to-video generators.</p>
+                <p class="roadmap-milestone"><span>First milestone</span>Frame sequence → motion consistency</p>
+              </article>
+            </li>
+            <li class="roadmap-item reveal" style="--delay: 170ms">
+              <span class="roadmap-node" aria-hidden="true">03</span>
+              <article class="panel roadmap-card">
+                <p class="panel-kicker">Client · Prototype</p>
+                <h3>In-Browser WebGPU / ONNX Inference</h3>
+                <p>Push the local specialists into the browser with ONNX Runtime WebGPU so scans can run with zero backend and keep working offline.</p>
+                <p class="roadmap-milestone"><span>First milestone</span>ONNX → WebGPU → zero backend</p>
+              </article>
+            </li>
+            <li class="roadmap-item reveal" style="--delay: 230ms">
+              <span class="roadmap-node" aria-hidden="true">04</span>
+              <article class="panel roadmap-card">
+                <p class="panel-kicker">Provenance · Standard</p>
+                <h3>C2PA Cryptographic Provenance</h3>
+                <p>Read Content Credentials from camera-original media and show signed capture history next to forensic scores, separating provenance from probability.</p>
+                <p class="roadmap-milestone"><span>First milestone</span>Verify manifest → display provenance</p>
+              </article>
+            </li>
+          </ol>
+        </div>
+        <p class="roadmap-note reveal">Roadmap items are future scope — none are shipped in DoomFilter v1.3.0. Each starts as a focused experiment before touching the default verdict path.</p>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 11 — ACKNOWLEDGEMENT ============================== -->
+    <section class="slide" id="slide-11" data-slide="11" data-title="Acknowledgement" aria-labelledby="slide-11-title">
+      <div class="slide-inner">
+        <header class="slide-header slide-header--center reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 11 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Acknowledgement</span></p>
+          <h2 class="slide-title" id="slide-11-title">Acknowledgement</h2>
+          <p class="slide-lead">Every working demo stands on other people's work. Thank you to the people and communities who made this sprint possible.</p>
+        </header>
+
+        <div class="tribute-panel reveal">
+          <div class="tribute-main">
+            <p class="panel-kicker">A decree of thanks</p>
+            <h3>This sprint stood on shared ground.</h3>
+            <p class="tribute-lead">DoomCheck would not exist without the organisers, mentors, open-source maintainers and researchers who keep models, tools and data available to builders.</p>
+            <ul class="tribute-list">
+              <li>
+                <span class="tribute-mark" aria-hidden="true"></span>
+                <div>
+                  <h4>GDG on Campus — Netaji Subhash Engineering College (NSEC), Kolkata</h4>
+                  <p>For organising <strong>ML Sprint 2026: Doomsnight</strong> and setting Tier 3: Doom’s Protocol worth building for.</p>
+                </div>
+              </li>
+              <li>
+                <span class="tribute-mark" aria-hidden="true"></span>
+                <div>
+                  <h4>Mentors, speakers and judges</h4>
+                  <p>For the technical pressure, sharp questions and feedback that made the sprint sharper.</p>
+                </div>
+              </li>
+              <li>
+                <span class="tribute-mark" aria-hidden="true"></span>
+                <div>
+                  <h4>The open-source AI/ML community</h4>
+                  <p>Hugging Face, OpenCV, MediaPipe, ONNX Runtime, and the dataset and model researchers whose work we build on.</p>
+                </div>
+              </li>
+              <li>
+                <span class="tribute-mark" aria-hidden="true"></span>
+                <div>
+                  <h4>Delhi University and Jaipur Engineering College</h4>
+                  <p>For supporting <strong>Team Extension</strong> through the build.</p>
+                </div>
+              </li>
+            </ul>
+          </div>
+
+          <aside class="tribute-seal" aria-hidden="true">
+            <svg viewBox="0 0 240 240" role="img" aria-label="Gratitude seal reading In Gratitude, ML Sprint 2026, Doomsnight, Team Extension">
+              <defs>
+                <path id="sealPath" d="M120,32 a88,88 0 1,1 0,176 a88,88 0 1,1 0,-176"/>
+                <linearGradient id="sealMetal" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stop-color="#eef4f7"/>
+                  <stop offset=".5" stop-color="#94a3b8"/>
+                  <stop offset="1" stop-color="#5b6b79"/>
+                </linearGradient>
+              </defs>
+              <circle cx="120" cy="120" r="112" fill="none" stroke="rgba(148,163,184,.28)" stroke-width="1"/>
+              <circle cx="120" cy="120" r="104" fill="rgba(4,9,7,.7)" stroke="rgba(0,255,102,.25)" stroke-width="1" stroke-dasharray="2 5"/>
+              <g class="seal-ring">
+                <text fill="#9db1a5" font-family="'JetBrains Mono', monospace" font-size="8.2" letter-spacing="2.1">
+                  <textPath href="#sealPath" startOffset="4%">IN GRATITUDE · ML SPRINT 2026 · DOOMSNIGHT · TEAM EXTENSION · </textPath>
+                </text>
+              </g>
+              <g transform="translate(92 74) scale(1.4)" fill="none" stroke="#cbd5e1" stroke-width="1.5" stroke-linejoin="round">
+                <path d="M20 2 36 10v13c0 8-6.4 13.2-16 16C10.4 36.2 4 31 4 23V10L20 2Z"/>
+                <path d="M20 10 30 15l-1.2 7.4L20 29l-8.8-6.6L10 15l10-5Z" fill="url(#sealMetal)" fill-opacity=".16"/>
+                <path d="M14.6 18.6h4.2l-1.2 4.6 4.4-6.2h-3.4l1.1-3.8-5.1 5.4Z" fill="#00ff66" stroke="none"/>
+              </g>
+              <text x="120" y="184" text-anchor="middle" fill="#e8f0ec" font-family="'Cinzel', Georgia, serif" font-size="12" font-weight="700" letter-spacing="1.5">THANK YOU</text>
+              <text x="120" y="200" text-anchor="middle" fill="#7f9387" font-family="'JetBrains Mono', monospace" font-size="6.8" letter-spacing="1.6">DOOM&#8217;S PROTOCOL // 2026</text>
+            </svg>
+          </aside>
+        </div>
+
+        <div class="open-source-strip reveal">
+          <span class="mono-tag">With thanks to model &amp; dataset authors</span>
+          <div class="oss-names">
+            <span>Xicor9</span><span>wiltodelta</span><span>MelodyMachine</span><span>Wvolf</span><span>prithivMLmods</span><span>Ateeqq</span><span>Systran</span><span>Hemg</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== SLIDE 12 — LINKS & FOOTER ============================== -->
+    <section class="slide" id="slide-12" data-slide="12" data-title="Links &amp; Footer" aria-labelledby="slide-12-title">
+      <div class="slide-inner">
+        <header class="slide-header reveal">
+          <p class="slide-kicker"><span class="kicker-index">Slide 12 / 12</span><span class="kicker-dash" aria-hidden="true"></span><span class="kicker-label">Links &amp; Footer</span></p>
+          <h2 class="slide-title" id="slide-12-title">Links &amp; Footer</h2>
+          <p class="slide-lead">Everything needed to inspect, run or replay the project. The demo video and deck URLs live in <code>METRICS_CONFIG.links</code> for a one-line swap.</p>
+        </header>
+
+        <div class="links-grid">
+          <a class="panel link-card link-card--github reveal" style="--delay: 40ms" href="https://github.com/dishudhalwal12/doomCheck" target="_blank" rel="noopener noreferrer" data-link-key="github">
+            <div class="link-head">
+              <span class="link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .7a11.3 11.3 0 0 0-3.57 22.02c.57.1.78-.25.78-.55v-1.93c-3.17.69-3.84-1.35-3.84-1.35-.52-1.32-1.27-1.67-1.27-1.67-1.03-.71.08-.69.08-.69 1.14.08 1.75 1.18 1.75 1.18 1.02 1.74 2.67 1.24 3.32.95.1-.74.4-1.24.72-1.53-2.54-.29-5.2-1.27-5.2-5.63 0-1.25.44-2.26 1.17-3.06-.12-.29-.51-1.45.11-3.02 0 0 .95-.31 3.12 1.17a10.8 10.8 0 0 1 5.68 0c2.16-1.48 3.11-1.17 3.11-1.17.62 1.57.23 2.73.11 3.02.73.8 1.17 1.81 1.17 3.06 0 4.37-2.67 5.33-5.21 5.62.41.36.78 1.06.78 2.14v3.17c0 .3.2.66.79.55A11.3 11.3 0 0 0 12 .7Z"/></svg></span>
+              <span class="link-arrow" aria-hidden="true">↗</span>
+            </div>
+            <div class="link-body">
+              <span class="link-kicker">Source code · backend + extension</span>
+              <h3>GitHub Repository</h3>
+              <p class="link-url" data-link-url>github.com/dishudhalwal12/doomCheck</p>
+            </div>
+            <span class="link-badge" data-link-badge>Open</span>
+          </a>
+
+          <a class="panel link-card link-card--github reveal" style="--delay: 90ms" href="https://doomsnight.gdgnsec.xyz/" target="_blank" rel="noopener noreferrer" data-link-key="eventSite">
+            <div class="link-head">
+              <span class="link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.5 3.8 5.5 3.8 9s-1.3 6.5-3.8 9c-2.5-2.5-3.8-5.5-3.8-9S9.5 5.5 12 3Z"/></svg></span>
+              <span class="link-arrow" aria-hidden="true">↗</span>
+            </div>
+            <div class="link-body">
+              <span class="link-kicker">GDG on Campus NSEC · 14–20 Dec 2026</span>
+              <h3>Official Event Site</h3>
+              <p class="link-url" data-link-url>doomsnight.gdgnsec.xyz</p>
+            </div>
+            <span class="link-badge" data-link-badge>Open</span>
+          </a>
+
+          <a class="panel link-card reveal" style="--delay: 140ms" href="https://www.zynvosocial.com/events/78f6739f-9f10-4fc1-bd5a-1b4a987f1cad" target="_blank" rel="noopener noreferrer" data-link-key="zynvo">
+            <div class="link-head">
+              <span class="link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4V8Z"/><path d="M13 6v2"/><path d="M13 11v2"/><path d="M13 16v2"/></svg></span>
+              <span class="link-arrow" aria-hidden="true">↗</span>
+            </div>
+            <div class="link-body">
+              <span class="link-kicker">Event listing</span>
+              <h3>Zynvo Event Page</h3>
+              <p class="link-url" data-link-url>zynvosocial.com/events/78f6739f-9f10-4fc1-bd5a-1b4a987f1cad</p>
+            </div>
+            <span class="link-badge" data-link-badge>Open</span>
+          </a>
+
+          <a class="panel link-card reveal" style="--delay: 190ms" href="#demo-video" data-link-key="demoVideo">
+            <div class="link-head">
+              <span class="link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="m10 9 5 3-5 3V9Z"/></svg></span>
+              <span class="link-arrow" aria-hidden="true">↗</span>
+            </div>
+            <div class="link-body">
+              <span class="link-kicker">Walkthrough video</span>
+              <h3>Demo Video</h3>
+              <p class="link-url" data-link-url>Demo video URL not published yet</p>
+            </div>
+            <span class="link-badge" data-link-badge>Link pending</span>
+          </a>
+
+          <a class="panel link-card reveal" style="--delay: 240ms" href="#ppt-deck" data-link-key="deck">
+            <div class="link-head">
+              <span class="link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M12 16v4"/><path d="M8 20h8"/><path d="M7 12l3-3 2.5 2.5L17 7"/></svg></span>
+              <span class="link-arrow" aria-hidden="true">↗</span>
+            </div>
+            <div class="link-body">
+              <span class="link-kicker">Presentation</span>
+              <h3>Presentation Deck</h3>
+              <p class="link-url" data-link-url>Presentation deck URL not published yet</p>
+            </div>
+            <span class="link-badge" data-link-badge>Link pending</span>
+          </a>
+        </div>
+        <p class="link-notice reveal" id="linkNotice" role="status" aria-live="polite"></p>
+
+        <footer class="site-footer reveal">
+          <div class="footer-brand">
+            <img class="footer-logo" src="assets/doom-logo.jpg" alt="" width="22" height="28" loading="lazy" decoding="async">
+            <span>DoomCheck</span>
+          </div>
+          <p class="footer-main">Built by Team Extension (Divyanshu Saini &amp; Pulkit Khowal) for ML Sprint 2026: Doomsnight.</p>
+          <p class="footer-meta">Multimodal Misinformation &amp; Deepfake Detection System · Tier 3: Doom’s Protocol · Static showcase in <code>info-page/</code></p>
+        </footer>
+      </div>
+    </section>
+
+  </main>
+
+  <div class="sr-only" id="slideAnnouncer" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
