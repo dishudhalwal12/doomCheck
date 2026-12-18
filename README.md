@@ -1,4 +1,20 @@
+<img src="extension/icons/icon128.png" alt="DoomFilter Logo" width="76" height="76" align="left" />
+
 # DoomFilter / DoomCheck
+
+**Multimodal misinformation & deepfake detection for YouTube, X, and Instagram — local dual-track forensics plus live internet-grounded fact-check checkpoints, right in the player.**
+**Frames are captured in your browser and every scan runs 100% live on your own machine — no server scrapers, no stale cache.**
+
+<br clear="both" />
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=GsRZRENzRKk&autoplay=1" target="_blank" rel="noopener noreferrer">
+    <img src="docs/assets/demo-thumb.jpg" alt="DoomFilter 1-Minute Demo — Click to Watch on YouTube" width="100%" />
+  </a>
+</p>
+<p align="center">
+  <sub><strong>Watch the 1-minute live demo on YouTube</strong> (click to play)</sub>
+</p>
 
 Built for GDG on Campus NSEC Doomsnight 2026 · Tier 3: Doom's Protocol
 
