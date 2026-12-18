@@ -1,9 +1,9 @@
 <svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <path id="dfPetalMark" d="M64 66 C57 52 51 42 51 31 C51 19 56 11 64 11 C72 11 77 19 77 31 C77 42 71 52 64 66 Z"/>
+    <path id="dfPetalMark" d="M52 34 A12 12 0 0 1 76 34 V50 A12 12 0 0 1 52 50 Z"/>
     <mask id="dfMarkCutout">
       <rect width="128" height="128" fill="#FFFFFF"/>
-      <circle cx="64" cy="64" r="6" fill="#000000"/>
+      <circle cx="64" cy="64" r="4.2" fill="#000000"/>
     </mask>
   </defs>
   <g fill="#FFFFFF" mask="url(#dfMarkCutout)">

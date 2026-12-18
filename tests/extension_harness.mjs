@@ -352,15 +352,27 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   const missingIds = requiredIds.filter((id) => !popupHtml.includes(`id="${id}"`));
   check("all legacy popup IDs preserved", missingIds.length === 0, missingIds.join(","));
   check("hero initial tone is data-tone emerald", popupHtml.includes('data-tone="emerald"'));
-  check("health label sr-only, pill is bare dot", /id="healthLabel" class="sr-only"/.test(popupHtml) && popupCss.includes(".health-dot {\n  width: 7px;"));
-  check("unified bloom SVG (single group opacity, spin keyframes)",
-    popupHtml.includes("df-bloom-svg") && popupHtml.includes('<g opacity="0.42"') && popupCss.includes("doomBloomSpin"));
+  const heroBarSlice = popupHtml.slice(popupHtml.indexOf("df-hero-bar"), popupHtml.indexOf("df-hero-idle"));
+  check("health pill moved into drawer, hero bar spotless", !heroBarSlice.includes('id="healthPill"') &&
+    popupHtml.slice(popupHtml.indexOf('id="advancedPanel"')).includes('id="healthPill"') &&
+    popupCss.includes(".health-dot {\n  width: 7px;"));
+  check("unified 270px diagonal clover bloom (clipped reverse gradient, spin)",
+    popupHtml.includes("df-bloom-svg") && popupHtml.includes('viewBox="0 0 270 270"') &&
+    popupHtml.includes('id="dfBloomRevGrad"') && popupHtml.includes('id="dfCloverClip"') && popupCss.includes("doomBloomSpin"));
   check("hero heights 248/524/284", popupCss.includes('[data-phase="idle"] .df-hero { height: 248px; }') &&
     popupCss.includes('[data-phase="scanning"] .df-hero { height: 524px; }') &&
     popupCss.includes('[data-phase="result"] .df-hero { height: 284px; }'));
-  check("emerald + crimson gradients exact (F43F5E bottom)",
-    popupCss.includes("linear-gradient(180deg, #A7F3D0 0%, #6EE7B7 42%, #34D399 78%, #10B981 100%)") &&
-    popupCss.includes("linear-gradient(180deg, #FECDD3 0%, #FDA4AF 42%, #FB7185 76%, #F43F5E 100%)"));
+  check("silk hue-shifted gradients exact (emerald + crimson F43F5E bottom)",
+    popupCss.includes("linear-gradient(180deg, #CCFBF1 0%, #99F6E4 26%, #5EEAD4 54%, #10B981 84%, #059669 100%)") &&
+    popupCss.includes("linear-gradient(180deg, #FCE7F3 0%, #FBCFE8 24%, #FDA4AF 54%, #FB7185 82%, #F43F5E 100%)") &&
+    popupCss.includes("inset 0 1px 0 rgba(255, 255, 255, 0.65)"));
+  check("idle pills opaque 44px radius13, disabled only softens ink", popupCss.includes("height: 44px") &&
+    popupCss.includes("border-radius: 13px") && popupCss.includes(".df-primary-btn:disabled { opacity: 1;") &&
+    popupCss.includes("color: #9CA3AF"));
+  check("result badge aura 86px feathered + capsule 30px gradient", popupCss.includes("width: 86px") &&
+    popupCss.includes("radial-gradient(circle, rgba(255, 255, 255, 0.34)") &&
+    popupCss.includes("linear-gradient(180deg, #27272A 0%, #09090B 100%)") && popupCss.includes("height: 30px"));
+  check("preview wireframe fallback + quiet platform text", popupHtml.includes("df-wireframe") && popupCss.includes(".df-wire-bar") && popupCss.includes("#previewLabel { margin: 14px 4px 8px; }"));
   check("verdict lines nowrap ellipsis", popupCss.includes("#heroVerdictTitle") && popupCss.includes("#heroVerdictSummary") && popupCss.includes("text-overflow: ellipsis"));
   check("button reparent slots wired", popupHtml.includes('id="scanSlot"') && popupHtml.includes('id="scanCancelSlot"') &&
     popupHtml.includes('id="resultActionSlot"') && popupSrc.includes("scanCancelSlot") && popupSrc.includes("resultActionSlot"));
@@ -379,16 +391,17 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
     !forensicsSlice.includes('id="modelBreakdown"'));
   check("forensics panel hidden until deepfake runs",
     /id="forensicsPanel"[^>]*\bhidden\b/.test(popupHtml) && popupSrc.includes("setForensicsVisible"));
-  check("icon.svg squircle bloom + icon-mark present",
-    iconSvg.includes('viewBox="0 0 128 128"') && iconSvg.includes('rx="32"') && iconSvg.includes("#111111") &&
-    iconMark.includes("dfPetalMark"));
+  check("glossy obsidian squircle + plump capsule bloom + mark",
+    iconSvg.includes('viewBox="0 0 128 128"') && iconSvg.includes('rx="32"') &&
+    iconSvg.includes("#34343A") && iconSvg.includes("#18181C") && iconSvg.includes('id="dfRim"') &&
+    iconSvg.includes('r="4.2"') && iconSvg.includes("M52 34 A12 12") && iconMark.includes("dfPetalMark"));
   const warResources = ((manifest.web_accessible_resources || [])[0] || {}).resources || [];
   check("icon svgs web-accessible for dock img", warResources.includes("assets/icon.svg") && warResources.includes("assets/icon-mark.svg"));
   check("dock tip text is platform shortcut only", contentSrc.includes("Ctrl J") && contentSrc.includes("\\u2318 J") && !contentSrc.includes("\\u2318J DoomFilter"));
   check("keydown shortcut guarded in editables", contentSrc.includes("isContentEditable") && contentSrc.includes("event.repeat"));
   const dockTabSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tab {"), overlayCss.indexOf(".doomfilter-edge-tip {"));
-  check("edge dock 54px white tab with 32px img", dockTabSlice.includes("width: 54px") && dockTabSlice.includes("background: #FFFFFF") && overlayCss.includes(".doomfilter-edge-tab-img {\n  width: 32px"));
-  const tipSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tip {"), overlayCss.indexOf(".doomfilter-edge-tab:hover"));
+  check("edge dock 56px white tab with 34px img", dockTabSlice.includes("width: 56px") && dockTabSlice.includes("background: #FFFFFF") && overlayCss.includes(".doomfilter-edge-tab-img {\n  width: 34px"));
+  const tipSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tip {"), overlayCss.indexOf(".doomfilter-edge-tab:hover .doomfilter-edge-tip"));
   check("edge tip #4B4E53 pill with caret", tipSlice.includes("background: #4B4E53") && tipSlice.includes(".doomfilter-edge-tip::after"));
   const cardSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-card {"), overlayCss.indexOf("@keyframes doomfilter-card-in"));
   check("overlay card anchored 14px, capped width, wraps anywhere",

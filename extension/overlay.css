@@ -1425,13 +1425,13 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
-  width: 54px !important;
-  height: 54px !important;
+  width: 56px !important;
+  height: 56px !important;
   border-radius: 16px 0 0 16px !important;
-  border: 1px solid rgba(17, 17, 17, 0.08) !important;
+  border: 1px solid rgba(0, 0, 0, 0.06) !important;
   border-right: none !important;
   background: #FFFFFF !important;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14) !important;
+  box-shadow: -4px 8px 24px rgba(0, 0, 0, 0.10), -1px 2px 6px rgba(0, 0, 0, 0.05) !important;
   backdrop-filter: blur(10px) !important;
   -webkit-backdrop-filter: blur(10px) !important;
   cursor: pointer !important;
@@ -1439,28 +1439,35 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
 }
 
 .doomfilter-edge-tab-img {
-  width: 32px !important;
-  height: 32px !important;
+  width: 34px !important;
+  height: 34px !important;
+  border-radius: 9px !important;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.22) !important;
   pointer-events: none !important;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
+
+.doomfilter-edge-tab:hover .doomfilter-edge-tab-img { transform: scale(1.05) !important; }
+.doomfilter-edge-tab:active .doomfilter-edge-tab-img { transform: scale(0.94) !important; }
 
 .doomfilter-edge-tip {
   position: absolute !important;
-  right: calc(100% + 10px) !important;
+  right: calc(100% + 8px) !important;
   top: 50% !important;
-  transform: translateY(-50%) !important;
-  padding: 6px 11px !important;
+  transform: translateY(-50%) translateX(6px) !important;
+  padding: 7px 12px !important;
   border-radius: 9px !important;
   border: none !important;
   background: #4B4E53 !important;
   color: #FFFFFF !important;
   font-size: 13px !important;
   font-weight: 500 !important;
+  letter-spacing: 0.02em !important;
   white-space: nowrap !important;
   opacity: 0 !important;
   pointer-events: none !important;
-  transition: opacity 0.18s ease !important;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18) !important;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
 }
 
 .doomfilter-edge-tip::after {
@@ -1476,7 +1483,10 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
   transform: rotate(45deg) !important;
 }
 
-.doomfilter-edge-tab:hover .doomfilter-edge-tip { opacity: 1 !important; }
+.doomfilter-edge-tab:hover .doomfilter-edge-tip {
+  opacity: 1 !important;
+  transform: translateY(-50%) translateX(0) !important;
+}
 
 @media (prefers-reduced-motion: reduce) {
   .doomfilter-checkpoint-sticker,

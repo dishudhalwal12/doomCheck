@@ -271,6 +271,8 @@
     els.previewFallbackLabel = document.getElementById("previewFallbackLabel");
     els.badgeCheckIcon = document.getElementById("badgeCheckIcon");
     els.badgeAlertIcon = document.getElementById("badgeAlertIcon");
+    els.resultStatusCheck = document.getElementById("resultStatusCheck");
+    els.resultStatusAlert = document.getElementById("resultStatusAlert");
     els.resultSummaryText = document.getElementById("resultSummaryText");
     els.resultFooterTitle = document.getElementById("resultFooterTitle");
     els.resultChips = document.getElementById("resultChips");
@@ -475,7 +477,7 @@
     if (app) {
       app.dataset.phase = phase;
     }
-    if (phase === "idle") {
+    if (phase === "idle" || phase === "scanning") {
       setHeroTone("safe");
     }
     placeActionButtons(phase);
@@ -503,12 +505,22 @@
     if (els.heroCard) {
       els.heroCard.dataset.tone = danger ? "crimson" : "emerald";
     }
-    if (els.badgeCheckIcon) {
-      els.badgeCheckIcon.hidden = danger;
+    // SVG elements: the hidden IDL property does not reflect to the
+    // attribute in every engine, so toggle the attribute explicitly
+    // (and the property too, for DOM stubs without removeAttribute).
+    function setSvgHidden(el, hide) {
+      if (!el) return;
+      if (hide) {
+        if (typeof el.setAttribute === "function") el.setAttribute("hidden", "");
+      } else if (typeof el.removeAttribute === "function") {
+        el.removeAttribute("hidden");
+      }
+      el.hidden = hide;
     }
-    if (els.badgeAlertIcon) {
-      els.badgeAlertIcon.hidden = !danger;
-    }
+    setSvgHidden(els.badgeCheckIcon, danger);
+    setSvgHidden(els.badgeAlertIcon, !danger);
+    setSvgHidden(els.resultStatusCheck, danger);
+    setSvgHidden(els.resultStatusAlert, !danger);
   }
 
   function renderResultChips() {
@@ -558,12 +570,12 @@
       var el = document.createElement("div");
       el.className = "df-chip is-" + chip.kind;
       el.style.animationDelay = String(index * 55) + "ms";
+      el.appendChild(document.createTextNode(chip.text));
       var icon = document.createElement("span");
       icon.className = "df-chip-icon";
       icon.setAttribute("aria-hidden", "true");
       icon.textContent = chip.kind === "risk" ? "!" : chip.kind === "safe" ? "\u2713" : "\u2022";
       el.appendChild(icon);
-      el.appendChild(document.createTextNode(chip.text));
       container.appendChild(el);
     });
   }
