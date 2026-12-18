@@ -18,9 +18,11 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import urllib.error
@@ -297,10 +299,26 @@ def _fetch_youtube_transcript_fallbacks(
     caption_error: TranscriptUnavailableError | None,
     fallback_segments: Sequence[dict[str, Any]] | None,
     *,
+    ip_blocked: bool = False,
     warn_callback: Any | None = None,
     video_title: str | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
-    """yt-dlp subtitles, then signed timedtext, trusted hint, then Whisper."""
+    """yt-dlp subtitles, then signed timedtext, trusted hint, then Whisper.
+
+    On an IP-level caption block those two caption retries burn ~13s on
+    identical 429s, so ``ip_blocked=True`` short-circuits straight to the
+    trusted hint / Whisper audio path.
+    """
+    if ip_blocked:
+        logger.info(
+            "IP-blocked caption path for %s: skipping yt-dlp subtitles and "
+            "timedtext retries, going straight to hint/Whisper.",
+            video_id,
+        )
+        return _transcript_hint_or_whisper(
+            url, caption_error, fallback_segments, warn_callback=warn_callback,
+            video_title=video_title,
+        )
     try:
         segments = _fetch_ytdlp_subtitles(url)
         _log_caption_density(url, "yt_dlp_subtitles", _caption_density(segments))
@@ -346,6 +364,7 @@ def fetch_transcript_with_source(
     ``extension_hint`` (client-supplied), or ``whisper``. Callers use this to
     avoid persisting client-hint-derived results into the shared cache.
     """
+    ip_blocked = False
     platform, video_id = classify_video_url(url)
     # Browser-first: a healthy extension-supplied transcript (>=10 segments)
     # wins instantly, skipping every Python-side YouTube caption call (and
@@ -416,6 +435,7 @@ def fetch_transcript_with_source(
                 # IP-level block: sparse/any-language retries on the same IP
                 # will fail identically — short-circuit to yt-dlp/Whisper.
                 skip_any_language = True
+                ip_blocked = True
                 logger.info(
                     "YouTube caption API IP-blocked for %s (%s); skipping "
                     "sparse/any-language retries, going straight to fallbacks.",
@@ -432,7 +452,7 @@ def fetch_transcript_with_source(
         if skip_any_language:
             return _fetch_youtube_transcript_fallbacks(
                 url, video_id, caption_error, fallback_segments, warn_callback=warn_callback,
-                video_title=video_title,
+                video_title=video_title, ip_blocked=ip_blocked,
             )
 
         try:
@@ -1578,11 +1598,37 @@ def _get_whisper_model_locked() -> Any:
 
     model_name = os.getenv("WHISPER_MODEL", "base").strip() or "base"
     revision = WHISPER_MODEL_REVISIONS.get(model_name)
+    # WHISPER_DEVICE: explicit cpu/mps/cuda, or "auto" (default). On Apple
+    # Silicon, ctranslate2's MPS backend is ~2x faster than CPU int8; try
+    # it first and fall back cleanly on unsupported-op errors.
+    requested_device = os.getenv("WHISPER_DEVICE", "auto").strip().lower() or "auto"
     try:
         whisper_kwargs: dict[str, Any] = {"device": "cpu", "compute_type": "int8"}
+        if requested_device == "mps" or (
+            requested_device == "auto"
+            and sys.platform == "darwin"
+            and "arm" in platform.machine().lower()
+        ):
+            whisper_kwargs = {"device": "mps", "compute_type": "float32"}
+        elif requested_device not in ("auto", "cpu"):
+            whisper_kwargs = {"device": requested_device, "compute_type": "float32"}
         if revision:
             whisper_kwargs["revision"] = revision
-        _WHISPER_MODEL = WhisperModel(model_name, **whisper_kwargs)
+        try:
+            _WHISPER_MODEL = WhisperModel(model_name, **whisper_kwargs)
+        except Exception:
+            if whisper_kwargs.get("device") == "mps":
+                logger.warning("Whisper MPS backend unavailable; falling back to CPU int8.")
+                whisper_kwargs = {"device": "cpu", "compute_type": "int8"}
+                if revision:
+                    whisper_kwargs["revision"] = revision
+                _WHISPER_MODEL = WhisperModel(model_name, **whisper_kwargs)
+            else:
+                raise
+        logger.info(
+            "Whisper model '%s' loaded on device=%s compute=%s",
+            model_name, whisper_kwargs.get("device"), whisper_kwargs.get("compute_type"),
+        )
     except Exception as exc:
         cleaned = _clean_error(exc, 220)
         raise TranscriptUnavailableError(
