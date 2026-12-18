@@ -391,6 +391,64 @@
     });
   }
 
+  async function readDeepfakeStream(response, state, tabId, url) {
+    var reader = response.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = "";
+    var collectedSteps = [];
+    state.steps = collectedSteps;
+    async function handleLine(line) {
+      var event = null;
+      try { event = JSON.parse(line); } catch (error) { return null; }
+      if (!event || typeof event !== "object") return null;
+      if (event.type === "step") {
+        collectedSteps.push({
+          step_id: String(event.step_id || ""),
+          status: String(event.status || "running"),
+          message: String(event.message || ""),
+          elapsed_sec: Number(event.elapsed_sec) || 0
+        });
+        if (collectedSteps.length > 40) collectedSteps.splice(0, collectedSteps.length - 40);
+        state.updatedAt = Date.now();
+        persistDeepfake(state, null).catch(function () {});
+        notifyTab(tabId, {
+          type: "DOOMFILTER_SCAN_PROGRESS",
+          videoId: videoIdFromUrl(url || ""),
+          scan: {
+            status: "running",
+            videoId: videoIdFromUrl(url || ""),
+            startedAt: state.startedAt,
+            armed: 0,
+            steps: collectedSteps.slice()
+          }
+        });
+        return null;
+      }
+      if (event.type === "result") return event.payload || null;
+      if (event.type === "error") throw new Error(String(event.detail || "Deepfake stream failed."));
+      return null;
+    }
+    while (true) {
+      var chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      var newlineIndex = 0;
+      while ((newlineIndex = buffer.indexOf("\n")) !== -1) {
+        var line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        if (!line) continue;
+        var payload = await handleLine(line);
+        if (payload) return payload;
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      var tailPayload = await handleLine(buffer.trim());
+      if (tailPayload) return tailPayload;
+    }
+    return null;
+  }
+
   async function startDeepfakeScan(request) {
     var tabId = request.tabId;
     if (tabId === undefined || tabId === null) tabId = request.senderTabId;
@@ -441,18 +499,34 @@
         } catch (error) { apiKey = ""; }
       }
       if (apiKey) headers["X-API-Key"] = String(apiKey);
-      var response = await fetch(BACKEND_URL + "/analyze-deepfake", {
+      var data = null;
+      var streamResponse = await fetch(BACKEND_URL + "/analyze-deepfake/stream", {
         method: "POST",
         headers: headers,
         body: JSON.stringify(payload),
         signal: controller.signal,
         cache: "no-store"
       });
-      var data = null;
-      try { data = await response.json(); } catch (error) { data = null; }
-      if (!response.ok || !data || typeof data !== "object") {
-        var detail = data && data.detail ? String(data.detail) : "Backend returned HTTP " + response.status + ".";
-        throw new Error(detail);
+      if (streamResponse.ok && streamResponse.body && typeof streamResponse.body.getReader === "function") {
+        data = await readDeepfakeStream(streamResponse, state, tabId, url);
+      } else if (streamResponse.ok) {
+        try { data = await streamResponse.json(); } catch (error) { data = null; }
+      }
+      if (!data || typeof data !== "object") {
+        // Backward-compatible JSON endpoint fallback (older backends, or a
+        // stream that ended without a result event).
+        var response = await fetch(BACKEND_URL + "/analyze-deepfake", {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+          cache: "no-store"
+        });
+        try { data = await response.json(); } catch (error) { data = null; }
+        if (!response.ok || !data || typeof data !== "object") {
+          var detail = data && data.detail ? String(data.detail) : "Backend returned HTTP " + response.status + ".";
+          throw new Error(detail);
+        }
       }
       state.status = "complete";
       state.data = data;

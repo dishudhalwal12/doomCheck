@@ -158,5 +158,67 @@ check("content waits two rAFs before tab shots (nextTwoFrames pre-shot)",
   /await nextTwoFrames\(\);\s*\n\s*var targets/.test(contentSrc) || contentSrc.includes("await nextTwoFrames()"));
 check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
 
+// Sniffer: XHR arraybuffer/json body capture + get_transcript spy (vm stubs).
+{
+  class FakeXHR {
+    constructor() { this.listeners = {}; this.responseType = ""; this.response = null; this.responseText = ""; }
+    open(method, url) { this.__url = url; }
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    __fire(type) { if (this.listeners[type]) this.listeners[type](); }
+  }
+  const sandbox2 = {
+    console,
+    XMLHttpRequest: FakeXHR,
+    fetch: async () => { throw new Error("unused"); },
+    performance: { getEntriesByType: () => [] },
+    URLSearchParams,
+    TextDecoder,
+    ArrayBuffer,
+    addEventListener: () => {}
+  };
+  sandbox2.window = sandbox2;
+  sandbox2.location = { search: "?v=dQw4w9WgXcQ", pathname: "/watch", href: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" };
+  vm.createContext(sandbox2);
+  vm.runInContext(readFileSync(join(extDir, "yt_pot_sniffer.js"), "utf8"), sandbox2, { filename: "yt_pot_sniffer.js" });
+  check("sniffer exposes body decoder", typeof sandbox2.__doomfilterDecodeBody === "function");
+  const jsonBody = JSON.stringify({ events: [{ tStartMs: 0, segs: [{ utf8: "hello world this is caption text" }] }] });
+  const buf = new TextEncoder().encode(jsonBody).buffer;
+  check("sniffer decodes arraybuffer timedtext", sandbox2.__doomfilterDecodeBody({ response: buf, responseType: "arraybuffer", responseText: "" }) === jsonBody);
+  check("sniffer decodes json timedtext", sandbox2.__doomfilterDecodeBody({ response: { events: [1, 2, 3] }, responseType: "json", responseText: "" }) === JSON.stringify({ events: [1, 2, 3] }));
+  const xhr = new FakeXHR();
+  xhr.open("GET", "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&pot=abc");
+  xhr.responseType = "arraybuffer";
+  xhr.response = buf;
+  xhr.__fire("load");
+  check("sniffer caches arraybuffer timedtext body", Boolean(sandbox2.__doomfilterPotBodies && sandbox2.__doomfilterPotBodies.dQw4w9WgXcQ && sandbox2.__doomfilterPotBodies.dQw4w9WgXcQ.text === jsonBody));
+  const xhr2 = new FakeXHR();
+  xhr2.open("POST", "https://www.youtube.com/youtubei/v1/get_transcript?key=xyz");
+  xhr2.responseType = "json";
+  xhr2.response = { actions: [{ updateEngagementPanelAction: {} }], marker: "x".repeat(60) };
+  xhr2.__fire("load");
+  check("sniffer caches get_transcript body", Boolean(sandbox2.__doomfilterTranscriptBodies && sandbox2.__doomfilterTranscriptBodies.dQw4w9WgXcQ));
+}
+
+// Native transcript panel timestamp parsing (extracted pure helper).
+{
+  const startIdx = popupSrc.indexOf("function parseTranscriptPanelTimestamp");
+  check("popup defines panel timestamp parser", startIdx !== -1);
+  if (startIdx !== -1) {
+    const endIdx = popupSrc.indexOf("function parseTranscriptPanelDom", startIdx);
+    const fnText = popupSrc.slice(startIdx, endIdx);
+    const sandbox3 = {};
+    vm.createContext(sandbox3);
+    vm.runInContext(fnText + "\nthis.__parseTs = parseTranscriptPanelTimestamp;", sandbox3);
+    check("panel timestamp 1:02", sandbox3.__parseTs("1:02") === 62);
+    check("panel timestamp 1:02:05", sandbox3.__parseTs("1:02:05") === 3725);
+    check("panel timestamp 12:34:56", sandbox3.__parseTs("12:34:56") === 45296);
+    check("panel timestamp garbage is null", sandbox3.__parseTs("soon") === null);
+  }
+  check("popup wires transcript-panel tier", popupSrc.includes("transcript-panel") && popupSrc.includes("harvestTranscriptPanel"));
+  check("popup tier2 sends visitor-id headers", popupSrc.includes("X-Goog-Visitor-Id") && popupSrc.includes("X-YouTube-Client-Name"));
+  check("overlay keeps panel harvest subtle", readExt("overlay.css").includes("doomfilter-transcript-harvest"));
+  check("background consumes deepfake NDJSON stream", backgroundSrc.includes("/analyze-deepfake/stream") && backgroundSrc.includes("readDeepfakeStream"));
+}
+
 console.log(`extension_harness: ${passes} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);

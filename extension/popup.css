@@ -632,6 +632,28 @@ input {
   color: var(--df-emerald);
 }
 
+.model-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 100%;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--df-muted);
+}
+
+.model-breakdown:empty {
+  display: none;
+}
+
+.model-breakdown-line.is-error {
+  color: #FB7185;
+}
+
+.model-breakdown-line.is-ran {
+  color: var(--df-text);
+}
+
 /* Toggle row ----------------------------------------------------------------- */
 
 .toggle-row {

@@ -85,7 +85,7 @@ async function testSniffer() {
   // XHR spy caches too.
   const xhr = new windowObj.XMLHttpRequest();
   xhr.open("GET", "https://www.youtube.com/api/timedtext?v=ZZZZZZZZZZZ&lang=hi&pot=P2");
-  xhr.triggerLoad("<xml>hi</xml>");
+  xhr.triggerLoad('<transcript><p t="0" d="1000">hello captions from xhr body</p></transcript>');
   if (!bodies["ZZZZZZZZZZZ"]) fail("XHR timedtext body not cached");
 
   // Eviction: bodies capped to last 3 videos.

@@ -3329,7 +3329,9 @@
     "LIP-SYNC MISMATCH": true,
     "SYNTHETIC ARTIFACTS": true,
     "AI METADATA / C2PA": true,
-    "PLATFORM AI LABEL": true
+    "PLATFORM AI LABEL": true,
+    "MODEL DISAGREEMENT": true,
+    "SINGLE MODEL SIGNAL": true
   };
 
   function positionHostToVideo(host, video) {
@@ -3814,6 +3816,26 @@
       });
       card.appendChild(tagRow);
     }
+    var trace = analysis && Array.isArray(analysis.model_trace) ? analysis.model_trace : [];
+    if (trace.length) {
+      var breakdown = createEl("div", "doomfilter-roi-result-breakdown");
+      trace.forEach(function (entry) {
+        var scoreText = entry && typeof entry.score === "number"
+          ? Math.round(Math.max(0, Math.min(1, entry.score)) * 100) + "% "
+          : "";
+        var msText = entry && typeof entry.latency_ms === "number" && entry.latency_ms > 0
+          ? " (" + entry.latency_ms + "ms)" : "";
+        var line = createEl(
+          "div",
+          "doomfilter-roi-result-breakdown-line is-" + String((entry && entry.status) || "unknown"),
+          String((entry && entry.model) || "Model") + ": " + scoreText +
+            String((entry && entry.status) || "") +
+            (entry && entry.detail ? " \u2014 " + String(entry.detail) : "") + msText
+        );
+        breakdown.appendChild(line);
+      });
+      card.appendChild(breakdown);
+    }
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "doomfilter-roi-result-close";
@@ -3970,6 +3992,7 @@
           duration: Number.isFinite(pingDuration) ? pingDuration : null,
           currentTime: pingVideo ? Number(pingVideo.currentTime) || 0 : 0,
           resolvedVideoUrl: resolveActiveVideoPermalink(),
+          ccOn: Boolean((function () { try { var b = document.querySelector(".ytp-subtitles-button"); return b && b.getAttribute("aria-pressed") === "true"; } catch (error) { return false; } })()),
           platform: platformForCurrentHost(),
           isLive: Boolean(pingVideo && (!Number.isFinite(pingDuration) || pingDuration <= 0))
         });

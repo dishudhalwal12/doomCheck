@@ -29,7 +29,9 @@
 
   var potUrls = root.__doomfilterPotUrls || (root.__doomfilterPotUrls = {});
   var potBodies = root.__doomfilterPotBodies || (root.__doomfilterPotBodies = {});
+  var transcriptBodies = root.__doomfilterTranscriptBodies || (root.__doomfilterTranscriptBodies = {});
   var bodyVideoOrder = [];
+  var transcriptVideoOrder = [];
 
   function videoIdFromTimedtextUrl(url) {
     var text = String(url || "");
@@ -68,9 +70,49 @@
     }
   }
 
+  function currentPageVideoId() {
+    try {
+      var fromQuery = new URLSearchParams(window.location.search).get("v");
+      if (fromQuery) return fromQuery;
+      var parts = String(window.location.pathname || "").split("/").filter(Boolean);
+      if (parts.length >= 2 && ["shorts", "live", "embed", "v"].indexOf(parts[0]) !== -1) return parts[1];
+    } catch (error) { /* ignore */ }
+    return null;
+  }
+
+  // Decode an XHR response body across responseTypes. YouTube's player
+  // fetches timedtext with responseType "arraybuffer" or "json" as often as
+  // "text"; all three must be captured or Tier 1a starves.
+  function decodeResponseText(xhr) {
+    try {
+      var response = xhr.response;
+      if (typeof response === "string" && response) {
+        return response;
+      }
+      if (response && typeof response === "object") {
+        if (typeof ArrayBuffer !== "undefined" &&
+            (response instanceof ArrayBuffer ||
+             (typeof ArrayBuffer.isView === "function" && ArrayBuffer.isView(response)))) {
+          return new TextDecoder("utf-8").decode(response);
+        }
+        if (xhr.responseType === "json") {
+          return JSON.stringify(response);
+        }
+      }
+      if (xhr.responseType === "text" || !xhr.responseType) {
+        return String(xhr.responseText || "");
+      }
+      if (typeof xhr.responseText === "string" && xhr.responseText) {
+        return xhr.responseText;
+      }
+    } catch (error) { /* ignore */ }
+    return "";
+  }
+  root.__doomfilterDecodeBody = decodeResponseText;
+
   function recordBody(videoId, url, text) {
     try {
-      if (!videoId || !text) {
+      if (!videoId || !text || String(text).length < 40 || String(text).indexOf("<transcript_list") !== -1) {
         return;
       }
       potBodies[videoId] = { text: String(text), url: String(url || ""), at: Date.now() };
@@ -86,6 +128,25 @@
     } catch (error) {
       /* ignore */
     }
+  }
+
+  function recordTranscriptBody(text, url) {
+    try {
+      var videoId = currentPageVideoId();
+      if (!videoId || !text || String(text).length < 40) {
+        return;
+      }
+      transcriptBodies[videoId] = { text: String(text), url: String(url || ""), at: Date.now() };
+      var existing = transcriptVideoOrder.indexOf(videoId);
+      if (existing !== -1) {
+        transcriptVideoOrder.splice(existing, 1);
+      }
+      transcriptVideoOrder.push(videoId);
+      while (transcriptVideoOrder.length > MAX_BODY_VIDEOS) {
+        var evict = transcriptVideoOrder.shift();
+        delete transcriptBodies[evict];
+      }
+    } catch (error) { /* ignore */ }
   }
 
   function sweepEntries() {
@@ -143,13 +204,18 @@
             url = input.url;
           }
           var videoId = videoIdFromTimedtextUrl(url);
-          if (videoId && result && typeof result.then === "function") {
+          var isGetTranscript = url.indexOf("/youtubei/v1/get_transcript") !== -1;
+          if ((videoId || isGetTranscript) && result && typeof result.then === "function") {
             result.then(function (response) {
               try {
                 var readable = response && typeof response.clone === "function" ? response.clone() : response;
                 if (readable && typeof readable.text === "function") {
                   readable.text().then(function (text) {
-                    recordBody(videoId, url, text);
+                    if (isGetTranscript) {
+                      recordTranscriptBody(text, url);
+                    } else {
+                      recordBody(videoId, url, text);
+                    }
                   }, function () {});
                 }
               } catch (error) {
@@ -177,17 +243,17 @@
         try {
           this.__doomfilterUrl = String(url || "");
           var videoId = videoIdFromTimedtextUrl(this.__doomfilterUrl);
-          if (videoId && typeof this.addEventListener === "function") {
+          var isGetTranscriptXhr = this.__doomfilterUrl.indexOf("/youtubei/v1/get_transcript") !== -1;
+          if ((videoId || isGetTranscriptXhr) && typeof this.addEventListener === "function") {
             var self = this;
             this.addEventListener("load", function () {
               try {
-                var text = "";
-                if (self.responseType === "text" || !self.responseType) {
-                  text = String(self.responseText || "");
-                } else if (typeof self.response === "string") {
-                  text = self.response;
+                var text = decodeResponseText(self);
+                if (isGetTranscriptXhr) {
+                  recordTranscriptBody(text, self.__doomfilterUrl);
+                } else {
+                  recordBody(videoId, self.__doomfilterUrl, text);
                 }
-                recordBody(videoId, self.__doomfilterUrl, text);
               } catch (error) {
                 /* ignore */
               }

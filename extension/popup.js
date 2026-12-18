@@ -251,6 +251,7 @@
     els.lipSyncValue = document.getElementById("lipSyncValue");
     els.forensicTags = document.getElementById("forensicTags");
     els.forensicPlain = document.getElementById("forensicPlain");
+    els.modelBreakdown = document.getElementById("modelBreakdown");
     els.verdictReportPanel = document.getElementById("verdictReportPanel");
     els.verdictSummaryPill = document.getElementById("verdictSummaryPill");
     els.verdictReportList = document.getElementById("verdictReportList");
@@ -402,6 +403,9 @@
       els.forensicPlain.textContent = "";
       els.forensicPlain.hidden = true;
     }
+    if (els.modelBreakdown) {
+      els.modelBreakdown.textContent = "";
+    }
   }
 
   var FORENSIC_RISK_TAGS = {
@@ -411,8 +415,33 @@
     "LIP-SYNC MISMATCH": true,
     "SYNTHETIC ARTIFACTS": true,
     "AI METADATA / C2PA": true,
-    "PLATFORM AI LABEL": true
+    "PLATFORM AI LABEL": true,
+    "MODEL DISAGREEMENT": true,
+    "SINGLE MODEL SIGNAL": true
   };
+
+  function renderModelBreakdown(analysis) {
+    if (!els.modelBreakdown) {
+      return;
+    }
+    els.modelBreakdown.textContent = "";
+    var trace = analysis && Array.isArray(analysis.model_trace) ? analysis.model_trace : [];
+    trace.forEach(function (entry) {
+      var line = document.createElement("div");
+      line.className = "model-breakdown-line is-" + String((entry && entry.status) || "unknown");
+      var scoreText = entry && typeof entry.score === "number"
+        ? Math.round(Math.max(0, Math.min(1, entry.score)) * 100) + "% "
+        : "";
+      var msText = entry && typeof entry.latency_ms === "number" && entry.latency_ms > 0
+        ? " (" + entry.latency_ms + "ms)"
+        : "";
+      line.textContent =
+        String((entry && entry.model) || "Model") + ": " + scoreText +
+        String((entry && entry.status) || "") +
+        (entry && entry.detail ? " \u2014 " + String(entry.detail) : "") + msText;
+      els.modelBreakdown.appendChild(line);
+    });
+  }
 
   function renderForensicTags(analysis) {
     if (els.forensicTags) {
@@ -431,6 +460,7 @@
       els.forensicPlain.textContent = plain ? plain + (reason ? " \u2014 " + reason : "") : "";
       els.forensicPlain.hidden = !plain;
     }
+    renderModelBreakdown(analysis);
   }
 
   function setForensicsAnalyzing() {
@@ -1616,6 +1646,108 @@
         }
       }
 
+      function parseTranscriptPanelTimestamp(text) {
+        var m = /(\d+):(\d{2})(?::(\d{2}))?/.exec(String(text || ""));
+        if (!m) {
+          return null;
+        }
+        if (m[3] !== undefined) {
+          return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+        }
+        return Number(m[1]) * 60 + Number(m[2]);
+      }
+      function parseTranscriptPanelDom() {
+        var rows = document.querySelectorAll("ytd-transcript-segment-renderer");
+        var out = [];
+        for (var r = 0; r < rows.length; r += 1) {
+          var row = rows[r];
+          var tsEl = row.querySelector(".segment-timestamp");
+          var textEl = row.querySelector(".segment-text");
+          var start = parseTranscriptPanelTimestamp(tsEl ? tsEl.textContent : "");
+          var text = textEl ? String(textEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+          if (start !== null && text) {
+            out.push({ start: start, end: null, text: text });
+          }
+        }
+        out.sort(function (a, b) { return a.start - b.start; });
+        for (var i = 0; i < out.length; i += 1) {
+          var next = out[i + 1];
+          out[i].end = next && next.start > out[i].start ? next.start : out[i].start + 2;
+        }
+        return out;
+      }
+      async function harvestTranscriptPanel(panelVideoId) {
+        var existing = parseTranscriptPanelDom();
+        if (existing.length >= 3) {
+          return existing;
+        }
+        var savedY = window.scrollY || 0;
+        var openedByUs = false;
+        var harvestClassAdded = false;
+        try {
+          document.documentElement.classList.add("doomfilter-transcript-harvest");
+          harvestClassAdded = true;
+          function findTranscriptButton() {
+            return document.querySelector("ytd-video-description-transcript-section-renderer button")
+              || document.querySelector('button[aria-label*="transcript" i]')
+              || document.querySelector('button[aria-label*="Transcript" i]');
+          }
+          var button = findTranscriptButton();
+          if (!button) {
+            var expand = document.querySelector("#description #expand")
+              || document.querySelector("ytd-text-inline-expander #expand")
+              || document.querySelector("#expand");
+            if (expand) {
+              try { expand.click(); } catch (expandError) { /* ignore */ }
+              await new Promise(function (resolve) { setTimeout(resolve, 300); });
+              button = findTranscriptButton();
+            }
+          }
+          if (!button) {
+            return [];
+          }
+          try { button.scrollIntoView({ block: "center" }); } catch (scrollError) { /* ignore */ }
+          try {
+            button.click();
+            openedByUs = true;
+          } catch (clickError) {
+            return [];
+          }
+          var harvestDeadline = Date.now() + 2500;
+          while (Date.now() < harvestDeadline) {
+            var domSegments = parseTranscriptPanelDom();
+            if (domSegments.length >= 3) {
+              return domSegments;
+            }
+            var sniffed = window.__doomfilterTranscriptBodies && window.__doomfilterTranscriptBodies[panelVideoId];
+            if (sniffed && sniffed.text) {
+              try {
+                var sniffedSegments = [];
+                collectTranscriptSegments(JSON.parse(sniffed.text), sniffedSegments, 0);
+                sniffedSegments.sort(function (a, b) { return a.start - b.start; });
+                if (sniffedSegments.length >= 3) {
+                  return sniffedSegments;
+                }
+              } catch (sniffError) { /* keep polling DOM */ }
+            }
+            await new Promise(function (resolve) { setTimeout(resolve, 80); });
+          }
+          return parseTranscriptPanelDom();
+        } finally {
+          if (openedByUs) {
+            var closeBtn = document.querySelector('button[aria-label*="Close transcript" i]')
+              || document.querySelector('ytd-engagement-panel-section-list-renderer button[aria-label*="Close" i]');
+            if (closeBtn) {
+              try { closeBtn.click(); } catch (closeError) { /* ignore */ }
+            }
+          }
+          if (harvestClassAdded) {
+            try { document.documentElement.classList.remove("doomfilter-transcript-harvest"); } catch (classError) { /* ignore */ }
+          }
+          try { window.scrollTo(0, savedY); } catch (scrollRestoreError) { /* ignore */ }
+        }
+      }
+
       try {
         var videoId = pageVideoId();
         if (!videoId) {
@@ -1635,6 +1767,35 @@
           }
         } catch (bodyError) {
           failures.push("tier1-cached-body-error");
+        }
+
+        // Tier 1.5: native transcript panel / sniffed get_transcript body.
+        // YouTube's own UI signs these first-party, so this tier is immune
+        // to the timedtext refetch 429s and manual get_transcript 400s.
+        try {
+          var panelSegments = parseTranscriptPanelDom();
+          if (panelSegments.length >= 3) {
+            return { segments: panelSegments, source: "transcript-panel", debugReason: "panel-dom" };
+          }
+          var sniffedTranscript = window.__doomfilterTranscriptBodies && window.__doomfilterTranscriptBodies[videoId];
+          if (sniffedTranscript && sniffedTranscript.text) {
+            try {
+              var sniffedSegments2 = [];
+              collectTranscriptSegments(JSON.parse(sniffedTranscript.text), sniffedSegments2, 0);
+              sniffedSegments2.sort(function (a, b) { return a.start - b.start; });
+              if (sniffedSegments2.length >= 3) {
+                return { segments: sniffedSegments2, source: "get_transcript-sniffed", debugReason: "sniffed-get_transcript" };
+              }
+            } catch (sniffParseError) {
+              failures.push("panel-sniff-parse");
+            }
+          }
+          var harvestedSegments = await harvestTranscriptPanel(videoId);
+          if (harvestedSegments.length >= 3) {
+            return { segments: harvestedSegments, source: "transcript-panel", debugReason: "panel-harvest" };
+          }
+        } catch (panelError) {
+          failures.push("panel-error");
         }
 
         // Tier 1b: captured &pot=-signed timedtext URL (auto-mint CC if off).
@@ -1663,8 +1824,8 @@
             ccButton = null;
           }
           var ccWasOn = Boolean(ccButton && ccButton.getAttribute("aria-pressed") === "true");
-          if (ccButton && !ccWasOn) {
-            var mintDeadline = Date.now() + 1200;
+          if (ccButton) {
+            var mintDeadline = Date.now() + 2000;
             try {
               document.documentElement.classList.add("doomfilter-cc-minting");
               var playerEl = document.getElementById("movie_player");
@@ -1677,9 +1838,20 @@
                 } catch (loadError) { /* fall through to click */ }
               }
               try {
-                ccButton.click();
+                if (ccWasOn) {
+                  // CC already on but no usable capture: toggle off -> on so
+                  // the player refetches timedtext fresh (sniffer captures
+                  // the new arraybuffer/json body; zero manual refetch).
+                  ccButton.click();
+                  await new Promise(function (resolve) { setTimeout(resolve, 250); });
+                  var ccOffButton = document.querySelector(".ytp-subtitles-button");
+                  if (ccOffButton && ccOffButton.getAttribute("aria-pressed") !== "true") {
+                    ccOffButton.click();
+                  }
+                } else {
+                  ccButton.click();
+                }
               } catch (clickError) { /* ignore */ }
-              // If the first click landed before the module mounted, retry once.
               await new Promise(function (resolve) { setTimeout(resolve, 250); });
               try {
                 var ccAfterFirst = document.querySelector(".ytp-subtitles-button");
@@ -1688,6 +1860,13 @@
                 }
               } catch (retryError) { /* ignore */ }
               while (Date.now() < mintDeadline) {
+                var mintedBody = window.__doomfilterPotBodies && window.__doomfilterPotBodies[videoId];
+                if (mintedBody && mintedBody.text) {
+                  var mintedSegments = parseTimedtextBody(mintedBody.text);
+                  if (mintedSegments.length >= 3) {
+                    return { segments: mintedSegments, source: "pot-body", debugReason: "minted-body" };
+                  }
+                }
                 candidates = collectPotCandidates(videoId);
                 if (candidates.length) {
                   break;
@@ -1699,8 +1878,11 @@
             } finally {
               try {
                 var ccNow = document.querySelector(".ytp-subtitles-button");
-                if (ccNow && ccNow.getAttribute("aria-pressed") === "true") {
-                  ccNow.click();
+                if (ccNow) {
+                  var ccPressedNow = ccNow.getAttribute("aria-pressed") === "true";
+                  if (ccPressedNow !== ccWasOn) {
+                    ccNow.click();
+                  }
                 }
               } catch (restoreError) { /* ignore */ }
               try {
@@ -1830,7 +2012,12 @@
                 {
                   method: "POST",
                   credentials: "include",
-                  headers: { "Content-Type": "application/json" },
+                  headers: {
+                    "Content-Type": "application/json",
+                    "X-Goog-Visitor-Id": (window.ytcfg && window.ytcfg.get && window.ytcfg.get("VISITOR_DATA")) || "",
+                    "X-YouTube-Client-Name": "1",
+                    "X-YouTube-Client-Version": (window.ytcfg && window.ytcfg.get && window.ytcfg.get("INNERTUBE_CLIENT_VERSION")) || "2.20240101.00.00"
+                  },
                   body: JSON.stringify({ context: context, params: params })
                 }
               );
@@ -1887,12 +2074,12 @@
       var timedOut = new Promise(function (resolve) {
         setTimeout(function () {
           resolve(null);
-        }, 8000);
+        }, 10000);
       });
       var result = await Promise.race([injection, timedOut]);
       var elapsedMs = Date.now() - startedAt;
       if (!result) {
-        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-8s", elapsedMs: elapsedMs };
+        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-10s", elapsedMs: elapsedMs };
       }
       var payload = result && result[0] ? result[0].result : null;
       if (!payload) {
@@ -1925,6 +2112,31 @@
     try {
       var response = await ext.tabs.sendMessage(tabId, { type: "DOOMFILTER_GET_LIVE_CAPTIONS" });
       var segments = sanitizeExtensionSegments(response && response.segments);
+      if (segments.length < 3) {
+        // Live-caption accumulation starts when first polled; when CC is
+        // visibly on, give the DOM captions up to ~3.5s to accumulate
+        // instead of failing on the first instant snapshot.
+        var ccOn = false;
+        try {
+          var pong = await ext.tabs.sendMessage(tabId, { type: "DOOMFILTER_PING" });
+          ccOn = Boolean(pong && pong.ccOn);
+        } catch (pingError) { ccOn = false; }
+        if (ccOn) {
+          var captionDeadline = Date.now() + 3500;
+          while (segments.length < 3 && Date.now() < captionDeadline) {
+            await new Promise(function (resolve) { setTimeout(resolve, 500); });
+            try {
+              response = await ext.tabs.sendMessage(tabId, { type: "DOOMFILTER_GET_LIVE_CAPTIONS" });
+            } catch (retryError) {
+              break;
+            }
+            var retrySegments = sanitizeExtensionSegments(response && response.segments);
+            if (retrySegments.length > segments.length) {
+              segments = retrySegments;
+            }
+          }
+        }
+      }
       var trackSource = response && response.transcript_source === "browser_text_tracks";
       return {
         segments: segments,
@@ -2696,6 +2908,9 @@
       return;
     }
     if (saved.status === "running") {
+      if (Array.isArray(saved.steps) && saved.steps.length) {
+        renderPipelineSteps(saved.steps);
+      }
       setStatus("loading", "Detecting deepfake\u2026", "A deepfake scan is running in the background for this video\u2026");
       stopDeepfakePoll();
       state.deepfakePollTimer = setInterval(function () {
@@ -2734,8 +2949,10 @@
     }
 
     // Precision flow: open the on-video ROI studio and close the popup so
-    // the whole player is unobstructed. Any injection/ack failure falls
-    // through to the background capture flow below.
+    // the whole player is unobstructed. Picker failures are explicit
+    // errors now — never a silent fallthrough to a different scan path.
+    var pickerOpened = false;
+    var pickerFailReason = "";
     try {
       await ensureContentScript(tab.id);
       var pickerAck = await ext.tabs.sendMessage(tab.id, {
@@ -2744,13 +2961,29 @@
         video_title: cleanVideoTitle(tab) || undefined,
         apiKey: state.apiKeyValue || undefined
       });
-      if (pickerAck && pickerAck.ok) {
-        window.close();
-        return;
+      pickerOpened = Boolean(pickerAck && pickerAck.ok);
+      if (!pickerOpened) {
+        pickerFailReason = (pickerAck && pickerAck.error) || "no playable video found on this tab";
       }
     } catch (pickerError) {
-      /* fall through to the popup-driven capture flow */
+      pickerFailReason = friendlyError(pickerError);
     }
+    if (pickerOpened) {
+      window.close();
+      return;
+    }
+    renderPipelineSteps([{
+      step_id: "roi",
+      status: "error",
+      message: "ROI picker failed to open: " + pickerFailReason,
+      elapsed_sec: 0
+    }]);
+    setStatus(
+      "error",
+      "ROI picker couldn't open",
+      pickerFailReason + " Reload the page, play the video, and try Detect Deepfake again."
+    );
+    return;
 
     var seq = ++state.actionSeq;
     var tabId = tab.id;
