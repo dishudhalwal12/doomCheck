@@ -2776,7 +2776,20 @@ def analyze_video_frames_base64(
     )
 
     if not face_entries:
-        return _base_analysis(
+        semantic_nf = _resolve_semantic_check(
+            include_factcheck=include_factcheck,
+            transcript_segments=transcript_segments,
+            transcript_source=transcript_source,
+            video_title=video_title,
+            page_metadata=page_metadata,
+            url=url,
+            start_sec=explicit_window[0] if explicit_window else None,
+            end_sec=explicit_window[1] if explicit_window else None,
+            fallback_times=decoded_timestamps,
+            trace=trace,
+            emit=_emit,
+        )
+        nf_result = _base_analysis(
             "COMPLETED", "NO_FACE_DETECTED", window,
             score=0.0, frames=len(decoded_frames),
             capture_source=capture_source, face_detected=False,
@@ -2784,6 +2797,9 @@ def analyze_video_frames_base64(
             selected_window_sec=selected_window,
             model_trace=trace, face_detector_used=face_detector_used,
         )
+        if semantic_nf is not None:
+            nf_result["semantic_check"] = semantic_nf
+        return nf_result
 
     # RAIW scores the (ROI-cropped) full frames (third AI-family; see _raiw_*).
     _raiw_started = time.monotonic()

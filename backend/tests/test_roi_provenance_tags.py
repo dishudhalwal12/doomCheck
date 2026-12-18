@@ -872,6 +872,37 @@ def test_gend_revision_pinned_and_prefetch_parity():
     assert svc._ffpp_enabled() is False  # FF++ retired from default path
 
 
+def test_semantic_runs_on_no_face_path(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+    import factcheck_service as fc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.5],
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}], fft=0.0,
+    )
+    monkeypatch.setattr(svc, "_detect_face_box", lambda frame: None)
+    monkeypatch.setattr(
+        fc, "verify_clip_authenticity_context",
+        lambda **kw: {
+            "status": "completed", "verdict": "VERIFIED_REAL_EVENT",
+            "credibility_risk": 0.1, "summary": "Confirmed real event.",
+            "spoken_excerpt": "x", "sources": [], "latency_ms": 3,
+        },
+    )
+    frames = [_jpeg_b64(cv2, np)]
+    result = svc.analyze_video_frames_base64(
+        frames, [5.0], "canvas", url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        video_title="A sufficiently long spoken title",
+        transcript_segments=[{"start": 4.0, "end": 6.0, "text": "spoken words inside the window"}],
+        include_factcheck=True,
+    )
+    assert result["verdict"] == "NO_FACE_DETECTED"
+    assert result["semantic_check"]["verdict"] == "VERIFIED_REAL_EVENT"
+    assert any(e["model"] == "Fact-Check Context" and e["status"] == "ran" for e in result["model_trace"])
+
+
 def test_ip_block_short_circuits_caption_retries(monkeypatch):
     import transcript_service as ts
 
