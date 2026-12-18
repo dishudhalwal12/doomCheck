@@ -230,6 +230,13 @@ class DeepfakeAnalysis(BaseModel):
     models_used: list[str] = Field(default_factory=list)
     capture_source: str | None = None
     face_detected: bool | None = None
+    forensic_tags: list[str] = Field(default_factory=list)
+    plain_verdict: str | None = None
+    plain_reason: str | None = None
+    provenance: dict[str, Any] | None = None
+    roi_applied: bool = False
+    selected_window_sec: list[float] | None = None
+    audio_clone_score: float | None = Field(default=None, ge=0, le=1)
 
 
 class TimelineResponse(BaseModel):
@@ -583,6 +590,46 @@ class AnalyzeDeepfakeRequest(BaseModel):
     # Extension-supplied authenticity signals (verified badge / author),
     # used only to raise the consensus bar for verified accounts.
     page_metadata: dict[str, Any] | None = None
+    start_sec: float | None = Field(default=None, ge=0)
+    end_sec: float | None = Field(default=None, gt=0)
+    crop_box: dict[str, Any] | None = None
+    # Opt-in targeted audio/lip-sync pass on [start_sec, end_sec]; default
+    # OFF so ROI scans stay fast (~2-3s) with zero yt-dlp dependency.
+    include_audio_lipsync: bool = False
+
+    @field_validator("crop_box", mode="after")
+    @classmethod
+    def _validate_crop_box(cls, value: Any) -> dict[str, float] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("crop_box must be an object with x, y, w, h")
+        keys = set(value.keys())
+        if keys != {"x", "y", "w", "h"}:
+            raise ValueError("crop_box requires exactly x, y, w, h")
+        cleaned: dict[str, float] = {}
+        for key in ("x", "y", "w", "h"):
+            try:
+                number = float(value[key])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"crop_box.{key} must be a number") from exc
+            if not math.isfinite(number) or number < 0.0 or number > 1.0:
+                raise ValueError(f"crop_box.{key} must be within [0.0, 1.0]")
+            cleaned[key] = number
+        if cleaned["w"] < 0.05 or cleaned["h"] < 0.05:
+            raise ValueError("crop_box w and h must be at least 0.05")
+        if cleaned["x"] + cleaned["w"] > 1.001 or cleaned["y"] + cleaned["h"] > 1.001:
+            raise ValueError("crop_box must fit inside the frame")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_time_range(self):
+        if self.start_sec is not None and self.end_sec is not None:
+            if not self.end_sec > self.start_sec:
+                raise ValueError("end_sec must be greater than start_sec")
+            if self.end_sec - self.start_sec > 120.0:
+                raise ValueError("selected range must not exceed 120 seconds")
+        return self
 
     @field_validator("capture_source", mode="before")
     @classmethod
@@ -599,6 +646,22 @@ class AnalyzeDeepfakeRequest(BaseModel):
         return stripped
 
 
+def _is_platform_family_host(url: str) -> bool:
+    """True for any YouTube/X/Twitter/Instagram URL (feed pages included)."""
+    from urllib.parse import urlparse
+
+    host = (urlparse(url or "").hostname or "").lower().rstrip(".")
+    roots = (
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+        "x.com",
+        "twitter.com",
+        "instagram.com",
+    )
+    return any(host == root or host.endswith(f".{root}") for root in roots)
+
+
 @app.post("/analyze-deepfake")
 def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request) -> dict:
     """Independent deepfake detection pipeline (no LLM / fact-check required).
@@ -612,7 +675,10 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
     try:
         classify_video_url(url)
     except UnsupportedUrlError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # Browser-frame scans may target feed pages (x.com/home, IG /reels/)
+        # because the evidence is the captured pixels, not the URL media.
+        if not (payload.video_frames and _is_platform_family_host(url)):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         if payload.video_frames:
@@ -638,11 +704,20 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
                 except (TypeError, ValueError):
                     ts_float = 0.0
                 valid_timestamps.append(ts_float if math.isfinite(ts_float) and ts_float >= 0 else 0.0)
-            extra_kwargs = (
-                {"page_metadata": payload.page_metadata}
-                if payload.page_metadata is not None
-                else {}
-            )
+            # Only forward non-default ROI/range kwargs so default scans keep
+            # the historical call shape (existing service fakes/clients).
+            extra_kwargs: dict[str, Any] = {}
+            if payload.crop_box is not None:
+                extra_kwargs["crop_box"] = payload.crop_box
+            if payload.start_sec is not None:
+                extra_kwargs["start_sec"] = payload.start_sec
+            if payload.end_sec is not None:
+                extra_kwargs["end_sec"] = payload.end_sec
+            if payload.include_audio_lipsync:
+                extra_kwargs["include_audio_lipsync"] = True
+                extra_kwargs["url"] = url
+            if payload.page_metadata is not None:
+                extra_kwargs["page_metadata"] = payload.page_metadata
             if valid_frames:
                 analysis = analyze_video_frames_base64(
                     valid_frames, valid_timestamps, payload.capture_source, **extra_kwargs
@@ -655,10 +730,14 @@ def analyze_deepfake_endpoint(payload: AnalyzeDeepfakeRequest, request: Request)
             # No frames at all: explicit yt-dlp full-scan path (the popup
             # surfaces an error instead of silently landing here when its
             # capture attempt produced nothing).
+            _full_kwargs: dict[str, Any] = {}
             if payload.page_metadata is not None:
-                analysis = analyze_deepfake_video_full(url, page_metadata=payload.page_metadata)
-            else:
-                analysis = analyze_deepfake_video_full(url)
+                _full_kwargs["page_metadata"] = payload.page_metadata
+            if payload.start_sec is not None and payload.end_sec is not None:
+                _full_kwargs["windows"] = [[payload.start_sec, payload.end_sec]]
+            if payload.crop_box is not None:
+                _full_kwargs["crop_box"] = payload.crop_box
+            analysis = analyze_deepfake_video_full(url, **_full_kwargs)
     except Exception:
         logger.exception("Standalone deepfake scan failed for %s", url)
         analysis = {

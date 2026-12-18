@@ -427,6 +427,11 @@ def _base_analysis(
     models_used: Sequence[str] | None = None,
     capture_source: str | None = None,
     face_detected: bool | None = None,
+    provenance: dict[str, Any] | None = None,
+    roi_applied: bool = False,
+    selected_window_sec: Sequence[float] | None = None,
+    audio_clone_score: float | None = None,
+    platform_ai_disclosure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     analysis: dict[str, Any] = {
         "status": status,
@@ -457,7 +462,262 @@ def _base_analysis(
         analysis["capture_source"] = str(capture_source)
     if face_detected is not None:
         analysis["face_detected"] = bool(face_detected)
+    if provenance is not None:
+        analysis["provenance"] = provenance
+    analysis["roi_applied"] = bool(roi_applied)
+    if selected_window_sec is not None:
+        try:
+            analysis["selected_window_sec"] = [
+                round(float(selected_window_sec[0]), 3),
+                round(float(selected_window_sec[1]), 3),
+            ]
+        except Exception:
+            pass
+    if audio_clone_score is not None:
+        analysis["audio_clone_score"] = round(_clamp01(float(audio_clone_score)), 4)
+    if platform_ai_disclosure is not None:
+        analysis["platform_ai_disclosure"] = platform_ai_disclosure
+    return _attach_forensic_summary(analysis)
+
+
+# ---------------------------------------------------------------------------
+# Provenance (pure-Python C2PA/XMP/EXIF scan), ROI crop, forensic tags
+# ---------------------------------------------------------------------------
+
+_GENERATIVE_PROVENANCE_MARKERS: tuple[str, ...] = (
+    "google deepmind",
+    "made with google ai",
+    "imagen",
+    "synthid",
+    "seedance",
+    "dreamina",
+    "openai",
+    "dall-e",
+    "dall\u00b7e",
+    "sora",
+    "chatgpt",
+    "midjourney",
+    "stable diffusion",
+    "flux.1",
+    "comfyui",
+    "adobe firefly",
+    "elevenlabs",
+    "runwayml",
+    "kling ai",
+    "trainedalgorithmicmedia",
+    "compositewithtrainedalgorithmicmedia",
+    "c2pa.ai_generative",
+)
+_C2PA_PRESENT_MARKERS: tuple[str, ...] = ("jumb", "c2pa")
+_PROVENANCE_SCAN_CAP = 4 * 1024 * 1024
+_PROVENANCE_NOTE = (
+    "Metadata absence never proves authenticity: social platforms strip "
+    "C2PA/EXIF metadata during re-encoding."
+)
+
+
+def inspect_media_provenance(raw_bytes: bytes) -> dict[str, Any]:
+    """Zero-dependency binary scan for C2PA / generative metadata markers.
+
+    Generative markers (explicit AI-tool signatures) set
+    ``generative_found``; generic C2PA/JUMBF presence (including camera
+    ``digitalCapture`` credentials) only sets ``c2pa_present`` and is never
+    treated as AI evidence. Bare vendor strings like "Google" or
+    "ByteDance" are deliberately NOT matched (real camera EXIF false
+    positives). Uses the optional ``c2pa`` library only if importable.
+    """
+    data = bytes(raw_bytes or b"")[:_PROVENANCE_SCAN_CAP] if raw_bytes else b""
+    lowered = data.lower()
+    generative_hits = [
+        marker for marker in _GENERATIVE_PROVENANCE_MARKERS
+        if marker.encode("utf-8") in lowered
+    ]
+    c2pa_present = any(marker.encode("utf-8") in lowered for marker in _C2PA_PRESENT_MARKERS)
+    digital_capture = b"digitalcapture" in lowered
+    c2pa_library = False
+    try:
+        import c2pa  # noqa: F401  (optional; never required)
+
+        c2pa_library = True
+    except Exception:
+        c2pa_library = False
+    generative_found = bool(generative_hits)
+    return {
+        "found": generative_found,
+        "generative_found": generative_found,
+        "c2pa_present": c2pa_present,
+        "markers": generative_hits,
+        "sources": {
+            "c2pa": c2pa_present,
+            "generative": generative_found,
+            "digital_capture": digital_capture,
+            "c2pa_library": c2pa_library,
+        },
+        "note": _PROVENANCE_NOTE,
+    }
+
+
+def _normalize_crop_box(crop_box: Any) -> tuple[float, float, float, float] | None:
+    """Validate/clamp a normalized ``{x,y,w,h}`` box; ``None`` when invalid."""
+    if not isinstance(crop_box, dict):
+        return None
+    try:
+        x = float(crop_box.get("x"))
+        y = float(crop_box.get("y"))
+        w = float(crop_box.get("w"))
+        h = float(crop_box.get("h"))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x, y, w, h)):
+        return None
+    x = min(1.0, max(0.0, x))
+    y = min(1.0, max(0.0, y))
+    w = min(1.0 - x, max(0.0, w))
+    h = min(1.0 - y, max(0.0, h))
+    if w < 0.01 or h < 0.01:
+        return None
+    return (x, y, w, h)
+
+
+def _crop_box_is_full(crop_box: tuple[float, float, float, float] | None) -> bool:
+    return crop_box is None or (
+        crop_box[0] <= 0.0 and crop_box[1] <= 0.0 and crop_box[2] >= 0.999 and crop_box[3] >= 0.999
+    )
+
+
+def _apply_crop_box(frame_bgr: Any, crop_box: Any) -> Any:
+    """Crop a decoded frame to a normalized ROI box (no-op when full/invalid).
+
+    Applied BEFORE face detection and every visual model on both paths so
+    out-of-ROI tickers/logos/ads can never pollute the forensic signals.
+    """
+    box = _normalize_crop_box(crop_box) if not isinstance(crop_box, tuple) else crop_box
+    if box is None or _crop_box_is_full(box):
+        return frame_bgr
+    try:
+        height_px, width_px = frame_bgr.shape[:2]
+    except Exception:
+        return frame_bgr
+    if width_px <= 0 or height_px <= 0:
+        return frame_bgr
+    x, y, w, h = box
+    x1 = min(width_px - 1, max(0, int(round(x * width_px))))
+    y1 = min(height_px - 1, max(0, int(round(y * height_px))))
+    x2 = min(width_px, max(x1 + 1, int(round((x + w) * width_px))))
+    y2 = min(height_px, max(y1 + 1, int(round((y + h) * height_px))))
+    cropped = frame_bgr[y1:y2, x1:x2]
+    return cropped if getattr(cropped, "size", 0) else frame_bgr
+
+
+_PLAIN_VERDICTS: dict[str, str] = {
+    "DEEPFAKE_DETECTED": "FAKE \u2014 DEEPFAKE DETECTED",
+    "VOICE_CLONE_DETECTED": "FAKE \u2014 VOICE CLONE DETECTED",
+    "AI_GENERATED": "AI-GENERATED CONTENT",
+    "SUSPICIOUS_MANIPULATION": "SUSPICIOUS \u2014 NEEDS REVIEW",
+    "AUTHENTIC": "AUTHENTIC \u2014 LIKELY REAL",
+    "NO_FACE_DETECTED": "NO FACE DETECTED",
+}
+
+
+def _attach_forensic_summary(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Attach deterministic forensic tags + plain-language verdict/reason.
+
+    Pure function of the analysis dict; idempotent and safe to re-run after
+    late fields (provenance, verified flag, audio boost) are added.
+    """
+    verdict = str(analysis.get("verdict") or "UNKNOWN")
+    def _num(key: str) -> float | None:
+        value = analysis.get(key)
+        try:
+            return float(value) if value is not None and math.isfinite(float(value)) else None
+        except (TypeError, ValueError):
+            return None
+
+    face_swap = _num("face_swap_score")
+    if face_swap is None:
+        face_swap = _num("visual_vit_prob")
+    ai_generated = _num("ai_generated_score")
+    audio_clone = _num("audio_clone_score")
+    if audio_clone is None:
+        audio_clone = _num("fake_probability")
+    fft_score = _num("fft_artifact_score")
+    lip_status = str(analysis.get("lip_sync_status") or "UNKNOWN")
+    provenance = analysis.get("provenance") if isinstance(analysis.get("provenance"), dict) else {}
+    disclosure = (
+        analysis.get("platform_ai_disclosure")
+        if isinstance(analysis.get("platform_ai_disclosure"), dict)
+        else {}
+    )
+    tags: list[str] = []
+    if face_swap is not None and face_swap >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+        tags.append("FACE SWAP")
+    if ai_generated is not None and ai_generated >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+        tags.append("AI GENERATED")
+    if (audio_clone is not None and audio_clone >= _ENSEMBLE_DEEPFAKE_THRESHOLD) or verdict == "VOICE_CLONE_DETECTED":
+        tags.append("VOICE CLONE")
+    if lip_status == "LIP_SYNC_MISMATCH":
+        tags.append("LIP-SYNC MISMATCH")
+    if (
+        fft_score is not None
+        and fft_score >= _CONSENSUS_FFT_MIN
+        and verdict in {"DEEPFAKE_DETECTED", "SUSPICIOUS_MANIPULATION", "VOICE_CLONE_DETECTED"}
+    ):
+        tags.append("SYNTHETIC ARTIFACTS")
+    if provenance.get("generative_found") or provenance.get("found"):
+        tags.append("AI METADATA / C2PA")
+    if disclosure.get("detected"):
+        tags.append("PLATFORM AI LABEL")
+    if provenance.get("c2pa_present") and "AI METADATA / C2PA" not in tags:
+        tags.append("C2PA PRESENT")
+    if analysis.get("roi_applied"):
+        tags.append("ROI SCOPED")
+    if analysis.get("verified_account"):
+        tags.append("VERIFIED ACCOUNT")
+    if analysis.get("guardrail_note"):
+        tags.append("CONSENSUS CAPPED")
+    if verdict == "AUTHENTIC":
+        tags.append("AUTHENTIC SIGNAL")
+    if verdict == "NO_FACE_DETECTED":
+        tags.append("NO FACE DETECTED")
+    analysis["forensic_tags"] = tags
+    analysis["plain_verdict"] = _PLAIN_VERDICTS.get(verdict, "UNKNOWN \u2014 COULD NOT VERIFY")
+    drivers: list[str] = []
+    if "FACE SWAP" in tags:
+        drivers.append("face-swap signals")
+    if "AI GENERATED" in tags:
+        drivers.append("AI-generation signals")
+    if "VOICE CLONE" in tags:
+        drivers.append("voice-clone signals")
+    if "LIP-SYNC MISMATCH" in tags:
+        drivers.append("lip-sync mismatch")
+    if "AI METADATA / C2PA" in tags:
+        drivers.append("generative metadata")
+    if "PLATFORM AI LABEL" in tags:
+        drivers.append("the platform's own AI label")
+    if verdict == "DEEPFAKE_DETECTED":
+        reason = "Multiple forensic signals agree this media was manipulated or synthetically generated."
+    elif verdict == "VOICE_CLONE_DETECTED":
+        reason = "The voice in this media sounds synthetically cloned."
+    elif verdict == "AI_GENERATED":
+        reason = "This media looks AI-generated."
+    elif verdict == "SUSPICIOUS_MANIPULATION":
+        reason = "Some signals look manipulated, but corroboration is incomplete \u2014 treat with caution."
+    elif verdict == "AUTHENTIC":
+        reason = "No manipulation signals were found in the analyzed region."
+    elif verdict == "NO_FACE_DETECTED":
+        reason = "No face was found in the analyzed frames, so face forensics could not run."
+    else:
+        reason = "Forensics could not reach a conclusion on this media."
+    if drivers and verdict in {"DEEPFAKE_DETECTED", "VOICE_CLONE_DETECTED", "SUSPICIOUS_MANIPULATION", "AI_GENERATED"}:
+        joined = ", ".join(drivers)
+        reason = f"Driven by {joined}. " + reason[0].lower() + reason[1:]
+    analysis["plain_reason"] = reason
     return analysis
+
+
+def build_forensic_tags_and_summary(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Public wrapper: (re)attach forensic tags + plain-language summary."""
+    return _attach_forensic_summary(analysis)
 
 
 def skipped_analysis(
@@ -1568,15 +1828,32 @@ def _local_landmarker_model_path() -> Path | None:
     return candidate if candidate.is_file() and candidate.stat().st_size > 100_000 else None
 
 
-def _new_frame_tracker() -> Any | None:
-    """Tracker for the browser-frame path without forcing a model download.
+_LANDMARKER_ENSURE_FAILED_AT: float | None = None
 
-    The yt-dlp windows path keeps the historic auto-download behaviour;
-    the frame path uses MediaPipe whenever the model is already cached,
-    and otherwise falls back to OpenCV detection for this process.
+
+def _new_frame_tracker() -> Any | None:
+    """Tracker for the browser-frame path with MediaPipe-first localization.
+
+    Ensures the FaceLandmarker model via the existing fail-soft helper
+    (with a failure cooldown so a network-less process does not retry the
+    download on every scan), falling back to OpenCV detection when the
+    model or MediaPipe runtime is unavailable.
     """
-    if _local_landmarker_model_path() is None or not _module_available("mediapipe"):
+    global _LANDMARKER_ENSURE_FAILED_AT
+    if not _module_available("mediapipe"):
         return None
+    if _local_landmarker_model_path() is None:
+        if _LANDMARKER_ENSURE_FAILED_AT is not None and (
+            time.monotonic() - _LANDMARKER_ENSURE_FAILED_AT < _model_failure_cooldown_sec()
+        ):
+            return None
+        if _ensure_landmarker_model() is None:
+            _LANDMARKER_ENSURE_FAILED_AT = time.monotonic()
+            logger.warning(
+                "MediaPipe frame tracker unavailable (landmarker ensure failed); "
+                "falling back to OpenCV face detection"
+            )
+            return None
     try:
         return _LipLandmarkTracker()
     except Exception as exc:
@@ -1657,6 +1934,11 @@ def analyze_video_frames_base64(
     frame_timestamps_sec: Sequence[float] | None = None,
     capture_source: str | None = None,
     page_metadata: dict[str, Any] | None = None,
+    crop_box: Any = None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    include_audio_lipsync: bool = False,
+    url: str | None = None,
 ) -> dict[str, Any]:
     """Analyze browser-captured JPEG frames in memory (zero yt-dlp/ffmpeg).
 
@@ -1687,11 +1969,14 @@ def analyze_video_frames_base64(
 
     decoded_frames: list[Any] = []
     decoded_timestamps: list[float] = []
+    provenance_raw: bytes | None = None
     for index, frame_b64 in enumerate(video_frames or []):
         decoded = _decode_base64_frame(frame_b64)
         if decoded is None:
             logger.warning("Dropping undecodable/oversize browser frame %s", index)
             continue
+        if provenance_raw is None:
+            provenance_raw = decoded
         try:
             arr = np.frombuffer(decoded, dtype=np.uint8)
             frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -1712,7 +1997,23 @@ def analyze_video_frames_base64(
     if not decoded_frames:
         return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0), capture_source=capture_source)
 
-    window: tuple[float, float] = (min(decoded_timestamps), max(decoded_timestamps))
+    # ROI crop applies before face detection and every visual model.
+    crop_box_norm = _normalize_crop_box(crop_box)
+    roi_applied = not _crop_box_is_full(crop_box_norm)
+    if roi_applied:
+        decoded_frames = [_apply_crop_box(frame, crop_box_norm) for frame in decoded_frames]
+    provenance = inspect_media_provenance(provenance_raw) if provenance_raw else None
+    explicit_window: tuple[float, float] | None = None
+    try:
+        if start_sec is not None and end_sec is not None:
+            _start = float(start_sec)
+            _end = float(end_sec)
+            if math.isfinite(_start) and math.isfinite(_end) and _end > _start:
+                explicit_window = (_start, _end)
+    except (TypeError, ValueError):
+        explicit_window = None
+    window: tuple[float, float] = explicit_window or (min(decoded_timestamps), max(decoded_timestamps))
+    selected_window = list(explicit_window) if explicit_window else None
     face_entries: list[dict[str, Any]] = []
     tracker = _new_frame_tracker()
     try:
@@ -1741,6 +2042,8 @@ def analyze_video_frames_base64(
             "COMPLETED", "NO_FACE_DETECTED", window,
             score=0.0, frames=len(decoded_frames),
             capture_source=capture_source, face_detected=False,
+            provenance=provenance, roi_applied=roi_applied,
+            selected_window_sec=selected_window,
         )
 
     # RAIW scores the full frames (fail-soft third family; see _raiw_*).
@@ -1807,6 +2110,8 @@ def analyze_video_frames_base64(
         return _base_analysis(
             "FAILED", "UNKNOWN", window, frames=len(face_entries),
             capture_source=capture_source, face_detected=True,
+            provenance=provenance, roi_applied=roi_applied,
+            selected_window_sec=selected_window,
         )
     median_score = _median_or_none(fused_scores) or 0.0
     median_wvolf = _median_or_none(wvolf_values)
@@ -1855,7 +2160,8 @@ def analyze_video_frames_base64(
         trigger_sec=trigger_sec,
         ai_generated=median_ai, face_swap=face_swap_family,
         models_used=models_used, capture_source=capture_source,
-        face_detected=True,
+        face_detected=True, provenance=provenance, roi_applied=roi_applied,
+        selected_window_sec=selected_window,
     )
     if median_ffpp is not None:
         result["ffpp_score"] = round(_clamp01(float(median_ffpp)), 4)
@@ -1866,7 +2172,55 @@ def analyze_video_frames_base64(
     if guardrail_note:
         result["guardrail_note"] = guardrail_note
         result["reason"] = f"{result['reason']} {guardrail_note}"
-    return result
+    if _is_verified_account(page_metadata):
+        result["verified_account"] = True
+    _disclosure = page_metadata.get("platform_ai_disclosure") if isinstance(page_metadata, dict) else None
+    if isinstance(_disclosure, dict) and _disclosure.get("detected"):
+        result["platform_ai_disclosure"] = _disclosure
+    # Targeted audio/lip-sync boost (opt-in, strictly budgeted, fail-soft):
+    # any timeout/403/login-wall leaves the visual ensemble result untouched.
+    if include_audio_lipsync and url and explicit_window is not None:
+        _span = explicit_window[1] - explicit_window[0]
+        if 2.0 <= _span <= 30.0:
+            boost = _run_targeted_boost_bounded(
+                url,
+                explicit_window[0],
+                min(explicit_window[1], explicit_window[0] + 6.0),
+                crop_box_norm,
+            )
+            if boost:
+                clone = boost.get("audio_clone_score")
+                if clone is not None:
+                    result["audio_clone_score"] = clone
+                    if str(get_audio_model() or ""):
+                        _used = list(result.get("models_used") or [])
+                        if get_audio_model() not in _used:
+                            _used.append(str(get_audio_model()))
+                        result["models_used"] = _used
+                if boost.get("lip_corr") is not None and str(result.get("lip_sync_status") or "UNKNOWN") == "UNKNOWN":
+                    result["lip_sync_correlation"] = round(float(boost["lip_corr"]), 4)
+                    result["lip_sync_status"] = str(boost.get("lip_status") or "UNKNOWN")
+                    if boost.get("lip_lag_ms") is not None:
+                        result["lip_sync_lag_ms"] = round(float(boost["lip_lag_ms"]), 1)
+                clone_high = clone is not None and float(clone) >= _ENSEMBLE_DEEPFAKE_THRESHOLD
+                lip_high = str(boost.get("lip_status") or "") == "LIP_SYNC_MISMATCH"
+                if (clone_high or lip_high) and not result.get("verified_account"):
+                    if clone_high:
+                        result["verdict"] = (
+                            "DEEPFAKE_DETECTED"
+                            if median_score >= _ENSEMBLE_DEEPFAKE_THRESHOLD
+                            else "VOICE_CLONE_DETECTED"
+                        )
+                    elif str(result.get("verdict")) == "SUSPICIOUS_MANIPULATION" and median_score >= _ENSEMBLE_DEEPFAKE_THRESHOLD:
+                        result["verdict"] = "DEEPFAKE_DETECTED"
+                    if str(result.get("verdict")) == "DEEPFAKE_DETECTED":
+                        result.pop("guardrail_note", None)
+                        result["reason"] = _build_deepfake_reason(
+                            "COMPLETED", "DEEPFAKE_DETECTED", median_score,
+                            median_wvolf, median_fft,
+                            str(result.get("lip_sync_status") or "UNKNOWN"),
+                        )
+    return build_forensic_tags_and_summary(result)
 
 
 def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
@@ -2113,11 +2467,12 @@ def analyze_audio_bytes(audio_bytes: bytes) -> dict[str, Any]:
         verdict = "SUSPICIOUS_MANIPULATION"
     else:
         verdict = "AUTHENTIC"
-    return {
+    return _attach_forensic_summary({
         "status": "COMPLETED", "verdict": verdict,
         "fake_probability": round(fake_value, 4), "real_probability": round(real_value, 4),
+        "audio_clone_score": round(fake_value, 4),
         "model_used": model_used, "duration_sec": duration_sec,
-    }
+    })
 
 
 def score_face_image(image_bgr: Any) -> dict[str, Any]:
@@ -2773,11 +3128,161 @@ def _probe_video_duration(url: str) -> float | None:
     return _duration_from_info(_resolve_video_info(url))
 
 
+def _run_bounded_subprocess(command: Sequence[str], timeout_sec: float) -> bool:
+    """Run a subprocess with a hard timeout; kill it on expiry (no zombies)."""
+    if timeout_sec <= 0:
+        return False
+    try:
+        proc = subprocess.Popen(
+            [str(part) for part in command],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        return False
+    try:
+        return_code = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        return False
+    except Exception:
+        return False
+    return return_code == 0
+
+
+def _targeted_audio_lipsync_boost(
+    url: str,
+    start_sec: float,
+    end_sec: float,
+    crop_box: Any = None,
+) -> dict[str, Any] | None:
+    """Fail-soft targeted audio-clone + lip-sync pass over a short window.
+
+    Extracts up to the requested clip via direct ffmpeg, runs the
+    voice-clone classifier on its audio and MediaPipe MAR/RMS lip-sync
+    inside the ROI crop. Every stage degrades to ``None`` independently;
+    callers enforce the overall 10s budget and discard partial results.
+    """
+    clone_score: float | None = None
+    lip_corr: float | None = None
+    lip_status = "UNKNOWN"
+    lip_lag_ms: float | None = None
+    try:
+        info = _resolve_video_info(url)
+        if not isinstance(info, dict):
+            return None
+        with tempfile.TemporaryDirectory(prefix="doomfilter_boost_") as tmp_dir:
+            clip_path = Path(tmp_dir) / "clip.mp4"
+            commands = _build_ffmpeg_direct_commands(info, (start_sec, end_sec), clip_path)
+            clipped = False
+            for command in commands or []:
+                try:
+                    clip_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if _run_bounded_subprocess(command, 8.0) and clip_path.is_file() and clip_path.stat().st_size > 10_000:
+                    clipped = True
+                    break
+            if not clipped:
+                return None
+            try:
+                audio_result = analyze_audio_bytes(clip_path.read_bytes())
+                fake = audio_result.get("fake_probability")
+                if fake is not None:
+                    clone_score = round(_clamp01(float(fake)), 4)
+            except Exception as exc:
+                logger.debug("Targeted voice-clone boost failed (fail-soft): %s", exc)
+            try:
+                import numpy as np
+
+                frames = _extract_frames(clip_path, 0.0, (start_sec, end_sec), 8)
+                tracker = _LipLandmarkTracker()
+                mar_values: list[float] = []
+                mar_times: list[float] = []
+                try:
+                    for rel_time, frame in frames:
+                        if frame is None or getattr(frame, "size", 0) == 0:
+                            continue
+                        cropped = _apply_crop_box(frame, crop_box)
+                        if not tracker.available:
+                            continue
+                        landmarks = tracker.landmarks(cropped, float(rel_time))
+                        if not landmarks:
+                            continue
+                        height_px, width_px = cropped.shape[:2]
+                        mar = compute_mouth_aspect_ratio(landmarks, width_px, height_px)
+                        if mar is not None and math.isfinite(mar):
+                            mar_values.append(float(mar))
+                            mar_times.append(float(rel_time))
+                finally:
+                    tracker.close()
+                if len(mar_values) >= 3:
+                    velocity = np.abs(np.gradient(np.asarray(mar_values, dtype=np.float64)))
+                    if float(np.max(velocity)) <= 1e-6:
+                        mar_values = []
+                if len(mar_values) >= MIN_LIP_SYNC_SAMPLES:
+                    envelope = _extract_audio_envelope(
+                        clip_path, 0.0, (start_sec, end_sec), mar_times, tmp_dir
+                    )
+                    if envelope and len(envelope) == len(mar_values):
+                        speech_active = max(envelope) > get_lip_rms_threshold()
+                        if speech_active:
+                            lip_corr, lip_lag_ms, lip_status = _lip_sync_metrics(
+                                mar_values, envelope, mar_times, True
+                            )
+            except Exception as exc:
+                logger.debug("Targeted lip-sync boost failed (fail-soft): %s", exc)
+    except Exception as exc:
+        logger.debug("Targeted audio/lip-sync boost failed (fail-soft): %s", exc)
+    if clone_score is None and lip_corr is None and lip_status == "UNKNOWN":
+        return None
+    return {
+        "audio_clone_score": clone_score,
+        "lip_corr": lip_corr,
+        "lip_status": lip_status,
+        "lip_lag_ms": lip_lag_ms,
+    }
+
+
+def _run_targeted_boost_bounded(
+    url: str,
+    start_sec: float,
+    end_sec: float,
+    crop_box: Any = None,
+    budget_sec: float = 10.0,
+) -> dict[str, Any] | None:
+    """Run the targeted boost under a hard wall-clock budget (discard on timeout)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_targeted_audio_lipsync_boost, url, start_sec, end_sec, crop_box)
+    try:
+        return future.result(timeout=budget_sec)
+    except FuturesTimeoutError:
+        logger.debug("Targeted audio/lip-sync boost exceeded %.0fs budget; discarded", budget_sec)
+        future.cancel()
+        return None
+    except Exception:
+        return None
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 def _analyze_windows(
     url: str,
     windows: Sequence[Sequence[float]],
     resolved_info: dict[str, Any] | None = None,
     page_metadata: dict[str, Any] | None = None,
+    crop_box: Any = None,
 ) -> dict[str, Any]:
     """Run face/FFT/lip-sync forensics over one or more sampled windows."""
     windows = [list(window) for window in windows] or [choose_sampling_window()]
@@ -2802,6 +3307,8 @@ def _analyze_windows(
             all_fft: list[float] = []
             window_records: list[dict[str, Any]] = []
             successful_windows = 0
+            crop_box_norm = _normalize_crop_box(crop_box)
+            roi_applied = not _crop_box_is_full(crop_box_norm)
 
             for window_index, window in enumerate(windows):
                 window_dir = Path(tmp_dir) / f"w{window_index}"
@@ -2829,8 +3336,10 @@ def _analyze_windows(
                 mar_times: list[float] = []
                 try:
                     for rel_time, frame in frames:
-                        if frame is not None and getattr(frame, "size", 0) > 0:
-                            all_frames.append(frame)
+                        if frame is None or getattr(frame, "size", 0) == 0:
+                            continue
+                        frame = _apply_crop_box(frame, crop_box_norm)
+                        all_frames.append(frame)
                         landmarks = tracker.landmarks(frame, rel_time) if tracker.available else None
                         crop = None
                         if landmarks:
@@ -2912,33 +3421,70 @@ def _analyze_windows(
             if not all_crops:
                 return _base_analysis(
                     "COMPLETED", "NO_FACE_DETECTED", fallback_window,
-                    windows_analyzed=windows_analyzed,
+                    windows_analyzed=windows_analyzed, roi_applied=roi_applied,
                 )
 
             visual_probs = _vit_fake_probabilities(all_crops)
             visual_values = [float(v) for v in visual_probs if v is not None and math.isfinite(float(v))]
             visual_mean = sum(visual_values) / len(visual_values) if visual_values else None
             fft_mean = sum(all_fft) / len(all_fft) if all_fft else None
-            # FF++ extra family member over sharp crops (same gates as frames).
+            median_fft = _median_or_none(all_fft)
+            # FF++ extra family member over sharp crops (same gates as frames),
+            # index-aligned back onto all_crops for per-frame fusion parity.
             ffpp_mean: float | None = None
-            sharp_crops = [
-                c for c in all_crops
+            ffpp_aligned: list[float | None] = [None] * len(all_crops)
+            sharp_indexes = [
+                idx for idx, c in enumerate(all_crops)
                 if getattr(c, "shape", (0, 0))[1] >= _FFPP_MIN_FACE_WIDTH and _is_sharp_crop(c)
             ]
+            sharp_crops = [all_crops[idx] for idx in sharp_indexes]
             if len(sharp_crops) >= _SHARP_FACE_MIN_FRAMES:
                 try:
-                    ffpp_values = [
-                        float(v) for v in _ffpp_fake_probabilities(sharp_crops)
-                        if v is not None and math.isfinite(float(v))
-                    ]
+                    sharp_probs = _ffpp_fake_probabilities(sharp_crops)
                 except Exception as exc:
                     logger.warning("FF++ scoring failed for windows: %s", exc)
-                    ffpp_values = []
+                    sharp_probs = [None] * len(sharp_crops)
+                for pos, prob in zip(sharp_indexes, sharp_probs, strict=False):
+                    ffpp_aligned[pos] = prob
+                ffpp_values = [
+                    float(v) for v in ffpp_aligned
+                    if v is not None and math.isfinite(float(v))
+                ]
                 if ffpp_values:
                     ffpp_mean = sum(ffpp_values) / len(ffpp_values)
             family_values = [v for v in (visual_mean, ffpp_mean) if v is not None]
             visual_family = (sum(family_values) / len(family_values)) if family_values else None
-            # RAIW full-frame third family (fail-soft; absent when unavailable).
+            # SigLIP2 fused per crop exactly as on the browser-frame path
+            # (Path A/B parity; previously Path B ignored SigLIP2 entirely).
+            try:
+                siglip_results = _secondary_siglip2_probabilities(all_crops)
+            except Exception as exc:
+                logger.warning("SigLIP2 scoring failed for windows: %s", exc)
+                siglip_results = [None] * len(all_crops)
+            siglip_fake_med = _median_or_none([
+                float(v) for v in (_siglip2_fake_probability(item) for item in siglip_results)
+                if v is not None
+            ])
+            siglip_ai_med = _median_or_none([
+                float(item.get("ai_generated", 0.0)) for item in siglip_results if isinstance(item, dict)
+            ])
+            fused_scores: list[float] = []
+            for crop_index in range(len(all_crops)):
+                family_vals = [
+                    float(v) for v in (
+                        visual_probs[crop_index] if crop_index < len(visual_probs) else None,
+                        ffpp_aligned[crop_index] if crop_index < len(ffpp_aligned) else None,
+                    ) if v is not None
+                ]
+                face_swap_prob = (sum(family_vals) / len(family_vals)) if family_vals else None
+                fused = fuse_ensemble_frame(
+                    face_swap_prob,
+                    siglip_results[crop_index] if crop_index < len(siglip_results) else None,
+                    all_fft[crop_index] if crop_index < len(all_fft) else None,
+                )
+                if fused is not None:
+                    fused_scores.append(fused)
+            # RAIW cropped-frame third family (fail-soft; absent when unavailable).
             raiw_results = _raiw_classify_frames(all_frames)
             raiw_med, raiw_hits, _raiw_label, _raiw_synthetic = _summarize_raiw_results(raiw_results)
             raiw_high = raiw_hits >= _RAIW_DEEPFAKE_HITS
@@ -2983,7 +3529,30 @@ def _analyze_windows(
             )
             guardrail_note: str | None = None
             verified_account = _is_verified_account(page_metadata)
-            if (
+            if fused_scores:
+                # Shared ensemble path (identical guardrail to Path A): fused
+                # median + two-family consensus; lip mismatch only adjusts
+                # borderline AUTHENTIC/SUSPICIOUS outcomes, never downgrades.
+                score = _median_or_none(fused_scores) or 0.0
+                verdict, guardrail_note = _ensemble_verdict_with_note(
+                    score,
+                    face_swap_fake=visual_family,
+                    siglip2_fake=siglip_fake_med,
+                    fft_score=median_fft if median_fft is not None else fft_mean,
+                    page_metadata=page_metadata,
+                    raiw_high=raiw_high,
+                )
+                if lip_status == "LIP_SYNC_MISMATCH":
+                    if verdict == "AUTHENTIC" and score >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
+                        verdict = "SUSPICIOUS_MANIPULATION"
+                    elif (
+                        verdict == "SUSPICIOUS_MANIPULATION"
+                        and score >= _ENSEMBLE_DEEPFAKE_THRESHOLD
+                        and not verified_account
+                    ):
+                        verdict = "DEEPFAKE_DETECTED"
+                        guardrail_note = None
+            elif (
                 verdict != "DEEPFAKE_DETECTED"
                 and not verified_account
                 and raiw_high
@@ -2993,7 +3562,7 @@ def _analyze_windows(
             ):
                 # RAIW corroborates the face-swap family (third-family rule).
                 verdict = "DEEPFAKE_DETECTED"
-            if verdict == "DEEPFAKE_DETECTED" and verified_account:
+            if verdict == "DEEPFAKE_DETECTED" and verified_account and not fused_scores:
                 if visual_family is None or float(visual_family) < _VERIFIED_WVOLF_MIN:
                     verdict = "SUSPICIOUS_MANIPULATION"
                     guardrail_note = (
@@ -3018,6 +3587,7 @@ def _analyze_windows(
                 frames=len(all_crops),
                 windows_analyzed=windows_analyzed,
                 trigger_sec=float(best_window[1]),
+                roi_applied=roi_applied,
             )
             if ffpp_mean is not None:
                 result["ffpp_score"] = round(_clamp01(float(ffpp_mean)), 4)
@@ -3026,10 +3596,25 @@ def _analyze_windows(
                 result["raiw_score"] = round(_clamp01(float(raiw_med)), 4)
                 result["raiw_hits"] = int(raiw_hits)
                 result["ai_generated_score"] = round(_clamp01(float(raiw_med)), 4)
+            if siglip_ai_med is not None:
+                _current_ai = result.get("ai_generated_score")
+                result["ai_generated_score"] = round(
+                    _clamp01(max(float(siglip_ai_med), float(_current_ai) if _current_ai is not None else 0.0)), 4
+                )
+                _used = list(result.get("models_used") or [])
+                _secondary = get_secondary_model()
+                if _secondary and _secondary not in _used:
+                    _used.append(str(_secondary))
+                result["models_used"] = _used
+            if verified_account:
+                result["verified_account"] = True
+            _disclosure = page_metadata.get("platform_ai_disclosure") if isinstance(page_metadata, dict) else None
+            if isinstance(_disclosure, dict) and _disclosure.get("detected"):
+                result["platform_ai_disclosure"] = _disclosure
             if guardrail_note:
                 result["guardrail_note"] = guardrail_note
                 result["reason"] = f"{result['reason']} {guardrail_note}"
-            return result
+            return build_forensic_tags_and_summary(result)
     except Exception as exc:
         logger.warning("Deepfake forensics failed for %s windows %s: %s", url, windows, exc)
         return _base_analysis("FAILED", "UNKNOWN", fallback_window)
@@ -3040,6 +3625,7 @@ def analyze_video(
     triggers: Sequence[dict[str, Any]] | None = None,
     window_sec: float | None = None,
     page_metadata: dict[str, Any] | None = None,
+    crop_box: Any = None,
 ) -> dict[str, Any]:
     """Run claim-guided multimodal forensics (single 4s window).
 
@@ -3047,13 +3633,15 @@ def analyze_video(
     errors): those degrade to FAILED/UNKNOWN signals.
     """
     window = choose_sampling_window(triggers, window_sec)
-    return _analyze_windows(url, [window], page_metadata=page_metadata)
+    return _analyze_windows(url, [window], page_metadata=page_metadata, crop_box=crop_box)
 
 
 def analyze_video_full(
     url: str,
     window_sec: float | None = None,
     page_metadata: dict[str, Any] | None = None,
+    windows: Sequence[Sequence[float]] | None = None,
+    crop_box: Any = None,
 ) -> dict[str, Any]:
     """Standalone deepfake pipeline: sample several windows across the whole video.
 
@@ -3063,12 +3651,13 @@ def analyze_video_full(
     """
     info = _resolve_video_info(url)
     duration = _duration_from_info(info)
-    windows = choose_full_scan_windows(duration, window_sec)
+    if not windows:
+        windows = choose_full_scan_windows(duration, window_sec)
     logger.info(
         "Deepfake full scan for %s: duration=%s windows=%s",
         url, duration, windows,
     )
-    return _analyze_windows(url, windows, resolved_info=info, page_metadata=page_metadata)
+    return _analyze_windows(url, windows, resolved_info=info, page_metadata=page_metadata, crop_box=crop_box)
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
@@ -3091,20 +3680,32 @@ def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
         if frame_bgr is None:
             return _base_analysis("FAILED", "UNKNOWN", (0.0, 0.0))
         result = score_image_ensemble(frame_bgr)
+        provenance = inspect_media_provenance(image_bytes)
         if result["verdict"] == "UNKNOWN":
             return _base_analysis(
                 "FAILED", "UNKNOWN", (0.0, 0.0),
                 visual=result["visual_vit_prob"], fft=result["fft_artifact_score"],
                 ai_generated=result["ai_generated_score"], face_swap=result["face_swap_score"],
                 models_used=result["models_used"], face_detected=result["face_detected"],
+                provenance=provenance,
             )
+        verdict = result["verdict"]
+        score_value = float(result["deepfake_score"])
+        ai_value = result["ai_generated_score"]
+        if provenance.get("generative_found"):
+            # Explicit generative metadata is strong AI evidence: floor the
+            # AI arm at 0.80 (tag + verdict follow the shared thresholds).
+            ai_value = max(float(ai_value or 0.0), 0.80)
+            if ai_value > score_value:
+                score_value = ai_value
+                verdict = _ensemble_verdict(score_value)
         return _base_analysis(
-            "COMPLETED", result["verdict"], (0.0, 0.0),
-            score=float(result["deepfake_score"]),
+            "COMPLETED", verdict, (0.0, 0.0),
+            score=score_value,
             visual=result["visual_vit_prob"], fft=result["fft_artifact_score"],
-            frames=1, ai_generated=result["ai_generated_score"],
+            frames=1, ai_generated=ai_value,
             face_swap=result["face_swap_score"], models_used=result["models_used"],
-            face_detected=result["face_detected"],
+            face_detected=result["face_detected"], provenance=provenance,
         )
     except Exception as exc:
         logger.warning("Image deepfake analysis failed: %s", exc)

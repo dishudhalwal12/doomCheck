@@ -1,0 +1,519 @@
+"""ROI crop/range, provenance, forensic tags, Path A/B parity, prompt regressions."""
+
+from __future__ import annotations
+
+import base64
+import sys
+import time
+
+import pytest
+
+
+def _jpeg_b64(cv2, np, value: int = 128, size: int = 200) -> str:
+    frame = np.full((size, size, 3), value, dtype=np.uint8)
+    ok, encoded = cv2.imencode(".jpg", frame)
+    assert ok
+    return base64.b64encode(encoded.tobytes()).decode("ascii")
+
+
+def _patch_signals(monkeypatch, svc, *, vit, siglip, fft=0.0):
+    monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50))
+    monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", lambda frames: [None] * len(frames))
+    monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: list(vit))
+    monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", lambda crops: list(siglip))
+    monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: fft)
+    monkeypatch.setattr(svc, "_ffpp_fake_probabilities", lambda crops: [None] * len(crops))
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+
+
+# ---------------------------------------------------------------------------
+# API schema validation (crop_box / time range)
+# ---------------------------------------------------------------------------
+
+def test_crop_box_accepts_valid_and_clamped_boundary():
+    from main import AnalyzeDeepfakeRequest
+
+    ok = AnalyzeDeepfakeRequest(
+        url="https://x.com/home",
+        crop_box={"x": 0.5, "y": 0.0, "w": 0.5001, "h": 1.0},
+    )
+    assert ok.crop_box["w"] == pytest.approx(0.5001)
+    full = AnalyzeDeepfakeRequest(
+        url="https://x.com/home", crop_box={"x": 0, "y": 0, "w": 1, "h": 1}
+    )
+    assert full.crop_box == {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
+    assert full.include_audio_lipsync is False
+
+
+@pytest.mark.parametrize(
+    "box",
+    [
+        {"x": 0.0, "y": 0.0, "w": 0.01, "h": 1.0},
+        {"x": 0.5, "y": 0.0, "w": 0.6, "h": 1.0},
+        {"x": -0.1, "y": 0.0, "w": 0.5, "h": 0.5},
+        {"x": 0.0, "y": 0.0, "w": 0.5},
+        {"x": 0.0, "y": 0.0, "w": 0.5, "h": 1.5},
+    ],
+)
+def test_crop_box_rejects_invalid(box):
+    from main import AnalyzeDeepfakeRequest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        AnalyzeDeepfakeRequest(url="https://x.com/home", crop_box=box)
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [(10.0, 10.0), (20.0, 10.0), (0.0, 121.0)],
+)
+def test_time_range_rejects_invalid(start, end):
+    from main import AnalyzeDeepfakeRequest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        AnalyzeDeepfakeRequest(url="https://x.com/home", start_sec=start, end_sec=end)
+
+
+def test_time_range_accepts_valid():
+    from main import AnalyzeDeepfakeRequest
+
+    req = AnalyzeDeepfakeRequest(url="https://x.com/home", start_sec=5, end_sec=17)
+    assert req.start_sec == 5 and req.end_sec == 17
+
+
+# ---------------------------------------------------------------------------
+# _apply_crop_box geometry
+# ---------------------------------------------------------------------------
+
+def test_apply_crop_box_pixels_and_noop():
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.full((100, 200, 3), 128, dtype=np.uint8)
+    cropped = svc._apply_crop_box(frame, {"x": 0.25, "y": 0.5, "w": 0.5, "h": 0.5})
+    assert cropped.shape == (50, 100, 3)
+    assert svc._apply_crop_box(frame, {"x": 0, "y": 0, "w": 1, "h": 1}).shape == (100, 200, 3)
+    assert svc._apply_crop_box(frame, None).shape == (100, 200, 3)
+    assert svc._apply_crop_box(frame, {"bad": True}).shape == (100, 200, 3)
+
+
+def test_path_a_crop_applies_before_face_detection(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    seen_shapes: list[tuple] = []
+
+    def recording_detect(frame):
+        seen_shapes.append(tuple(frame.shape))
+        return (10, 10, 50, 50)
+
+    _patch_signals(monkeypatch, svc, vit=[0.1], siglip=[{"real": 0.9, "deepfake": 0.05, "ai_generated": 0.05}])
+    monkeypatch.setattr(svc, "_detect_face_box", recording_detect)
+    frames = [_jpeg_b64(cv2, np)]
+    result = svc.analyze_video_frames_base64(
+        frames, [0.0], "canvas", crop_box={"x": 0, "y": 0, "w": 0.5, "h": 0.5}
+    )
+    assert seen_shapes and seen_shapes[0] == (100, 100, 3)
+    assert result["roi_applied"] is True
+    assert "ROI SCOPED" in result["forensic_tags"]
+
+
+# ---------------------------------------------------------------------------
+# MediaPipe tracker ensure (no silent Haar downgrade when ensure succeeds)
+# ---------------------------------------------------------------------------
+
+def test_new_frame_tracker_ensures_landmarker(monkeypatch):
+    import deepfake_service as svc
+
+    calls = {"ensure": 0}
+
+    class FakeTracker:
+        available = True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(svc, "_module_available", lambda name: True)
+    monkeypatch.setattr(svc, "_local_landmarker_model_path", lambda: None)
+    monkeypatch.setattr(svc, "_ensure_landmarker_model", lambda: calls.__setitem__("ensure", calls["ensure"] + 1) or object())
+    monkeypatch.setattr(svc, "_LipLandmarkTracker", FakeTracker)
+    monkeypatch.setattr(svc, "_LANDMARKER_ENSURE_FAILED_AT", None)
+    tracker = svc._new_frame_tracker()
+    assert isinstance(tracker, FakeTracker)
+    assert calls["ensure"] == 1
+
+
+def test_new_frame_tracker_ensure_failure_cooldown(monkeypatch):
+    import deepfake_service as svc
+
+    calls = {"ensure": 0}
+
+    def fake_ensure():
+        calls["ensure"] += 1
+        return None
+
+    monkeypatch.setattr(svc, "_module_available", lambda name: True)
+    monkeypatch.setattr(svc, "_local_landmarker_model_path", lambda: None)
+    monkeypatch.setattr(svc, "_ensure_landmarker_model", fake_ensure)
+    monkeypatch.setattr(svc, "_LANDMARKER_ENSURE_FAILED_AT", None)
+    assert svc._new_frame_tracker() is None
+    assert svc._new_frame_tracker() is None
+    assert calls["ensure"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Path B parity + explicit windows
+# ---------------------------------------------------------------------------
+
+def test_path_b_fuses_siglip2_with_consensus(monkeypatch):
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.full((120, 160, 3), 128, dtype=np.uint8)
+
+    class FakeTracker:
+        available = False
+
+        def landmarks(self, frame, ts):
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(svc, "_LipLandmarkTracker", FakeTracker)
+    monkeypatch.setattr(svc, "_download_clip", lambda *a, **k: (__import__("pathlib").Path("clip.mp4"), 0.0))
+    monkeypatch.setattr(svc, "_extract_frames", lambda *a, **k: [(0.0, frame), (1.0, frame)])
+    monkeypatch.setattr(svc, "_detect_face_box", lambda f: (10, 10, 40, 40))
+    monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.9)
+    monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [0.9] * len(crops))
+    monkeypatch.setattr(
+        svc,
+        "_secondary_siglip2_probabilities",
+        lambda crops: [{"real": 0.05, "deepfake": 0.9, "ai_generated": 0.05}] * len(crops),
+    )
+    monkeypatch.setattr(svc, "_ffpp_fake_probabilities", lambda crops: [None] * len(crops))
+    monkeypatch.setattr(svc, "_is_sharp_crop", lambda crop: False)
+    monkeypatch.setattr(svc, "_raiw_classify_frames", lambda frames: [None] * len(frames))
+
+    result = svc._analyze_windows(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        [[5.0, 9.0]],
+        crop_box={"x": 0, "y": 0, "w": 0.5, "h": 1.0},
+    )
+    assert result["verdict"] == "DEEPFAKE_DETECTED"
+    assert result["roi_applied"] is True
+    assert "FACE SWAP" in result["forensic_tags"]
+
+
+def test_explicit_windows_bypass_full_scan_choice(monkeypatch):
+    import deepfake_service as svc
+
+    captured: dict = {}
+
+    def fake_windows(url, windows, resolved_info=None, page_metadata=None, crop_box=None):
+        captured["windows"] = windows
+        captured["crop_box"] = crop_box
+        return {"status": "COMPLETED", "verdict": "AUTHENTIC"}
+
+    monkeypatch.setattr(svc, "_resolve_video_info", lambda url: {})
+    monkeypatch.setattr(svc, "_duration_from_info", lambda info: 100.0)
+    monkeypatch.setattr(svc, "_analyze_windows", fake_windows)
+    box = {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}
+    svc.analyze_video_full("https://x.com/a/status/1", windows=[[10.0, 20.0]], crop_box=box)
+    assert captured["windows"] == [[10.0, 20.0]]
+    assert captured["crop_box"] == box
+
+
+# ---------------------------------------------------------------------------
+# Targeted audio/lip-sync boost: bounded, fail-soft, corroborating
+# ---------------------------------------------------------------------------
+
+def test_run_bounded_subprocess_kills_on_timeout():
+    import deepfake_service as svc
+
+    started = time.monotonic()
+    ok = svc._run_bounded_subprocess(
+        [sys.executable, "-c", "import time; time.sleep(30)"], timeout_sec=0.3
+    )
+    assert ok is False
+    assert time.monotonic() - started < 5.0
+
+
+def test_targeted_boost_timeout_discarded(monkeypatch):
+    import deepfake_service as svc
+
+    def slow(*a, **k):
+        time.sleep(0.5)
+        return {"audio_clone_score": 0.99}
+
+    monkeypatch.setattr(svc, "_targeted_audio_lipsync_boost", slow)
+    assert svc._run_targeted_boost_bounded("https://x.com/a/status/1", 0.0, 5.0, None, budget_sec=0.05) is None
+
+
+def test_targeted_boost_failure_is_fail_soft(monkeypatch):
+    import deepfake_service as svc
+
+    def boom(*a, **k):
+        raise RuntimeError("403 login wall")
+
+    monkeypatch.setattr(svc, "_targeted_audio_lipsync_boost", boom)
+    assert svc._run_targeted_boost_bounded("https://x.com/a/status/1", 0.0, 5.0, None, budget_sec=2.0) is None
+
+
+def test_path_a_voice_clone_boost_corroborates(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.1, 0.1],
+        siglip=[{"real": 0.9, "deepfake": 0.05, "ai_generated": 0.05}] * 2,
+    )
+    monkeypatch.setattr(
+        svc,
+        "_run_targeted_boost_bounded",
+        lambda *a, **k: {
+            "audio_clone_score": 0.93,
+            "lip_corr": None,
+            "lip_status": "UNKNOWN",
+            "lip_lag_ms": None,
+        },
+    )
+    frames = [_jpeg_b64(cv2, np)] * 2
+    result = svc.analyze_video_frames_base64(
+        frames, [10.0, 11.0], "canvas",
+        start_sec=10.0, end_sec=14.0, include_audio_lipsync=True,
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    )
+    assert result["verdict"] == "VOICE_CLONE_DETECTED"
+    assert result["audio_clone_score"] == pytest.approx(0.93)
+    assert "VOICE CLONE" in result["forensic_tags"]
+    assert result["selected_window_sec"] == [10.0, 14.0]
+
+
+def test_path_a_boost_failure_returns_visual_result(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.1, 0.1],
+        siglip=[{"real": 0.9, "deepfake": 0.05, "ai_generated": 0.05}] * 2,
+    )
+    monkeypatch.setattr(svc, "_run_targeted_boost_bounded", lambda *a, **k: None)
+    frames = [_jpeg_b64(cv2, np)] * 2
+    result = svc.analyze_video_frames_base64(
+        frames, [10.0, 11.0], "canvas",
+        start_sec=10.0, end_sec=14.0, include_audio_lipsync=True,
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    )
+    assert result["verdict"] == "AUTHENTIC"
+    assert result.get("audio_clone_score") is None
+
+
+# ---------------------------------------------------------------------------
+# Provenance precision (generative vs camera C2PA)
+# ---------------------------------------------------------------------------
+
+def test_provenance_generative_markers():
+    import deepfake_service as svc
+
+    for marker in (b"c2pa.actions trainedAlgorithmicMedia", b"OpenAI DALL-E", b"Seedance SynthID", b"Midjourney"):
+        found = svc.inspect_media_provenance(b"\xff\xd8" + marker + b"\xff\xd9")
+        assert found["generative_found"] is True, marker
+        assert found["found"] is True
+
+
+def test_provenance_camera_google_exif_not_generative():
+    import deepfake_service as svc
+
+    camera = svc.inspect_media_provenance(
+        b"\xff\xd8Exif\x00\x00Make\x00Google Pixel\x00Model\x00c2pa digitalCapture\xff\xd9"
+    )
+    assert camera["generative_found"] is False
+    assert camera["c2pa_present"] is True
+    clean = svc.inspect_media_provenance(b"\xff\xd8plain-bytes\xff\xd9")
+    assert clean["found"] is False and clean["c2pa_present"] is False
+
+
+def test_provenance_tags_camera_vs_generative():
+    import deepfake_service as svc
+
+    camera_prov = svc.inspect_media_provenance(b"c2pa digitalCapture Make Google")
+    analysis = svc._base_analysis("COMPLETED", "AUTHENTIC", (0.0, 0.0), provenance=camera_prov)
+    assert "AI METADATA / C2PA" not in analysis["forensic_tags"]
+    assert "C2PA PRESENT" in analysis["forensic_tags"]
+
+    gen_prov = svc.inspect_media_provenance(b"c2pa trainedAlgorithmicMedia OpenAI")
+    analysis2 = svc._base_analysis("COMPLETED", "AUTHENTIC", (0.0, 0.0), provenance=gen_prov)
+    assert "AI METADATA / C2PA" in analysis2["forensic_tags"]
+
+
+def test_image_bytes_generative_metadata_boosts_and_tags(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.full((40, 40, 3), 128, dtype=np.uint8)
+    ok, encoded = cv2.imencode(".png", frame)
+    assert ok
+    tagged = encoded.tobytes() + b"tEXtOpenAI generated"
+    monkeypatch.setattr(
+        svc,
+        "score_image_ensemble",
+        lambda arr: {
+            "deepfake_score": 0.1, "verdict": "AUTHENTIC",
+            "ai_generated_score": 0.1, "face_swap_score": 0.1,
+            "visual_vit_prob": 0.1, "fft_artifact_score": 0.1,
+            "face_detected": True, "models_used": [],
+        },
+    )
+    result = svc.analyze_image_bytes(tagged)
+    assert result["provenance"]["generative_found"] is True
+    assert "AI METADATA / C2PA" in result["forensic_tags"]
+    assert result["ai_generated_score"] >= 0.80
+
+
+# ---------------------------------------------------------------------------
+# Tags / plain verdicts
+# ---------------------------------------------------------------------------
+
+def test_disclosure_and_guardrail_and_verified_tags():
+    import deepfake_service as svc
+
+    analysis = svc._base_analysis(
+        "COMPLETED", "SUSPICIOUS_MANIPULATION", (0.0, 4.0),
+        score=0.9, face_swap=0.95,
+        platform_ai_disclosure={"detected": True, "label": "AI info"},
+    )
+    analysis["guardrail_note"] = "without consensus"
+    analysis["verified_account"] = True
+    svc.build_forensic_tags_and_summary(analysis)
+    assert "PLATFORM AI LABEL" in analysis["forensic_tags"]
+    assert "CONSENSUS CAPPED" in analysis["forensic_tags"]
+    assert "VERIFIED ACCOUNT" in analysis["forensic_tags"]
+    assert "FACE SWAP" in analysis["forensic_tags"]
+
+
+@pytest.mark.parametrize(
+    "verdict,expected",
+    [
+        ("DEEPFAKE_DETECTED", "FAKE \u2014 DEEPFAKE DETECTED"),
+        ("VOICE_CLONE_DETECTED", "FAKE \u2014 VOICE CLONE DETECTED"),
+        ("AI_GENERATED", "AI-GENERATED CONTENT"),
+        ("SUSPICIOUS_MANIPULATION", "SUSPICIOUS \u2014 NEEDS REVIEW"),
+        ("AUTHENTIC", "AUTHENTIC \u2014 LIKELY REAL"),
+        ("NO_FACE_DETECTED", "NO FACE DETECTED"),
+    ],
+)
+def test_plain_verdict_mapping(verdict, expected):
+    import deepfake_service as svc
+
+    analysis = svc.build_forensic_tags_and_summary(
+        {"status": "COMPLETED", "verdict": verdict, "deepfake_score": 0.5}
+    )
+    assert analysis["plain_verdict"] == expected
+    assert analysis["plain_reason"]
+
+
+def test_audio_result_carries_tags():
+    import deepfake_service as svc
+
+    analysis = svc._attach_forensic_summary({
+        "status": "COMPLETED", "verdict": "VOICE_CLONE_DETECTED",
+        "fake_probability": 0.91, "audio_clone_score": 0.91,
+    })
+    assert "VOICE CLONE" in analysis["forensic_tags"]
+
+
+# ---------------------------------------------------------------------------
+# Feed URL relaxation at the API layer
+# ---------------------------------------------------------------------------
+
+def test_feed_url_accepted_with_frames_and_rejected_without(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+    import main as api_main
+    from fastapi.testclient import TestClient
+
+    captured: dict = {}
+
+    def fake_frames(frames, timestamps=None, source=None, **kwargs):
+        captured.update(kwargs)
+        return svc._base_analysis("COMPLETED", "AUTHENTIC", (0.0, 0.0), score=0.1)
+
+    monkeypatch.setattr(api_main, "analyze_video_frames_base64", fake_frames)
+    client = TestClient(api_main.app)
+    frame = _jpeg_b64(cv2, np)
+    box = {"x": 0.1, "y": 0.1, "w": 0.6, "h": 0.7}
+    resp = client.post(
+        "/analyze-deepfake",
+        json={
+            "url": "https://x.com/home",
+            "video_frames": [frame],
+            "crop_box": box,
+            "start_sec": 10,
+            "end_sec": 14,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert captured["crop_box"] == box
+    assert captured["start_sec"] == 10 and captured["end_sec"] == 14
+    assert captured.get("include_audio_lipsync") in (None, False)
+
+    resp_feed = client.post(
+        "/analyze-deepfake", json={"url": "https://www.instagram.com/reels/"}
+    )
+    assert resp_feed.status_code == 400
+
+    resp_bad = client.post(
+        "/analyze-deepfake",
+        json={"url": "https://example.com/page", "video_frames": [frame]},
+    )
+    assert resp_bad.status_code == 400
+
+
+def test_deepfake_endpoint_rejects_bad_crop_with_422():
+    import main as api_main
+    from fastapi.testclient import TestClient
+
+    client = TestClient(api_main.app)
+    resp = client.post(
+        "/analyze-deepfake",
+        json={
+            "url": "https://x.com/home",
+            "video_frames": ["x"],
+            "crop_box": {"x": 0.5, "y": 0.0, "w": 0.6, "h": 0.5},
+        },
+    )
+    assert resp.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Prompt regressions
+# ---------------------------------------------------------------------------
+
+def test_prompt_upgrades_present_and_schema_intact():
+    import factcheck_service as fc
+
+    verdict = fc.VERDICT_SYSTEM
+    assert "Tier 1 DIRECT" in verdict
+    assert "Tier 2 INDIRECT" in verdict
+    assert "Tier 3 ABSENT" in verdict
+    assert "0.40-0.69" in verdict
+    assert "at most 35 words" in verdict
+    assert "22 words" not in verdict
+    assert "NEVER output Arabic or Urdu" in verdict
+    assert '"evidence_sufficient"' in verdict and '"source_indexes"' in verdict
+
+    claim = fc.CLAIM_EXTRACTION_SYSTEM
+    assert "unanchorable" in claim
+    assert 'Do NOT append generic boilerplate such as "fake" or "debunked"' in claim
+    assert "NEVER output Arabic or Urdu" in claim
+    for key in ("counterevidence_query_en", "primary_query_en", "specific_detail", "importance"):
+        assert key in claim
