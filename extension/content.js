@@ -3431,6 +3431,10 @@
       st.els.audioBtn.setAttribute("aria-pressed", String(Boolean(st.includeAudioLipsync)));
       st.els.audioBtn.classList.toggle("is-on", Boolean(st.includeAudioLipsync));
     }
+    if (st.els.factcheckBtn) {
+      st.els.factcheckBtn.setAttribute("aria-pressed", String(st.includeFactCheck !== false));
+      st.els.factcheckBtn.classList.toggle("is-on", st.includeFactCheck !== false);
+    }
     updateRoiBoxEl(st);
   }
 
@@ -3656,6 +3660,13 @@
       st.includeAudioLipsync = !st.includeAudioLipsync;
       syncRoiToggles(st);
     });
+    if (st.els.factcheckBtn) {
+      st.els.factcheckBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        st.includeFactCheck = !(st.includeFactCheck !== false);
+        syncRoiToggles(st);
+      });
+    }
     st.els.cancelBtn.addEventListener("click", function (event) {
       event.stopPropagation();
       closeRoiStudio({ restore: true });
@@ -3664,6 +3675,293 @@
       event.stopPropagation();
       analyzeRoiSelection();
     });
+  }
+
+  // -----------------------------------------------------------------------
+  // Scoped transcript harvest for cross-modal fact-check (2.5s budget):
+  // sniffed bodies -> textTracks -> panel DOM -> live-caption buffer.
+  // -----------------------------------------------------------------------
+
+  function sliceTranscriptWindow(segments, lo, hi) {
+    var out = [];
+    var chars = 0;
+    (segments || []).forEach(function (segment) {
+      var start = Number(segment && segment.start);
+      var end = Number(segment && segment.end);
+      if (!Number.isFinite(start)) return;
+      if (!Number.isFinite(end) || end <= start) end = start + 2;
+      if (end < lo || start > hi) return;
+      var text = String((segment && segment.text) || "").replace(/\s+/g, " ").trim();
+      if (!text) return;
+      if (out.length >= 60 || chars + text.length > 3500) return;
+      chars += text.length;
+      out.push({ start: start, end: end, text: text.slice(0, 500) });
+    });
+    return out;
+  }
+
+  function parsePanelTimestampText(text) {
+    var m = /(\d+):(\d{2})(?::(\d{2}))?/.exec(String(text || ""));
+    if (!m) return null;
+    if (m[3] !== undefined) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+    return Number(m[1]) * 60 + Number(m[2]);
+  }
+
+  function parseTimedtextBodyMini(body) {
+    var rows = [];
+    try {
+      var trimmed = String(body || "").trim();
+      if (trimmed[0] === "{") {
+        var data = JSON.parse(body);
+        (data.events || []).forEach(function (event) {
+          if (!event || !event.segs) return;
+          var text = event.segs.map(function (seg) { return (seg && (seg.utf8 || seg.text)) || ""; }).join("");
+          text = text.replace(/\s+/g, " ").trim();
+          if (!text) return;
+          var start = (Number(event.tStartMs) || 0) / 1000;
+          var dur = (Number(event.dDurationMs) || 0) / 1000;
+          rows.push({ start: start, end: dur > 0 ? start + dur : start + 2, text: text });
+        });
+      } else if (trimmed[0] === "<") {
+        var pattern = /<p([^>]*)>([\s\S]*?)<\/p>/gi;
+        var match;
+        while ((match = pattern.exec(body)) !== null) {
+          var tAttr = /t="([^"]*)"/.exec(match[1] || "");
+          var dAttr = /d="([^"]*)"/.exec(match[1] || "");
+          var rawT = tAttr ? parseFloat(tAttr[1]) : 0;
+          var startSec = String(tAttr && tAttr[1]).indexOf(".") !== -1 ? rawT : rawT / 1000;
+          var rawD = dAttr ? parseFloat(dAttr[1]) : 0;
+          var durSec = String(dAttr && dAttr[1]).indexOf(".") !== -1 ? rawD : rawD / 1000;
+          var cell = String(match[2] || "")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&quot;/g, '"')
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&amp;/g, "&")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (cell) rows.push({ start: startSec, end: durSec > 0 ? startSec + durSec : startSec + 2, text: cell });
+        }
+      }
+    } catch (error) {
+      return [];
+    }
+    rows.sort(function (a, b) { return a.start - b.start; });
+    return rows;
+  }
+
+  function extractTranscriptJsonSegmentsMini(data) {
+    var out = [];
+    function textOf(obj) {
+      if (!obj || typeof obj !== "object") return "";
+      var candidates = [obj.snippet, obj.text, obj.runs, obj.content];
+      for (var c = 0; c < candidates.length; c += 1) {
+        var cand = candidates[c];
+        if (typeof cand === "string" && cand.trim()) return cand.replace(/\s+/g, " ").trim();
+        if (Array.isArray(cand)) {
+          var joined = cand.map(function (run) { return (run && (run.text || run.content)) || ""; }).join("");
+          if (joined.trim()) return joined.replace(/\s+/g, " ").trim();
+        } else if (cand && typeof cand === "object") {
+          if (Array.isArray(cand.runs)) {
+            var jr = cand.runs.map(function (run) { return (run && (run.text || run.content)) || ""; }).join("");
+            if (jr.trim()) return jr.replace(/\s+/g, " ").trim();
+          }
+          if (typeof cand.content === "string" && cand.content.trim()) return cand.content.replace(/\s+/g, " ").trim();
+        }
+      }
+      return "";
+    }
+    function walk(node, depth) {
+      if (!node || typeof node !== "object" || depth > 24) return;
+      var payloads = [];
+      if (node.transcriptSegmentRenderer) payloads.push(node.transcriptSegmentRenderer);
+      if (node.transcriptSegmentViewModel) payloads.push(node.transcriptSegmentViewModel);
+      if (!payloads.length && Number.isFinite(Number(node.startMs)) && (node.snippet || node.text || node.runs)) {
+        payloads.push(node);
+      }
+      payloads.forEach(function (payload) {
+        var text = textOf(payload);
+        var startMs = Number(payload.startMs);
+        var start = Number.isFinite(startMs)
+          ? startMs / 1000
+          : parsePanelTimestampText(payload.timestampText || payload.startTimeText || payload.timestamp || "");
+        if (!text || start === null || start === undefined || !Number.isFinite(Number(start))) return;
+        var endMs = Number(payload.endMs);
+        var seg = {
+          start: Number(start),
+          end: Number.isFinite(endMs) ? endMs / 1000 : Number(start) + 2,
+          text: text
+        };
+        var duplicate = out.some(function (existing) { return existing.start === seg.start && existing.text === seg.text; });
+        if (!duplicate) out.push(seg);
+      });
+      Object.keys(node).forEach(function (key) { walk(node[key], depth + 1); });
+    }
+    walk(data, 0);
+    out.sort(function (a, b) { return a.start - b.start; });
+    return out;
+  }
+
+  function parsePanelDomSegmentsMini() {
+    var panel = null;
+    try { panel = document.querySelector('[target-id*="transcript" i], ytd-transcript-renderer, macro-markers-panel-renderer'); } catch (error) { panel = null; }
+    var rootNode = panel || document;
+    var rows = rootNode.querySelectorAll("ytd-transcript-segment-renderer, transcript-segment-view-model");
+    var out = [];
+    for (var i = 0; i < rows.length; i += 1) {
+      var row = rows[i];
+      var tsEl = null;
+      var textEl = null;
+      try { tsEl = row.querySelector('.segment-timestamp, [class*="timestamp" i], .ytwTranscriptSegmentViewModelTimestamp'); } catch (error) { tsEl = null; }
+      try { textEl = row.querySelector('.segment-text, span[role="text"], .yt-core-attributed-string, yt-formatted-string'); } catch (error) { textEl = null; }
+      var start = parsePanelTimestampText(tsEl ? tsEl.textContent : "");
+      var text = textEl ? String(textEl.textContent || "").replace(/\s+/g, " ").trim() : "";
+      if (start !== null && text) {
+        out.push({ start: start, end: null, text: text });
+      }
+    }
+    if (out.length >= 3) {
+      out.sort(function (a, b) { return a.start - b.start; });
+      out.forEach(function (seg, idx) {
+        var next = out[idx + 1];
+        seg.end = next && next.start > seg.start ? next.start : seg.start + 4;
+      });
+      return out;
+    }
+    if (panel) {
+      var lines = String(panel.innerText || "").split(/\n+/);
+      var paired = [];
+      var current = null;
+      lines.forEach(function (line) {
+        var raw = String(line || "").replace(/\s+/g, " ").trim();
+        if (!raw) return;
+        if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(raw)) {
+          var onlyStart = parsePanelTimestampText(raw);
+          if (onlyStart !== null) {
+            if (current && current.text) paired.push(current);
+            current = { start: onlyStart, end: null, text: "" };
+          }
+          return;
+        }
+        var inline = /^(\d{1,2}:\d{2}(?::\d{2})?)\s+(.+)$/.exec(raw);
+        if (inline) {
+          var inlineStart = parsePanelTimestampText(inline[1]);
+          if (inlineStart !== null) {
+            if (current && current.text) paired.push(current);
+            current = { start: inlineStart, end: null, text: inline[2].trim() };
+          }
+          return;
+        }
+        if (current) current.text = current.text ? current.text + " " + raw : raw;
+      });
+      if (current && current.text) paired.push(current);
+      paired.sort(function (a, b) { return a.start - b.start; });
+      paired.forEach(function (seg, idx) {
+        var next = paired[idx + 1];
+        seg.end = next && next.start > seg.start ? next.start : seg.start + 4;
+      });
+      if (paired.length > out.length) return paired;
+    }
+    return out;
+  }
+
+  function currentYouTubeVideoIdMini() {
+    try {
+      var q = new URLSearchParams(window.location.search).get("v");
+      if (q) return q;
+      var parts = String(window.location.pathname || "").split("/").filter(Boolean);
+      if (parts.length >= 2 && ["shorts", "live", "embed", "v"].indexOf(parts[0]) !== -1) return parts[1];
+    } catch (error) { /* ignore */ }
+    return null;
+  }
+
+  async function harvestScopedTranscript(range, video) {
+    var deadline = Date.now() + 2500;
+    var nowSec = Number(video && video.currentTime) || 0;
+    var lo = range ? Math.max(0, range.startSec - 10) : Math.max(0, nowSec - 15);
+    var hi = range ? range.endSec + 10 : nowSec + 15;
+    function finish(segments, source) {
+      var sliced = sliceTranscriptWindow(segments, lo, hi);
+      return sliced.length ? { segments: sliced, source: source } : null;
+    }
+    try {
+      var ytId = currentYouTubeVideoIdMini();
+      if (ytId && window.__doomfilterPotBodies && window.__doomfilterPotBodies[ytId] && window.__doomfilterPotBodies[ytId].text) {
+        var fromPot = finish(parseTimedtextBodyMini(window.__doomfilterPotBodies[ytId].text), "sniffer-timedtext");
+        if (fromPot) return fromPot;
+      }
+      if (ytId && window.__doomfilterTranscriptBodies && window.__doomfilterTranscriptBodies[ytId] && window.__doomfilterTranscriptBodies[ytId].text) {
+        try {
+          var fromSniffed = finish(extractTranscriptJsonSegmentsMini(JSON.parse(window.__doomfilterTranscriptBodies[ytId].text)), "sniffer-get_transcript");
+          if (fromSniffed) return fromSniffed;
+        } catch (error) { /* fall through */ }
+      }
+      var fromTracks = finish(collectTextTrackSegments(), "browser_text_tracks");
+      if (fromTracks) return fromTracks;
+      var fromPanel = finish(parsePanelDomSegmentsMini(), "transcript-panel");
+      if (fromPanel) return fromPanel;
+      var fromLive = finish(getLiveCaptionSegments(), "live-dom");
+      if (fromLive) return fromLive;
+      if (ytId && Date.now() < deadline) {
+        var opened = await new Promise(function (resolve) {
+          var openedByUs = false;
+          function closePanel() {
+            try {
+              var panelNow = document.querySelector('[target-id*="transcript" i], ytd-transcript-renderer');
+              var closeBtn = panelNow ? panelNow.querySelector('#visibility-button button, button[aria-label*="Close" i]') : null;
+              if (!closeBtn) closeBtn = document.querySelector('button[aria-label*="Close transcript" i]');
+              if (closeBtn) closeBtn.click();
+            } catch (error) { /* ignore */ }
+          }
+          function poll() {
+            if (parsePanelDomSegmentsMini().length >= 3) {
+              if (openedByUs) closePanel();
+              resolve(true);
+              return;
+            }
+            if (Date.now() >= deadline) {
+              if (openedByUs) closePanel();
+              resolve(false);
+              return;
+            }
+            window.setTimeout(poll, 100);
+          }
+          try {
+            var btn = document.querySelector("ytd-video-description-transcript-section-renderer button")
+              || document.querySelector('button[aria-label*="transcript" i]');
+            if (!btn) {
+              var expand = document.querySelector("#description #expand, #expand");
+              if (expand) {
+                try { expand.click(); } catch (error) { /* ignore */ }
+                window.setTimeout(function () {
+                  try {
+                    var lateBtn = document.querySelector("ytd-video-description-transcript-section-renderer button")
+                      || document.querySelector('button[aria-label*="transcript" i]');
+                    if (lateBtn) { lateBtn.click(); openedByUs = true; }
+                    poll();
+                  } catch (error) { resolve(false); }
+                }, 300);
+                return;
+              }
+              resolve(false);
+              return;
+            }
+            btn.click();
+            openedByUs = true;
+            poll();
+          } catch (error) {
+            resolve(false);
+          }
+        });
+        if (opened) {
+          var fromOpenedPanel = finish(parsePanelDomSegmentsMini(), "transcript-panel");
+          if (fromOpenedPanel) return fromOpenedPanel;
+        }
+      }
+    } catch (error) {
+      /* harvest is best-effort within budget */
+    }
+    return { segments: [], source: "none" };
   }
 
   async function openRoiStudio(options) {
@@ -3724,6 +4022,12 @@
     fullBtn.className = "doomfilter-roi-chip";
     fullBtn.textContent = "Full Frame";
     fullBtn.setAttribute("aria-pressed", "false");
+    var factcheckBtn = document.createElement("button");
+    factcheckBtn.type = "button";
+    factcheckBtn.className = "doomfilter-roi-chip is-on";
+    factcheckBtn.textContent = "+ Fact-Check";
+    factcheckBtn.setAttribute("aria-pressed", "true");
+    factcheckBtn.title = "Cross-check the spoken words in this window against live news sources";
     var audioBtn = document.createElement("button");
     audioBtn.type = "button";
     audioBtn.className = "doomfilter-roi-chip";
@@ -3738,7 +4042,7 @@
     cancelBtn.type = "button";
     cancelBtn.className = "doomfilter-roi-chip is-cancel";
     cancelBtn.textContent = "\u2715 Cancel";
-    [fullBtn, audioBtn, analyzeBtn, cancelBtn].forEach(function (btn) { actions.appendChild(btn); });
+    [fullBtn, factcheckBtn, audioBtn, analyzeBtn, cancelBtn].forEach(function (btn) { actions.appendChild(btn); });
     dock.appendChild(liveLabel);
     dock.appendChild(rangeWrap);
     dock.appendChild(badge);
@@ -3751,6 +4055,7 @@
       video: video,
       box: box,
       fullFrame: false,
+      includeFactCheck: true,
       includeAudioLipsync: false,
       isLive: isLive,
       startSec: range ? range.startSec : Number(video.currentTime) || 0,
@@ -3769,6 +4074,7 @@
         endInput: endInput,
         badge: badge,
         fullBtn: fullBtn,
+        factcheckBtn: factcheckBtn,
         audioBtn: audioBtn,
         analyzeBtn: analyzeBtn,
         cancelBtn: cancelBtn
@@ -3836,6 +4142,26 @@
       });
       card.appendChild(breakdown);
     }
+    var semantic = analysis && analysis.semantic_check;
+    if (semantic && (semantic.summary || (Array.isArray(semantic.sources) && semantic.sources.length))) {
+      var semBox = createEl("div", "doomfilter-roi-result-semantic");
+      semBox.appendChild(createEl("div", "doomfilter-roi-result-semantic-label", "FACT-CHECK CONTEXT"));
+      if (semantic.summary) {
+        semBox.appendChild(createEl("p", "doomfilter-roi-result-semantic-summary", String(semantic.summary)));
+      }
+      (Array.isArray(semantic.sources) ? semantic.sources : []).slice(0, 2).forEach(function (src) {
+        var safeSrc = safeHttpUrl(src && src.url);
+        if (!safeSrc) return;
+        var link = document.createElement("a");
+        link.href = safeSrc;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.className = "doomfilter-roi-result-semantic-link";
+        link.textContent = String((src && src.title) || safeSrc).slice(0, 90);
+        semBox.appendChild(link);
+      });
+      card.appendChild(semBox);
+    }
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "doomfilter-roi-result-close";
@@ -3887,9 +4213,18 @@
         : st.box;
     var range = st.isLive ? null : { startSec: st.startSec, endSec: st.endSec };
     var includeAudio = Boolean(st.includeAudioLipsync);
+    var includeFactcheck = st.includeFactCheck !== false;
     var apiKey = st.apiKey || "";
     var requestUrl = st.url || resolveActiveVideoPermalink() || window.location.href;
     var requestTitle = st.videoTitle || document.title || "";
+    var harvested = { segments: [], source: "none" };
+    if (includeFactcheck) {
+      try {
+        harvested = await harvestScopedTranscript(range, video);
+      } catch (harvestError) {
+        harvested = { segments: [], source: "none" };
+      }
+    }
     closeRoiStudio({ restore: false });
     var badgeText = range && roi && roi.formatRangeBadge ? roi.formatRangeBadge(range.startSec, range.endSec) : null;
     handleScanProgress({
@@ -3946,6 +4281,11 @@
       }
       if (includeAudio) {
         payload.include_audio_lipsync = true;
+      }
+      payload.include_factcheck = includeFactcheck;
+      payload.transcript_segments = harvested.segments;
+      if (harvested.source && harvested.source !== "none") {
+        payload.transcript_source = harvested.source;
       }
       var response = await sendRuntimeMessage({
         type: "DOOMFILTER_DEEPFAKE_SCAN",

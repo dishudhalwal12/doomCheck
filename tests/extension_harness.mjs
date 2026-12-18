@@ -294,5 +294,31 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   check("background consumes deepfake NDJSON stream", backgroundSrc.includes("/analyze-deepfake/stream") && backgroundSrc.includes("readDeepfakeStream"));
 }
 
+// Scoped transcript slicing for cross-modal fact-check (content.js helper).
+{
+  const sliceStart = contentSrc.indexOf("function sliceTranscriptWindow");
+  check("content defines sliceTranscriptWindow", sliceStart !== -1);
+  if (sliceStart !== -1) {
+    const sliceEnd = contentSrc.indexOf("\n  function ", sliceStart + 10);
+    const sandbox5 = {};
+    vm.createContext(sandbox5);
+    vm.runInContext(contentSrc.slice(sliceStart, sliceEnd) + "\nthis.__slice = sliceTranscriptWindow;", sandbox5);
+    const segs = [
+      { start: 0, end: 2, text: "alpha" },
+      { start: 8, end: 11, text: "bravo" },
+      { start: 15, end: 17, text: "charlie" },
+      { start: 30, end: 32, text: "delta" }
+    ];
+    const sliced = sandbox5.__slice(segs, 0, 24);
+    check("sliceTranscriptWindow keeps cushion window", sliced.length === 3 && sliced[2].text === "charlie", JSON.stringify(sliced));
+    const many = Array.from({ length: 80 }, (_, i) => ({ start: i * 2, end: i * 2 + 1, text: "seg" + i }));
+    const capped = sandbox5.__slice(many, 0, 1000);
+    check("sliceTranscriptWindow caps at 60 segments", capped.length === 60, String(capped.length));
+  }
+  check("studio has default-ON + Fact-Check chip", contentSrc.includes("+ Fact-Check") && contentSrc.includes("includeFactCheck: true"));
+  check("content harvests scoped transcript for deepfake payload", contentSrc.includes("harvestScopedTranscript") && contentSrc.includes("payload.include_factcheck"));
+  check("popup renders semantic fact-check context", popupSrc.includes("renderSemanticCheck") && popupSrc.includes("forensicSemantic"));
+}
+
 console.log(`extension_harness: ${passes} passed, ${failures} failed`);
 process.exit(failures ? 1 : 0);

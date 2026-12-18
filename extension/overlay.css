@@ -1178,6 +1178,35 @@ html.doomfilter-transcript-harvest ytd-engagement-panel-section-list-renderer {
   color: #F5F5F7 !important;
 }
 
+.doomfilter-roi-result-semantic {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+  margin-top: 10px !important;
+  font-size: 11px !important;
+  line-height: 1.5 !important;
+  color: rgba(245, 245, 247, 0.74) !important;
+}
+
+.doomfilter-roi-result-semantic-label {
+  font-size: 9px !important;
+  font-weight: 900 !important;
+  letter-spacing: 0.12em !important;
+  color: #22c55e !important;
+}
+
+.doomfilter-roi-result-semantic-summary {
+  margin: 0 !important;
+}
+
+.doomfilter-roi-result-semantic-link {
+  color: #22c55e !important;
+  text-decoration: underline !important;
+  text-underline-offset: 2px !important;
+  overflow-wrap: anywhere !important;
+  pointer-events: auto !important;
+}
+
 .doomfilter-roi-result-close {
   position: absolute !important;
   top: 10px !important;

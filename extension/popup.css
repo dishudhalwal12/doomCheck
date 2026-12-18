@@ -654,6 +654,38 @@ input {
   color: var(--df-text);
 }
 
+.forensic-semantic {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 100%;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--df-muted);
+}
+
+.forensic-semantic:empty {
+  display: none;
+}
+
+.forensic-semantic-label {
+  font-size: 9px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  color: var(--df-emerald);
+}
+
+.forensic-semantic-summary {
+  margin: 0;
+}
+
+.forensic-semantic-link {
+  color: var(--df-emerald);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+
 /* Toggle row ----------------------------------------------------------------- */
 
 .toggle-row {

@@ -252,6 +252,7 @@
     els.forensicTags = document.getElementById("forensicTags");
     els.forensicPlain = document.getElementById("forensicPlain");
     els.modelBreakdown = document.getElementById("modelBreakdown");
+    els.forensicSemantic = document.getElementById("forensicSemantic");
     els.verdictReportPanel = document.getElementById("verdictReportPanel");
     els.verdictSummaryPill = document.getElementById("verdictSummaryPill");
     els.verdictReportList = document.getElementById("verdictReportList");
@@ -406,6 +407,9 @@
     if (els.modelBreakdown) {
       els.modelBreakdown.textContent = "";
     }
+    if (els.forensicSemantic) {
+      els.forensicSemantic.textContent = "";
+    }
   }
 
   var FORENSIC_RISK_TAGS = {
@@ -461,6 +465,41 @@
       els.forensicPlain.hidden = !plain;
     }
     renderModelBreakdown(analysis);
+    renderSemanticCheck(analysis);
+  }
+
+  function renderSemanticCheck(analysis) {
+    if (!els.forensicSemantic) {
+      return;
+    }
+    els.forensicSemantic.textContent = "";
+    var semantic = analysis && analysis.semantic_check;
+    if (!semantic || typeof semantic !== "object") {
+      return;
+    }
+    if (semantic.summary) {
+      var label = document.createElement("div");
+      label.className = "forensic-semantic-label";
+      label.textContent = "FACT-CHECK CONTEXT";
+      els.forensicSemantic.appendChild(label);
+      var summary = document.createElement("p");
+      summary.className = "forensic-semantic-summary";
+      summary.textContent = String(semantic.summary);
+      els.forensicSemantic.appendChild(summary);
+    }
+    (Array.isArray(semantic.sources) ? semantic.sources : []).slice(0, 2).forEach(function (src) {
+      var safeSrc = safeHttpUrl(src && src.url);
+      if (!safeSrc) {
+        return;
+      }
+      var link = document.createElement("a");
+      link.href = safeSrc;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "forensic-semantic-link";
+      link.textContent = String((src && src.title) || safeSrc).slice(0, 90);
+      els.forensicSemantic.appendChild(link);
+    });
   }
 
   function setForensicsAnalyzing() {
