@@ -45,7 +45,13 @@ DEEPFAKE_HF_MODELS = (
     ds.DEFAULT_SECONDARY_MODEL,
     ds.DEFAULT_AI_IMAGE_MODEL,
     ds.DEFAULT_AUDIO_MODEL,
+    ds.GEND_MODEL_ID,
 )
+# GenD's CLIPEncoder initializes its vision tower + processor from the
+# upstream CLIP repo before loading GenD weights, so bake that snapshot
+# too. (Upstream loads it unpinned; weights are then overwritten by the
+# pinned GenD checkpoint.)
+GEND_CLIP_BACKBONE = "openai/clip-vit-large-patch14"
 WHISPER_REPO = "Systran/faster-whisper-base"
 WHISPER_REVISION = "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66"
 
@@ -165,10 +171,21 @@ def _with_retry(label: str, fn) -> None:
             time.sleep(10 * attempt)
 
 
+def prefetch_gend_clip_backbone() -> None:
+    print(f"[prefetch] GenD CLIP backbone: {GEND_CLIP_BACKBONE}")
+    snapshot_download(
+        repo_id=GEND_CLIP_BACKBONE,
+        allow_patterns=_MODEL_ALLOW_PATTERNS,
+        ignore_patterns=_MODEL_IGNORE_PATTERNS,
+    )
+    print(f"[prefetch]   -> cached in {os.getenv('HF_HOME', '~/.cache/huggingface')}")
+
+
 def main() -> None:
     MODEL_ROOT.mkdir(parents=True, exist_ok=True)
     _with_retry("FF++ model", prefetch_ffpp)
     _with_retry("transformers models", prefetch_transformers_models)
+    _with_retry("GenD CLIP backbone", prefetch_gend_clip_backbone)
     _with_retry("raiw weights", prefetch_raiw)
     _with_retry("FaceLandmarker model", prefetch_landmarker)
     _with_retry("faster-whisper model", prefetch_whisper)

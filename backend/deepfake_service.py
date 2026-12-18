@@ -66,6 +66,18 @@ _VERIFIED_SIGLIP2_MIN = 0.75
 # family beside Wvolf/SigLIP2 — never a replacement for the calibrated core.
 FFPP_MODEL_ID = "Xicor9/efficientnet-b0-ffpp-c23"
 FFPP_MODEL_FILE = "efficientnet_b0_ffpp_c23.pth"
+# SOTA primary face-forensics backbone (WACV 2026, arXiv:2508.06248):
+# CLIP ViT-L/14 + linear probe head, custom modeling code vendored in
+# backend/gend_modeling.py (MIT). Pinned to the exact HF commit probed live.
+GEND_MODEL_ID = "yermandy/GenD_CLIP_L_14"
+GEND_MODEL_REVISION = "891ce014a0308386c4d7d25b3dcf436a22db5504"
+GEND_CLIP_BACKBONE = "openai/clip-vit-large-patch14"
+# TwinD (Nov 2026) evaluated in the Step-1 probe but NOT wired: its HF repo
+# ships weights only (no modeling code/config), so loading it would require
+# vendoring the authors' external GitHub inference code. SHA recorded here
+# for a future vendoring pass; GenD_CLIP_L_14 is the sole SOTA backbone.
+TWIND_MODEL_ID = "yermandy/TwinD"
+TWIND_MODEL_REVISION = "e9557c68533b6ec2388973e7f5eba456536892bb"
 _FFPP_INPUT_SIZE = 224
 _FFPP_MIN_FACE_WIDTH = 64
 _FFPP_BLUR_VAR_MIN = 18.0
@@ -84,6 +96,8 @@ MODEL_REVISIONS: dict[str, str] = {
     DEFAULT_AI_IMAGE_MODEL: "60e82406916921b823616bee33397baab38af3f0",
     DEFAULT_AUDIO_MODEL: "de3cde5a29c449bb5268814e421b46bf6ebdcd72",
     FFPP_MODEL_ID: "21aebf2d1c8a7ba85eb61734884c50c877c38ea3",
+    GEND_MODEL_ID: GEND_MODEL_REVISION,
+    TWIND_MODEL_ID: TWIND_MODEL_REVISION,
 }
 # RAIW source classifier (fail-soft third consensus family; see _raiw_*).
 RAIW_SOURCE_MODEL_ID = "wiltodelta/raiw-source-classify"
@@ -1124,11 +1138,15 @@ def _detect_face_box(frame_bgr: Any) -> tuple[int, int, int, int] | None:
     return (int(best[0]), int(best[1]), int(best[2]), int(best[3]))
 
 
-def _crop_face(frame_bgr: Any, box: tuple[int, int, int, int]) -> Any:
-    """Square face crop with a small 15% margin (ViT input is 224x224)."""
+def _crop_face(frame_bgr: Any, box: tuple[int, int, int, int], pad_frac: float = 0.15) -> Any:
+    """Square face crop with ``pad_frac`` margin (ViT/CLIP input is 224x224).
+
+    GenD/CLIP face-swap detectors use generous crops (pad_frac~0.28) because
+    blending boundaries live at the jaw/cheek/hairline, not the tight face.
+    """
     height, width = frame_bgr.shape[:2]
     x, y, w, h = box
-    pad_x, pad_y = int(w * 0.15), int(h * 0.15)
+    pad_x, pad_y = int(w * pad_frac), int(h * pad_frac)
     x1, y1 = max(0, x - pad_x), max(0, y - pad_y)
     x2, y2 = min(width, x + w + pad_x), min(height, y + h + pad_y)
     # Expand the shorter side so resizing to a square does not distort the face.
@@ -1298,11 +1316,10 @@ def _v2_enabled() -> bool:
 def _v2_face_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
     """prithivMLmods Deep-Fake-Detector-v2 as an independent face-swap voter.
 
-    Calibration note (live probe + benchmark history in the module header):
-    this model's raw "Deepfake" probability is inverted on face crops
-    (true fakes score Realism ~0.9, true reals score Deepfake ~0.8 on
-    Hemg). We therefore return the corrected probability ``1 - p`` so the
-    voter agrees in direction with Wvolf/FF++ before median fusion.
+    Returns the RAW "Deepfake" class probability. An earlier 1-p
+    correction was an artifact of the Hemg whole-face-synthesis subset
+    (raw AUC 0.049 there); on real face-swap footage the raw score is
+    correctly oriented (0.73 on the known Obama deepfake live test).
     Local pipeline only (shared _VIT_PIPELINES cache); fail-soft to Nones.
     """
     if not crops_bgr or not _v2_enabled():
@@ -1350,18 +1367,134 @@ def _v2_face_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
     raw = _relabel_outputs_from_id2label(raw, _classifier_id2label(classifier))
     if isinstance(raw, dict):
         raw = [raw]
-    corrected_by_valid_index = {}
+    # Raw "Deepfake" class probability, NO inversion: the 1-p correction
+    # from the previous calibration was an artifact of the Hemg dataset
+    # (whose label-0 "fakes" are largely whole-face syntheses this model
+    # calls Realism; raw AUC there is 0.049). On real face-swap footage
+    # (the Obama live test) the raw score is correctly oriented (0.73 on
+    # a known deepfake), and class semantics are literally "Deepfake".
+    raw_by_valid_index = {}
     for position, item in enumerate(raw if isinstance(raw, list) else []):
         prob = _fake_prob_from_label_scores(item)
-        corrected_by_valid_index[position] = _clamp01(1.0 - float(prob)) if prob is not None else None
+        raw_by_valid_index[position] = _clamp01(float(prob)) if prob is not None else None
     results: list[float | None] = []
     valid_position = 0
     for image in images:
         if image is None:
             results.append(None)
         else:
-            results.append(corrected_by_valid_index.get(valid_position))
+            results.append(raw_by_valid_index.get(valid_position))
             valid_position += 1
+    return results
+
+
+_GEND_MODEL: Any = None
+_GEND_MODEL_DEVICE: str | None = None
+_GEND_FAILED_AT: float | None = None
+_GEND_LOCK = threading.Lock()
+GEND_MODEL_NAME = "GenD CLIP-L/14 (WACV 2026)"
+
+
+def _gend_enabled() -> bool:
+    raw = os.getenv("DEEPFAKE_GEND_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _gend_device() -> str:
+    """Resolve the GenD inference device: DEEPFAKE_DEVICE=auto|mps|cpu|cuda."""
+    requested = os.getenv("DEEPFAKE_DEVICE", "auto").strip().lower() or "auto"
+    try:
+        import torch
+    except Exception:
+        return "cpu"
+    if requested in {"cpu", "cuda"}:
+        return requested
+    if requested == "mps":
+        try:
+            return "mps" if torch.backends.mps.is_available() else "cpu"
+        except Exception:
+            return "cpu"
+    # auto: Apple Silicon MPS when available, else CPU (Linux/Docker).
+    try:
+        return "mps" if torch.backends.mps.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def _load_gend_model() -> tuple[Any, str] | None:
+    """Lazy-load the vendored GenD model + CLIP-L/14 backbone (cached)."""
+    global _GEND_MODEL, _GEND_MODEL_DEVICE, _GEND_FAILED_AT
+    if _GEND_MODEL is not None:
+        return _GEND_MODEL, _GEND_MODEL_DEVICE or "cpu"
+    if _GEND_FAILED_AT is not None and time.monotonic() - _GEND_FAILED_AT < _model_failure_cooldown_sec():
+        return None
+    with _GEND_LOCK:
+        if _GEND_MODEL is not None:
+            return _GEND_MODEL, _GEND_MODEL_DEVICE or "cpu"
+        try:
+            try:
+                from gend_modeling import GenD
+            except ImportError:
+                from .gend_modeling import GenD  # type: ignore[no-redef]
+            model = GenD.from_pretrained(GEND_MODEL_ID, revision=GEND_MODEL_REVISION)
+            device = _gend_device()
+            model.to(device)
+            model.eval()
+            _GEND_MODEL = model
+            _GEND_MODEL_DEVICE = device
+            _GEND_FAILED_AT = None
+            logger.info("Loaded GenD face-forensics model %s on %s", GEND_MODEL_ID, device)
+            return model, device
+        except Exception as exc:
+            _GEND_FAILED_AT = time.monotonic()
+            logger.warning("Could not load GenD model %s: %s", GEND_MODEL_ID, exc)
+            return None
+
+
+def _gend_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
+    """GenD (WACV 2026) fake probabilities via the model's own preprocess.
+
+    Uses ``model.feature_extractor.preprocess`` (CLIPProcessor) exactly as
+    upstream — no hand-rolled normalization. Polarity verified live on
+    Hemg (12 fake + 12 real): softmax index 1 is the Fake class
+    (AUC 0.639 raw direction vs 0.361 inverted; ~47ms/crop MPS warm).
+    Generous crops are the caller's job (pad_frac=0.28); fail-soft to Nones.
+    """
+    if not crops_bgr:
+        return []
+    if not _gend_enabled():
+        return [None] * len(crops_bgr)
+    loaded = _load_gend_model()
+    if loaded is None:
+        return [None] * len(crops_bgr)
+    model, device = loaded
+    try:
+        import cv2
+        import torch
+        from PIL import Image
+    except Exception as exc:
+        logger.debug("GenD preprocessing deps unavailable: %s", exc)
+        return [None] * len(crops_bgr)
+    valid_positions: list[int] = []
+    tensors = []
+    for index, crop in enumerate(crops_bgr):
+        if crop is None or getattr(crop, "size", 0) == 0:
+            continue
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB) if getattr(crop, "ndim", 2) == 3 else crop
+        tensors.append(model.feature_extractor.preprocess(Image.fromarray(rgb)))
+        valid_positions.append(index)
+    if not tensors:
+        return [None] * len(crops_bgr)
+    try:
+        batch = torch.stack(tensors).to(device)
+        with torch.no_grad():
+            probs = torch.softmax(model(batch), dim=-1)[:, 1].detach().cpu().tolist()
+    except Exception as exc:
+        logger.warning("GenD inference failed: %s", exc)
+        return [None] * len(crops_bgr)
+    results: list[float | None] = [None] * len(crops_bgr)
+    for position, prob in zip(valid_positions, probs, strict=False):
+        results[position] = _clamp01(float(prob))
     return results
 
 
@@ -1725,6 +1858,7 @@ def fuse_dual_track_scores(
     lip_mismatch: bool = False,
     is_verified: bool = False,
     v2_prob: float | None = None,
+    gend_prob: float | None = None,
     faces_detected: int = 0,
     frames_analyzed: int = 0,
     sharp_ffpp: int = 0,
@@ -1770,7 +1904,28 @@ def fuse_dual_track_scores(
     single_face_swap = False
     fs_corroborated = False
     fs_corroborated_verified = False
-    if len(voters) >= 2:
+    gend = _num(gend_prob)
+    if gend is not None:
+        # GenD-primary branch (sole SOTA backbone wired): the GenD score IS
+        # the face-swap track; demoted Wvolf can never override it alone.
+        face_swap_track = gend
+        _corr_candidates = [v for v in (v2, wvolf, siglip) if v is not None]
+        _corr_max = max(_corr_candidates) if _corr_candidates else None
+        _gend_corroborated = (
+            (v2 is not None and v2 >= 0.65)
+            or (wvolf is not None and wvolf >= 0.75)
+            or (siglip is not None and siglip >= 0.60)
+        )
+        fs_corroborated = gend >= 0.82 and _gend_corroborated and coverage_ok
+        fs_corroborated_verified = (
+            gend >= 0.85
+            and _corr_max is not None
+            and _corr_max >= 0.70
+            and coverage_ok
+        )
+        if wvolf is not None and wvolf >= 0.85 and gend < 0.45:
+            disagreement = True
+    elif len(voters) >= 2:
         fs_median = _median_or_none(voters)
         high_voters = sum(1 for v in voters if v >= 0.80)
         if max(voters) >= 0.75 and min(voters) < 0.35:
@@ -1876,7 +2031,10 @@ def fuse_dual_track_scores(
                 verdict = "SUSPICIOUS_MANIPULATION"
                 tags.append("SINGLE MODEL SIGNAL")
         elif score >= _ENSEMBLE_DEEPFAKE_THRESHOLD and (audio_corroborated or not single_face_swap):
-            verdict = "DEEPFAKE_DETECTED"
+            if gend is not None and not fs_corroborated and not ai_corroborated:
+                verdict = "SUSPICIOUS_MANIPULATION"
+            else:
+                verdict = "DEEPFAKE_DETECTED"
         elif score >= _ENSEMBLE_SUSPICIOUS_THRESHOLD:
             verdict = "SUSPICIOUS_MANIPULATION"
             if single_face_swap and face_swap_track is not None and face_swap_track >= 0.78:
@@ -1922,8 +2080,11 @@ def _ffpp_model_path() -> Path:
 
 
 def _ffpp_enabled() -> bool:
-    raw = os.getenv("DEEPFAKE_FFPP_ENABLED", "true").strip().lower()
-    return raw not in {"0", "false", "no", "off", ""}
+    # FF++ is retired from the default scoring path: live probes showed the
+    # checkpoint is uncalibrated at every input scaling (AUC ~0.50 at /255,
+    # 0.67 at raw 0-255 on Hemg). Opt back in with DEEPFAKE_FFPP_ENABLED=true.
+    raw = os.getenv("DEEPFAKE_FFPP_ENABLED", "false").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def _get_ffpp_model() -> Any | None:
@@ -2400,8 +2561,13 @@ def analyze_video_frames_base64(
                 crop = frame_bgr[max(0, y) : y + h, max(0, x) : x + w]
             if crop is None or getattr(crop, "size", 0) == 0:
                 continue
+            try:
+                gend_crop = _crop_face(frame_bgr, box, pad_frac=0.28)
+            except Exception:
+                gend_crop = crop
             face_entries.append({
                 "crop": crop,
+                "gend_crop": gend_crop,
                 "timestamp": float(ts),
                 "ffpp_crop": _ffpp_face_crop(frame_bgr, box),
                 "box_w": int(box[2]),
@@ -2559,6 +2725,24 @@ def analyze_video_frames_base64(
             "disabled via DEEPFAKE_V2_MODEL" if not _v2_enabled()
             else "not run (face-swap scores below 0.70 tiebreaker threshold)",
         )
+    # GenD (WACV 2026) primary backbone on generous 28%-pad crops.
+    _gend_started = time.monotonic()
+    _gend_error: str | None = None
+    median_gend: float | None = None
+    _gend_crops = [entry["gend_crop"] if entry.get("gend_crop") is not None else entry["crop"] for entry in face_entries]
+    try:
+        _gend_probs = _gend_fake_probabilities(_gend_crops)
+    except Exception as exc:
+        _gend_error = str(exc)
+        _gend_probs = [None] * len(_gend_crops)
+    median_gend = _median_or_none([float(v) for v in _gend_probs if v is not None])
+    _trace(
+        GEND_MODEL_NAME,
+        "error" if _gend_error else ("ran" if median_gend is not None else "skipped"),
+        median_gend, _gend_started,
+        _gend_error or (f"median fake probability on device={_GEND_MODEL_DEVICE or _gend_device()}; per-frame={[round(float(v), 3) if v is not None else None for v in _gend_probs]}" if median_gend is not None else "GenD unavailable or returned no scores"),
+    )
+    _emit("gend", "error" if _gend_error else ("done" if median_gend is not None else "warn"), f"GenD CLIP-L/14 (WACV 2026): {int(median_gend * 100) if median_gend is not None else 'n/a'}% ({int((time.monotonic() - _gend_started) * 1000)}ms)" + (f" \u2014 error: {_gend_error}" if _gend_error else ""))
     fused_scores: list[float] = []
     face_timestamps: list[float] = []
     wvolf_values: list[float] = []
@@ -2633,6 +2817,7 @@ def analyze_video_frames_base64(
         generative_provenance=bool(provenance and provenance.get("generative_found")),
         is_verified=_is_verified_account(page_metadata),
         v2_prob=median_v2,
+        gend_prob=median_gend,
         faces_detected=len(face_entries),
         frames_analyzed=len(decoded_frames),
         sharp_ffpp=len(sharp_indexes),
@@ -2663,6 +2848,8 @@ def analyze_video_frames_base64(
         models_used.append(FFPP_MODEL_ID)
     if median_v2 is not None:
         models_used.append(_v2_model_id())
+    if median_gend is not None:
+        models_used.append(GEND_MODEL_ID)
     if any(item is not None for item in raiw_results):
         models_used.append(RAIW_SOURCE_MODEL_ID)
     if ai_values:
@@ -2840,16 +3027,18 @@ def score_image_ensemble(image_bgr: Any) -> dict[str, Any]:
         visual_prob = next((p for p in vit_probs if p is not None), None)
         # FF++ joins the face-swap family when the single crop passes the
         # sharpness gate (video paths additionally require >=3 sharp frames).
-        ffpp_crop = _ffpp_face_crop(arr, box) if box is not None else None
-        if ffpp_crop is not None:
+        # GenD is the image face-swap voter now (FF++ retired by default);
+        # variable keeps the legacy name so result fields stay compatible.
+        gend_crop = _crop_face(arr, box, pad_frac=0.28) if box is not None else None
+        if gend_crop is not None:
             try:
-                ffpp_probs = _ffpp_fake_probabilities([ffpp_crop])
+                gend_probs = _gend_fake_probabilities([gend_crop])
             except Exception as exc:
-                logger.warning("FF++ scoring failed for image: %s", exc)
-                ffpp_probs = [None]
-            ffpp_prob = next((p for p in ffpp_probs if p is not None), None)
+                logger.warning("GenD scoring failed for image: %s", exc)
+                gend_probs = [None]
+            ffpp_prob = next((p for p in gend_probs if p is not None), None)
             if ffpp_prob is not None:
-                models_used.append(FFPP_MODEL_ID)
+                models_used.append(GEND_MODEL_ID)
         family_vals = [float(v) for v in (visual_prob, ffpp_prob) if v is not None]
         family_prob = (sum(family_vals) / len(family_vals)) if family_vals else None
         if family_prob is not None:
@@ -3877,6 +4066,7 @@ def _analyze_windows(
         with tempfile.TemporaryDirectory(prefix="doomfilter_deepfake_", dir=str(tmp_base)) as tmp_dir:
             tracker_seen_available = False
             all_crops: list[Any] = []
+            all_gend_crops: list[Any] = []
             all_frames: list[Any] = []
             all_fft: list[float] = []
             window_records: list[dict[str, Any]] = []
@@ -3908,6 +4098,7 @@ def _analyze_windows(
                 if getattr(tracker, "available", False):
                     tracker_seen_available = True
                 crops: list[Any] = []
+                gend_crops: list[Any] = []
                 mar_values: list[float] = []
                 mar_times: list[float] = []
                 try:
@@ -3918,6 +4109,7 @@ def _analyze_windows(
                         all_frames.append(frame)
                         landmarks = tracker.landmarks(frame, rel_time) if tracker.available else None
                         crop = None
+                        active_box = None
                         if landmarks:
                             height_px, width_px = frame.shape[:2]
                             mar = compute_mouth_aspect_ratio(landmarks, width_px, height_px)
@@ -3928,6 +4120,7 @@ def _analyze_windows(
                             if landmark_box is not None:
                                 try:
                                     crop = _crop_face(frame, landmark_box)
+                                    active_box = landmark_box
                                 except Exception:
                                     crop = None
                         if crop is None:
@@ -3936,10 +4129,17 @@ def _analyze_windows(
                                 continue
                             try:
                                 crop = _crop_face(frame, box)
+                                active_box = box
                             except Exception:
                                 continue
                         if crop is not None and getattr(crop, "size", 0):
                             crops.append(crop)
+                            try:
+                                gend_crops.append(
+                                    _crop_face(frame, active_box, pad_frac=0.28) if active_box is not None else crop
+                                )
+                            except Exception:
+                                gend_crops.append(crop)
                 finally:
                     tracker.close()
 
@@ -3980,6 +4180,7 @@ def _analyze_windows(
 
                 start_index = len(all_crops)
                 all_crops.extend(crops)
+                all_gend_crops.extend(gend_crops)
                 fft_values = [compute_fft_artifact_score(crop) for crop in crops]
                 all_fft.extend(fft_values)
                 window_records.append({
@@ -4074,6 +4275,17 @@ def _analyze_windows(
                 _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)")
             else:
                 _trace("Deep-Fake-Detector-v2", "skipped", None, _v2_started, "disabled via DEEPFAKE_V2_MODEL" if not _v2_enabled() else "not run (face-swap scores below 0.70 tiebreaker threshold)")
+            _gend_started = time.monotonic()
+            _gend_error: str | None = None
+            median_gend: float | None = None
+            try:
+                _gend_probs = _gend_fake_probabilities(all_gend_crops)
+            except Exception as exc:
+                _gend_error = str(exc)
+                _gend_probs = [None] * len(all_gend_crops)
+            median_gend = _median_or_none([float(v) for v in _gend_probs if v is not None])
+            _trace("GenD CLIP-L/14 (WACV 2026)", "error" if _gend_error else ("ran" if median_gend is not None else "skipped"), median_gend, _gend_started, _gend_error or (f"median fake probability on device={_GEND_MODEL_DEVICE or _gend_device()}" if median_gend is not None else "GenD unavailable or returned no scores"))
+            _emit("gend", "error" if _gend_error else ("done" if median_gend is not None else "warn"), f"GenD CLIP-L/14 (WACV 2026): {int(median_gend * 100) if median_gend is not None else 'n/a'}% ({int((time.monotonic() - _gend_started) * 1000)}ms)")
             family_values = [v for v in (visual_mean, ffpp_mean) if v is not None]
             visual_family = (sum(family_values) / len(family_values)) if family_values else None
             # SigLIP2 fused per crop exactly as on the browser-frame path
@@ -4176,6 +4388,7 @@ def _analyze_windows(
                 lip_mismatch=(lip_status == "LIP_SYNC_MISMATCH"),
                 is_verified=verified_account,
                 v2_prob=median_v2,
+                gend_prob=median_gend,
                 faces_detected=len(all_crops),
                 frames_analyzed=len(all_frames),
                 sharp_ffpp=len(sharp_indexes),
@@ -4247,6 +4460,11 @@ def _analyze_windows(
                 if _v2_model_id() not in _used_v2:
                     _used_v2.append(_v2_model_id())
                 result["models_used"] = _used_v2
+            if median_gend is not None:
+                _used_gend = list(result.get("models_used") or [])
+                if GEND_MODEL_ID not in _used_gend:
+                    _used_gend.append(GEND_MODEL_ID)
+                result["models_used"] = _used_gend
             if siglip_ai_med is not None:
                 _current_ai = result.get("ai_generated_score")
                 result["ai_generated_score"] = round(

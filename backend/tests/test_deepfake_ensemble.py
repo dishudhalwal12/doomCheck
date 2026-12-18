@@ -26,11 +26,12 @@ def _raiw_none(frames):
     return [None] * len(frames)
 
 
-def _patch_frame_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, face=True, v2=None):
+def _patch_frame_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, face=True, v2=None, gend=None):
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50) if face else None)
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_v2_face_fake_probabilities", lambda crops: list(v2) if v2 is not None else [None] * len(crops))
+    monkeypatch.setattr(svc, "_gend_fake_probabilities", lambda crops: list(gend) if gend is not None else [None] * len(crops))
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: list(vit))
     monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", lambda crops: list(siglip))
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: fft)
@@ -251,6 +252,7 @@ def test_image_ensemble_uses_max_not_average(monkeypatch):
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.9])
+    monkeypatch.setattr(svc, "_gend_fake_probabilities", lambda crops: [None] * len(crops))
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [0.1])
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.1)
     image = np.zeros((200, 200, 3), dtype=np.uint8)
@@ -295,6 +297,7 @@ def test_analyze_image_bytes_dual_breakdown(monkeypatch):
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
     monkeypatch.setattr(svc, "_ai_image_probabilities", lambda images: [0.85])
+    monkeypatch.setattr(svc, "_gend_fake_probabilities", lambda crops: [None] * len(crops))
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: [0.2])
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: 0.2)
     frame = np.full((200, 200, 3), 90, dtype=np.uint8)
@@ -584,6 +587,7 @@ def test_ffpp_family_lifts_face_swap_when_sharp(monkeypatch):
     import deepfake_service as svc
 
     frames = [_jpeg_frame_b64(cv2, np) for _ in range(3)]
+    monkeypatch.setenv("DEEPFAKE_FFPP_ENABLED", "true")
     _patch_frame_signals(monkeypatch, svc, vit=[0.1] * 3, siglip=[None] * 3, fft=0.0)
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 150, 150))

@@ -16,11 +16,12 @@ def _jpeg_b64(cv2, np, value: int = 128, size: int = 200) -> str:
     return base64.b64encode(encoded.tobytes()).decode("ascii")
 
 
-def _patch_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, v2=None):
+def _patch_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, v2=None, gend=None):
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50))
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_raiw_classify_frames", lambda frames: [None] * len(frames))
     monkeypatch.setattr(svc, "_v2_face_fake_probabilities", lambda crops: list(v2) if v2 is not None else [None] * len(crops))
+    monkeypatch.setattr(svc, "_gend_fake_probabilities", lambda crops: list(gend) if gend is not None else [None] * len(crops))
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: list(vit))
     monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", lambda crops: list(siglip))
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: fft)
@@ -612,6 +613,7 @@ def test_strict_core_model_failure_surfaces_error(monkeypatch):
     monkeypatch.setattr(svc, "_vit_fake_probabilities", boom)
     monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", boom)
     monkeypatch.setattr(svc, "_ffpp_fake_probabilities", boom)
+    monkeypatch.setattr(svc, "_gend_fake_probabilities", boom)
     frames = [_jpeg_b64(cv2, np)] * 2
     result = svc.analyze_video_frames_base64(frames, [0.0, 1.0], "canvas")
     assert result["status"] == "FAILED"
@@ -733,6 +735,125 @@ def test_low_face_coverage_caps_deepfake_verdict():
     )
     assert dual["verdict"] == "SUSPICIOUS_MANIPULATION"
     assert "LOW FACE COVERAGE (2/6)" in dual["tags"]
+
+
+def test_gend_jaishankar_telemetry_not_deepfake_unit():
+    import deepfake_service as svc
+
+    # GenD (primary) says real (0.30) while demoted Wvolf screams 1.00 —
+    # GenD wins; Wvolf alone can never override it.
+    dual = svc.fuse_dual_track_scores(
+        1.0, None, 0.0, 0.02, 0, 0.0,
+        is_verified=True, v2_prob=0.10, gend_prob=0.30,
+        faces_detected=2, frames_analyzed=5, sharp_ffpp=0,
+    )
+    assert dual["verdict"] == "AUTHENTIC"
+    assert dual["face_swap_track"] == pytest.approx(0.30)
+    assert "MODEL DISAGREEMENT" in dual["tags"]
+
+
+def test_gend_jaishankar_telemetry_not_deepfake_path_a(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[1.0, 1.0],
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 2, fft=0.0,
+        v2=[0.10, 0.10], gend=[0.30, 0.30],
+    )
+    calls = {"n": 0}
+
+    def detect_two_of_five(frame):
+        calls["n"] += 1
+        return (10, 10, 150, 150) if calls["n"] <= 2 else None
+
+    monkeypatch.setattr(svc, "_detect_face_box", detect_two_of_five)
+    frames = [_jpeg_b64(cv2, np)] * 5
+    result = svc.analyze_video_frames_base64(
+        frames, [0.0, 1.0, 2.0, 3.0, 4.0], "canvas",
+        page_metadata={"is_verified_account": True, "platform": "youtube"},
+    )
+    assert result["verdict"] != "DEEPFAKE_DETECTED"
+    assert result["plain_verdict"] != "FAKE \u2014 DEEPFAKE DETECTED"
+    gend_entry = next(e for e in result["model_trace"] if e["model"] == "GenD CLIP-L/14 (WACV 2026)")
+    assert gend_entry["status"] == "ran" and gend_entry["score"] == pytest.approx(0.30)
+
+
+def test_gend_obama_telemetry_convicts_unit():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.999, None, 0.0, 0.026, 0, 0.0,
+        is_verified=True, v2_prob=0.73, gend_prob=0.91,
+        faces_detected=6, frames_analyzed=6, sharp_ffpp=0,
+    )
+    assert dual["score"] >= 0.90
+    assert dual["verdict"] == "DEEPFAKE_DETECTED"
+
+
+def test_gend_uncorroborated_suspicious_and_corroborated_deepfake():
+    import deepfake_service as svc
+
+    lone = svc.fuse_dual_track_scores(0.40, None, 0.30, 0.0, 0, 0.0, gend_prob=0.70)
+    assert lone["verdict"] == "SUSPICIOUS_MANIPULATION"
+    corr = svc.fuse_dual_track_scores(0.40, None, 0.30, 0.0, 0, 0.0, v2_prob=0.65, gend_prob=0.85)
+    assert corr["verdict"] == "DEEPFAKE_DETECTED"
+    verified_weak_corr = svc.fuse_dual_track_scores(
+        0.40, None, 0.30, 0.0, 0, 0.0,
+        is_verified=True, v2_prob=0.65, gend_prob=0.86, faces_detected=3, frames_analyzed=3,
+    )
+    assert verified_weak_corr["verdict"] == "SUSPICIOUS_MANIPULATION"
+
+
+def test_gend_obama_path_a_trace_and_verdict(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.999] * 3,
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 3, fft=0.0,
+        v2=[0.73] * 3, gend=[0.91] * 3,
+    )
+    frames = [_jpeg_b64(cv2, np)] * 3
+    result = svc.analyze_video_frames_base64(
+        frames, [1.0, 2.0, 3.0], "canvas",
+        page_metadata={"is_verified_account": True, "platform": "youtube"},
+    )
+    assert result["verdict"] == "DEEPFAKE_DETECTED"
+    assert result["plain_verdict"] == "FAKE \u2014 DEEPFAKE DETECTED"
+    gend_entry = next(e for e in result["model_trace"] if e["model"] == "GenD CLIP-L/14 (WACV 2026)")
+    assert gend_entry["status"] == "ran"
+    assert svc.GEND_MODEL_ID in result["models_used"]
+
+
+def test_gend_generous_padding_crop_and_device_resolution(monkeypatch):
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    frame = np.full((300, 300, 3), 128, dtype=np.uint8)
+    tight = svc._crop_face(frame, (100, 100, 100, 100), pad_frac=0.15)
+    generous = svc._crop_face(frame, (100, 100, 100, 100), pad_frac=0.28)
+    assert generous.shape[0] > tight.shape[0] and generous.shape[1] > tight.shape[1]
+    monkeypatch.setenv("DEEPFAKE_DEVICE", "cpu")
+    assert svc._gend_device() == "cpu"
+    monkeypatch.setenv("DEEPFAKE_DEVICE", "mps")
+    assert svc._gend_device() in {"mps", "cpu"}
+
+
+def test_gend_revision_pinned_and_prefetch_parity():
+    from pathlib import Path
+
+    import deepfake_service as svc
+
+    assert svc.MODEL_REVISIONS[svc.GEND_MODEL_ID] == "891ce014a0308386c4d7d25b3dcf436a22db5504"
+    assert svc.MODEL_REVISIONS[svc.GEND_MODEL_ID] == svc.GEND_MODEL_REVISION
+    assert svc.MODEL_REVISIONS[svc.TWIND_MODEL_ID] == svc.TWIND_MODEL_REVISION
+    prefetch_src = Path(svc.__file__).with_name("scripts") .joinpath("prefetch_models.py").read_text()
+    assert "GEND_MODEL_ID" in prefetch_src
+    assert "clip-vit-large-patch14" in prefetch_src
+    assert svc._ffpp_enabled() is False  # FF++ retired from default path
 
 
 def test_ip_block_short_circuits_caption_retries(monkeypatch):

@@ -87,10 +87,14 @@ def test_sharp_face_min_frames_is_two():
     assert ok
     b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
     svc = ds  # ds is deepfake_service (imported at module top)
-    with mock.patch.object(svc, "_new_frame_tracker", lambda: None), mock.patch.object(
+    with mock.patch.dict("os.environ", {"DEEPFAKE_FFPP_ENABLED": "true"}), mock.patch.object(
+        svc, "_new_frame_tracker", lambda: None
+    ), mock.patch.object(
         svc, "_detect_face_box", lambda f: (10, 10, 150, 150)
     ), mock.patch.object(svc, "_is_sharp_crop", lambda c: True), mock.patch.object(
         svc, "_ffpp_fake_probabilities", lambda crops: [0.95] * len(crops)
+    ), mock.patch.object(svc, "_gend_fake_probabilities", lambda crops: [None] * len(crops)), mock.patch.object(
+        svc, "_v2_face_fake_probabilities", lambda crops: [None] * len(crops)
     ), mock.patch.object(svc, "_vit_fake_probabilities", lambda crops: [0.1] * len(crops)), mock.patch.object(
         svc, "_secondary_siglip2_probabilities", lambda crops: [None] * len(crops)
     ), mock.patch.object(svc, "_raiw_classify_frames", lambda frames: [None] * len(frames)):
