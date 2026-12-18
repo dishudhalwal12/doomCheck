@@ -9,11 +9,11 @@
 
 <p align="center">
   <a href="https://www.youtube.com/watch?v=GsRZRENzRKk&autoplay=1" target="_blank" rel="noopener noreferrer">
-    <img src="docs/assets/demo-thumb.jpg" alt="DoomFilter 1-Minute Demo — Click to Watch on YouTube" width="100%" />
+    <img src="docs/assets/demo-preview.gif" alt="DoomFilter 1-Minute Demo — Click to Watch on YouTube" width="100%" />
   </a>
 </p>
 <p align="center">
-  <sub><strong>Watch the 1-minute live demo on YouTube</strong> (click to play)</sub>
+  <sub><strong>Autoplaying preview — click to watch the full 1-minute demo with audio on YouTube</strong></sub>
 </p>
 
 Built for GDG on Campus NSEC Doomsnight 2026 · Tier 3: Doom's Protocol
