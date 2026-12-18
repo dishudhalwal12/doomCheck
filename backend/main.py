@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -512,8 +513,36 @@ _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_TRANSCRIPTS: dict[str, dict[str, Any]] = {}
 
 
+def _accepts_kwarg(func: Any, name: str) -> bool:
+    """True when ``func`` accepts ``name`` (explicitly or via ``**kwargs``)."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_with_optional_cancel(
+    func: Any, *args: Any, cancel_event: Any = None, **kwargs: Any
+) -> Any:
+    """Call ``func`` passing ``cancel_event`` only when it accepts it.
+
+    Keeps older monkeypatched test doubles (fixed signatures) working while
+    real implementations receive the disconnect/cancel signal.
+    """
+    if cancel_event is not None and _accepts_kwarg(func, "cancel_event"):
+        kwargs["cancel_event"] = cancel_event
+    return func(*args, **kwargs)
+
+
 def _resolve_segments_once(
-    payload: AnalyzeRequest, url: str, *, warn_callback: Any | None = None
+    payload: AnalyzeRequest,
+    url: str,
+    *,
+    warn_callback: Any | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list, bool, str]:
     raw_hint = payload.transcript_segments if payload.transcript_segments else None
     hint = sanitize_transcript_segments(raw_hint) if raw_hint else []
@@ -523,9 +552,10 @@ def _resolve_segments_once(
             url, payload.transcript_hint_debug, len(raw_hint or []), len(hint),
         )
     try:
-        segments, transcript_kind = fetch_transcript_with_source(
+        segments, transcript_kind = _call_with_optional_cancel(
+            fetch_transcript_with_source,
             url, fallback_segments=hint or None, warn_callback=warn_callback,
-            video_title=_clean_video_title(payload),
+            video_title=_clean_video_title(payload), cancel_event=cancel_event,
         )
         return segments, transcript_kind == "extension_hint", transcript_kind
     except TranscriptUnavailableError:
@@ -539,7 +569,11 @@ def _resolve_segments_once(
 
 
 def _resolve_segments(
-    payload: AnalyzeRequest, url: str, *, warn_callback: Any | None = None
+    payload: AnalyzeRequest,
+    url: str,
+    *,
+    warn_callback: Any | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list, bool, str]:
     """Resolve transcript segments + client-hint reliance for stream/sync paths.
 
@@ -557,7 +591,9 @@ def _resolve_segments(
     except UnsupportedUrlError:
         video_id = None
     if not video_id:
-        return _resolve_segments_once(payload, url, warn_callback=warn_callback)
+        return _resolve_segments_once(
+            payload, url, warn_callback=warn_callback, cancel_event=cancel_event
+        )
 
     with _INFLIGHT_LOCK:
         entry = _INFLIGHT_TRANSCRIPTS.get(video_id)
@@ -569,16 +605,27 @@ def _resolve_segments(
             is_leader = False
 
     if not is_leader:
-        entry["event"].wait(timeout=900)
+        # Wait in slices so a disconnected follower stops waiting (and can
+        # release its resources) instead of parking behind the leader.
+        _wait_deadline = time.monotonic() + 900
+        while not entry["event"].wait(timeout=0.5):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TranscriptUnavailableError("Scan cancelled.")
+            if time.monotonic() >= _wait_deadline:
+                break
         if entry.get("result") is not None:
             return entry["result"]
         if entry.get("error") is not None:
             raise entry["error"]
         # Leader vanished without an outcome (should not happen): resolve directly.
-        return _resolve_segments_once(payload, url, warn_callback=warn_callback)
+        return _resolve_segments_once(
+            payload, url, warn_callback=warn_callback, cancel_event=cancel_event
+        )
 
     try:
-        result = _resolve_segments_once(payload, url, warn_callback=warn_callback)
+        result = _resolve_segments_once(
+            payload, url, warn_callback=warn_callback, cancel_event=cancel_event
+        )
         entry["result"] = result
         return result
     except BaseException as exc:  # noqa: BLE001 - followers receive the same failure
@@ -1078,6 +1125,30 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
     except FactCheckConfigError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    # Set when the client disconnects (or the generator is torn down) so
+    # the transcript worker, Whisper lock queue, and Part 1-5 pipeline
+    # abort promptly instead of finishing a scan nobody is listening to.
+    cancel_event = threading.Event()
+
+    def _client_disconnected() -> bool:
+        if cancel_event.is_set():
+            return True
+        try:
+            probe = request.is_disconnected()
+        except Exception:  # noqa: BLE001 - a probe error must never kill a scan
+            return False
+        if inspect.iscoroutine(probe):
+            # Starlette's is_disconnected is async but this generator runs
+            # in a sync thread; close the probe (no coroutine warnings)
+            # and rely on generator teardown (the wrapper's finally sets
+            # cancel_event) for real disconnects.
+            try:
+                probe.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        return bool(probe)
+
     def _generate():
         def emit(obj: dict) -> str:
             return json.dumps(obj, ensure_ascii=False) + "\n"
@@ -1134,8 +1205,10 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
 
         def _run_resolution() -> None:
             try:
-                _resolve_holder["result"] = _resolve_segments(
-                    payload, url, warn_callback=_resolve_warn_cb
+                _resolve_holder["result"] = _call_with_optional_cancel(
+                    _resolve_segments,
+                    payload, url, warn_callback=_resolve_warn_cb,
+                    cancel_event=cancel_event,
                 )
             except BaseException as exc:  # noqa: BLE001 - surfaced below as NDJSON error
                 _resolve_holder["error"] = exc
@@ -1149,6 +1222,9 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         _last_emit_at = time.monotonic()
         _last_drain_at = 0.0
         while not _resolve_holder.get("done"):
+            if _client_disconnected():
+                cancel_event.set()
+                return
             _now = time.monotonic()
             if _now - _last_drain_at >= 0.5:
                 _last_drain_at = _now
@@ -1181,6 +1257,9 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
                 url, exc_info=(_exc.__class__, _exc, _exc.__traceback__),
             )
             yield emit({"type": "error", "detail": "Transcript resolution failed. Check server logs."})
+            return
+        if _client_disconnected():
+            cancel_event.set()
             return
         segments, _relied_on_client_hint, transcript_source = _resolve_holder["result"]
         _source_labels = {
@@ -1225,9 +1304,14 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
             }
 
         try:
-            for event in iter_part_timelines(
-                url, segments, video_title=_clean_video_title(payload), step_callback=_step_cb
+            for event in _call_with_optional_cancel(
+                iter_part_timelines,
+                url, segments, video_title=_clean_video_title(payload),
+                step_callback=_step_cb, cancel_event=cancel_event,
             ):
+                if _client_disconnected():
+                    cancel_event.set()
+                    return
                 for _queued_step in _drain_steps():
                     yield emit(_queued_step)
                 kind = event.get("kind")
@@ -1289,7 +1373,15 @@ def analyze_stream(payload: AnalyzeRequest, request: Request) -> StreamingRespon
         ))
         yield emit({"type": "done", "total_triggers": len(merged)})
 
-    return StreamingResponse(_generate(), media_type="application/x-ndjson")
+    def _generate_wrapped():
+        try:
+            yield from _generate()
+        finally:
+            # Generator teardown (client disconnect / response close):
+            # signal the transcript worker + Whisper queue to abort.
+            cancel_event.set()
+
+    return StreamingResponse(_generate_wrapped(), media_type="application/x-ndjson")
 
 
 if __name__ == "__main__":

@@ -514,6 +514,23 @@ def _fast_config(config: LLMConfig) -> LLMConfig:
     )
 
 
+# Ceiling on any single LLM HTTP request. A hard 25s cap was considered
+# and rejected: reasoning-model Phase-2 batches legitimately take 30–60s
+# and a 25s timeout converted slow successes into failures. Capping at
+# 60s (from a configured 120s) still prevents the observed 120s+ stalls
+# where one hung Phase-2 call froze a whole scan part.
+_LLM_CLIENT_TIMEOUT_CEILING_SEC = 60.0
+
+
+def _llm_client_timeout(config: LLMConfig) -> float:
+    """Effective per-request LLM timeout: configured, capped at the ceiling."""
+    try:
+        configured = float(config.timeout or 60.0)
+    except (TypeError, ValueError):
+        configured = 60.0
+    return max(10.0, min(configured, _LLM_CLIENT_TIMEOUT_CEILING_SEC))
+
+
 def _make_client(config: LLMConfig) -> OpenAI:
     # OpenCode Go requires its identifying headers; every other provider
     # (Groq etc.) gets clean standard SDK headers with no x-opencode-session.
@@ -526,7 +543,7 @@ def _make_client(config: LLMConfig) -> OpenAI:
     return OpenAI(
         api_key=config.api_key,
         base_url=config.base_url,
-        timeout=config.timeout,
+        timeout=_llm_client_timeout(config),
         max_retries=1,
         default_headers=headers,
     )
@@ -2871,6 +2888,7 @@ def iter_part_timelines(
     *,
     video_title: str | None = None,
     step_callback: Any | None = None,
+    cancel_event: threading.Event | None = None,
 ):
     """Yield progressive part events, then a final done timeline.
 
@@ -2923,11 +2941,19 @@ def iter_part_timelines(
         except Exception:  # noqa: BLE001 - telemetry must never fail a scan
             logger.debug("step_callback failed for %s", step_id, exc_info=True)
 
+    def _raise_if_cancelled() -> None:
+        # Checked before/after every long stage (extract, search, verify)
+        # so a disconnected or superseded scan stops instead of burning
+        # LLM calls nobody is listening for.
+        if cancel_event is not None and cancel_event.is_set():
+            raise FactCheckError("Scan cancelled.")
+
     def _process_part(part_index: int, part_chunks: Sequence[TranscriptChunk]) -> list[dict[str, Any]]:
         nonlocal reserved
         part_triggers: list[dict[str, Any]] = []
         if not part_chunks:
             return part_triggers
+        _raise_if_cancelled()
         with state_lock:
             if len(kept) + reserved >= cap:
                 return part_triggers
@@ -2942,6 +2968,7 @@ def iter_part_timelines(
             video_title=cleaned_title,
             window_sec=None if part_index == 1 else 180.0,
         )
+        _raise_if_cancelled()
         selected = select_paced_claims(claims, spacing, duration_sec=duration)
         if part_index == 1:
             # Fast lane: at most 3 claims so Part 1 arms in seconds.
@@ -2987,6 +3014,7 @@ def iter_part_timelines(
         finally:
             with state_lock:
                 reserved -= len(filtered)
+        _raise_if_cancelled()
         with state_lock:
             for trigger in raw_triggers:
                 assigned = dict(trigger)
@@ -3015,6 +3043,7 @@ def iter_part_timelines(
     try:
         yield {"kind": "meta", "total_parts": total_parts, "duration_sec": round(duration, 3)}
         _emit_step("split", "done", f"Splitting transcript into {total_parts} parallel part(s)…")
+        _raise_if_cancelled()
         # Priority lane: Part 1 always arms first.
         first_triggers = _process_part(1, parts[0]) if parts else []
         yield {
@@ -3046,6 +3075,7 @@ def iter_part_timelines(
                 while received < total_parts - 1:
                     part_index, part_triggers, error = results_queue.get()
                     received += 1
+                    _raise_if_cancelled()
                     if error is not None:
                         errors[part_index] = error
                         continue

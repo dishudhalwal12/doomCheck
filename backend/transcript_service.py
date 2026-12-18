@@ -13,7 +13,9 @@ segments. The temp folder is always removed.
 
 from __future__ import annotations
 
+import copy
 import html
+import inspect
 import json
 import logging
 import math
@@ -38,9 +40,9 @@ from youtube_transcript_api import YouTubeTranscriptApi
 from yt_dlp import YoutubeDL
 
 try:  # Running from backend/ (tests, uvicorn main:app --app-dir backend)
-    from ytdlp_utils import apply_ytdlp_options
+    from ytdlp_utils import apply_alternate_youtube_client, apply_ytdlp_options
 except ImportError:  # Running as a package (uvicorn backend.main:app)
-    from .ytdlp_utils import apply_ytdlp_options  # type: ignore[no-redef]
+    from .ytdlp_utils import apply_alternate_youtube_client, apply_ytdlp_options  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,22 @@ YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _WHISPER_LOCK = threading.Lock()
 _WHISPER_MODEL: Any | None = None
+# Hard ceilings so one scan can never freeze the backend behind the shared
+# Whisper lock: transcription itself stops after _WHISPER_MAX_SECONDS of
+# wall clock (checked between yielded segments), lock waits are timed
+# (with live warn heartbeats) instead of blocking forever, and each
+# yt-dlp audio download attempt is bounded by _YTDLP_DOWNLOAD_TIMEOUT_SEC.
+_WHISPER_MAX_SECONDS = 60.0
+_WHISPER_LOCK_TIMEOUT_SEC = 120.0
+_YTDLP_DOWNLOAD_TIMEOUT_SEC = 25.0
+# Anti-repetition-loop kwargs for faster-whisper: without these, long
+# audio can degenerate into repeated-phrase loops that burn minutes.
+_WHISPER_ANTI_LOOP_KWARGS: dict[str, Any] = {
+    "condition_on_previous_text": False,
+    "no_speech_threshold": 0.6,
+    "compression_ratio_threshold": 2.4,
+    "repetition_penalty": 1.1,
+}
 # Ephemeral IP-block memory: after youtube-transcript-api reports an
 # IP-level block, skip the doomed ~2s caption-API probe on later scans
 # for a few minutes and go straight to browser hint / MPS Whisper.
@@ -283,6 +301,7 @@ def _transcript_hint_or_whisper(
     *,
     warn_callback: Any | None = None,
     video_title: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Extension-supplied trusted hint, else yt-dlp + faster-whisper."""
     trusted_fallback = sanitize_transcript_segments(fallback_segments)
@@ -297,7 +316,8 @@ def _transcript_hint_or_whisper(
 
     try:
         segments, whisper_source = _transcribe_media_url(
-            url, warn_callback=warn_callback, video_title=video_title
+            url, warn_callback=warn_callback, video_title=video_title,
+            cancel_event=cancel_event,
         )
         _log_caption_density(url, whisper_source, _caption_density(segments))
         return segments, whisper_source
@@ -318,6 +338,7 @@ def _fetch_youtube_transcript_fallbacks(
     ip_blocked: bool = False,
     warn_callback: Any | None = None,
     video_title: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """yt-dlp subtitles, then signed timedtext, trusted hint, then Whisper.
 
@@ -333,7 +354,7 @@ def _fetch_youtube_transcript_fallbacks(
         )
         return _transcript_hint_or_whisper(
             url, caption_error, fallback_segments, warn_callback=warn_callback,
-            video_title=video_title,
+            video_title=video_title, cancel_event=cancel_event,
         )
     try:
         segments = _fetch_ytdlp_subtitles(url)
@@ -363,7 +384,7 @@ def _fetch_youtube_transcript_fallbacks(
         )
     return _transcript_hint_or_whisper(
         url, caption_error, fallback_segments, warn_callback=warn_callback,
-        video_title=video_title,
+        video_title=video_title, cancel_event=cancel_event,
     )
 
 
@@ -373,6 +394,7 @@ def fetch_transcript_with_source(
     *,
     warn_callback: Any | None = None,
     video_title: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Like :func:`fetch_transcript`, plus which path produced the segments.
 
@@ -406,7 +428,7 @@ def fetch_transcript_with_source(
             url, video_id,
             TranscriptUnavailableError("YouTube caption API IP-blocked (cached 5m TTL)."),
             fallback_segments, warn_callback=warn_callback,
-            video_title=video_title, ip_blocked=True,
+            video_title=video_title, ip_blocked=True, cancel_event=cancel_event,
         )
 
     if platform == "youtube" and video_id:
@@ -481,7 +503,7 @@ def fetch_transcript_with_source(
         if skip_any_language:
             return _fetch_youtube_transcript_fallbacks(
                 url, video_id, caption_error, fallback_segments, warn_callback=warn_callback,
-                video_title=video_title, ip_blocked=ip_blocked,
+                video_title=video_title, ip_blocked=ip_blocked, cancel_event=cancel_event,
             )
 
         try:
@@ -500,12 +522,12 @@ def fetch_transcript_with_source(
 
         return _fetch_youtube_transcript_fallbacks(
             url, video_id, caption_error, fallback_segments, warn_callback=warn_callback,
-            video_title=video_title,
+            video_title=video_title, cancel_event=cancel_event,
         )
 
     return _transcript_hint_or_whisper(
         url, caption_error, fallback_segments, warn_callback=warn_callback,
-        video_title=video_title,
+        video_title=video_title, cancel_event=cancel_event,
     )
 
 
@@ -1309,7 +1331,11 @@ def _transcribe_groq(audio_path: str, tmp_dir: str) -> list[TranscriptSegment]:
 
 
 def _transcribe_media_url(
-    url: str, *, warn_callback: Any | None = None, video_title: str | None = None
+    url: str,
+    *,
+    warn_callback: Any | None = None,
+    video_title: str | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str]:
     """Download low-bitrate audio with yt-dlp and transcribe it.
 
@@ -1322,7 +1348,22 @@ def _transcribe_media_url(
     tmp_base = Path(__file__).resolve().with_name("tmp_downloads")
     tmp_base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="doomfilter_audio_", dir=str(tmp_base)) as tmp_dir:
-        audio_path = _download_audio(url, tmp_dir)
+        _notify_warn(warn_callback, "Downloading audio...")
+        # Signature-guarded call: older test doubles for _download_audio
+        # accept only (url, tmp_dir) and must not TypeError on new kwargs.
+        _dl_kwargs: dict[str, Any] = {}
+        try:
+            _dl_params = inspect.signature(_download_audio).parameters
+        except (TypeError, ValueError):
+            _dl_params = {}
+        _dl_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in _dl_params.values()
+        )
+        if _dl_var_kw or "warn_callback" in _dl_params:
+            _dl_kwargs["warn_callback"] = warn_callback
+        if _dl_var_kw or "cancel_event" in _dl_params:
+            _dl_kwargs["cancel_event"] = cancel_event
+        audio_path = _download_audio(url, tmp_dir, **_dl_kwargs)
         segments: list[TranscriptSegment] = []
         source = "whisper"
         try:
@@ -1339,8 +1380,12 @@ def _transcribe_media_url(
                     segments = []
                     source = "whisper"
             if not segments:
+                _notify_warn(warn_callback, "Transcribing audio locally...")
                 try:
-                    segments = _transcribe_audio(audio_path, video_title=video_title)
+                    segments = _transcribe_audio(
+                        audio_path, video_title=video_title, cancel_event=cancel_event,
+                        warn_callback=warn_callback,
+                    )
                 except TypeError:
                     # Tolerate older 1-arg test doubles/substitutes.
                     segments = _transcribe_audio(audio_path)  # type: ignore[call-arg]
@@ -1358,7 +1403,43 @@ def _transcribe_media_url(
         return segments, source
 
 
-def _download_audio(url: str, tmp_dir: str) -> str:
+def _run_ytdlp_download_once(options: dict[str, Any], url: str) -> Any:
+    """Run one yt-dlp download attempt bounded by _YTDLP_DOWNLOAD_TIMEOUT_SEC.
+
+    The download runs in a worker thread joined with a hard timeout so a
+    hung transfer can never freeze the scan (or the Whisper queue) forever;
+    ``socket_timeout`` in the options additionally bounds every underlying
+    socket operation so a timed-out worker's transfers die on their own.
+    Raises TimeoutError when the attempt overruns its budget.
+    """
+    holder: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            with YoutubeDL(options) as ydl:
+                holder["info"] = ydl.extract_info(url, download=True)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller thread
+            holder["error"] = exc
+
+    worker = threading.Thread(target=_run, name="doomfilter-ytdlp-download", daemon=True)
+    worker.start()
+    worker.join(timeout=_YTDLP_DOWNLOAD_TIMEOUT_SEC)
+    if worker.is_alive():
+        raise TimeoutError(
+            f"yt-dlp audio download timed out after {_YTDLP_DOWNLOAD_TIMEOUT_SEC:g}s"
+        )
+    if "error" in holder:
+        raise holder["error"]
+    return holder.get("info")
+
+
+def _download_audio(
+    url: str,
+    tmp_dir: str,
+    *,
+    warn_callback: Any | None = None,
+    cancel_event: threading.Event | None = None,
+) -> str:
     options: dict[str, Any] = {
         # Prefer the smallest audio-only m4a/mp3 stream; fall back to any low-bitrate audio.
         "format": "worstaudio[ext=m4a]/worstaudio[ext=mp3]/worstaudio/bestaudio",
@@ -1369,7 +1450,7 @@ def _download_audio(url: str, tmp_dir: str) -> str:
         "noprogress": True,
         "retries": 2,
         "fragment_retries": 2,
-        "socket_timeout": 30,
+        "socket_timeout": 25,
         "restrictfilenames": True,
         "overwrites": True,
     }
@@ -1381,36 +1462,73 @@ def _download_audio(url: str, tmp_dir: str) -> str:
             "YTDLP_COOKIES_FILE points to a file that does not exist. Check backend/.env."
         ) from exc
 
-    try:
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except Exception as exc:
-        cleaned = _clean_error(exc, 600)
-        logger.warning("yt-dlp failed for %s: %s", url, cleaned)
-        lowered = cleaned.lower()
-        if any(term in lowered for term in ("login", "log in", "sign in", "cookies", "authentication", "private")):
-            hint = (
-                "This post needs a logged-in session. Set YTDLP_COOKIES_FROM_BROWSER=chrome "
-                "(or edge/firefox) or export browser cookies to a Netscape cookie file and set "
-                "YTDLP_COOKIES_FILE in backend/.env, then try again."
+    retry_options: dict[str, Any] | None = None
+    info: Any = None
+    for attempt in (1, 2):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranscriptUnavailableError("Audio download cancelled.")
+        if attempt == 2:
+            # Fresh attempt with the alternate player client (--force-ipv4):
+            # drop any partial file attempt 1 left behind first.
+            retry_options = apply_alternate_youtube_client(copy.deepcopy(options))
+            for partial in Path(tmp_dir).glob("audio.*"):
+                try:
+                    partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _notify_warn(
+                warn_callback,
+                "Audio download was rejected (HTTP 403) — retrying with an alternate YouTube client...",
             )
-        elif "unsupported url" in lowered:
-            hint = "yt-dlp does not support that link."
-        elif any(term in lowered for term in ("video unavailable", "not available", "has been removed", "no video")):
-            hint = "The video is unavailable, removed, or blocked in this region."
-        elif "403" in lowered or "forbidden" in lowered:
-            hint = (
-                "YouTube rejected the audio download (HTTP 403) — usually a "
-                "bot check or stale player session. Set YTDLP_COOKIES_FROM_BROWSER=chrome "
-                "(or edge/firefox) or export signed-in cookies to a cookies.txt file and set "
-                "YTDLP_COOKIES_FILE in backend/.env, then restart the server."
+        try:
+            info = _run_ytdlp_download_once(
+                options if attempt == 1 else retry_options, url
             )
-        elif "ffmpeg" in lowered:
-            hint = "yt-dlp needs ffmpeg for this link. Install ffmpeg and try again."
-        else:
-            detail = _clean_error(exc, 240)
-            hint = f"Audio download failed: {detail}" if detail else "Audio download failed."
-        raise TranscriptUnavailableError(hint) from exc
+            break
+        except TimeoutError as exc:
+            logger.warning("yt-dlp download timed out for %s: %s", url, exc)
+            raise TranscriptUnavailableError(
+                f"Audio download timed out after {_YTDLP_DOWNLOAD_TIMEOUT_SEC:g}s. "
+                "Sampling a shorter clip or retrying may help."
+            ) from exc
+        except Exception as exc:
+            cleaned = _clean_error(exc, 600)
+            lowered = cleaned.lower()
+            if (
+                attempt == 1
+                and ("403" in lowered or "forbidden" in lowered)
+                and not (cancel_event is not None and cancel_event.is_set())
+            ):
+                logger.warning(
+                    "yt-dlp audio download got HTTP 403 for %s; retrying once with "
+                    "alternate player client (web_safari,tv) + force-ipv4.",
+                    url,
+                )
+                continue
+            logger.warning("yt-dlp failed for %s: %s", url, cleaned)
+            if any(term in lowered for term in ("login", "log in", "sign in", "cookies", "authentication", "private")):
+                hint = (
+                    "This post needs a logged-in session. Set YTDLP_COOKIES_FROM_BROWSER=chrome "
+                    "(or edge/firefox) or export browser cookies to a Netscape cookie file and set "
+                    "YTDLP_COOKIES_FILE in backend/.env, then try again."
+                )
+            elif "unsupported url" in lowered:
+                hint = "yt-dlp does not support that link."
+            elif any(term in lowered for term in ("video unavailable", "not available", "has been removed", "no video")):
+                hint = "The video is unavailable, removed, or blocked in this region."
+            elif "403" in lowered or "forbidden" in lowered:
+                hint = (
+                    "YouTube rejected the audio download (HTTP 403) — usually a "
+                    "bot check or stale player session. Set YTDLP_COOKIES_FROM_BROWSER=chrome "
+                    "(or edge/firefox) or export signed-in cookies to a cookies.txt file and set "
+                    "YTDLP_COOKIES_FILE in backend/.env, then restart the server."
+                )
+            elif "ffmpeg" in lowered:
+                hint = "yt-dlp needs ffmpeg for this link. Install ffmpeg and try again."
+            else:
+                detail = _clean_error(exc, 240)
+                hint = f"Audio download failed: {detail}" if detail else "Audio download failed."
+            raise TranscriptUnavailableError(hint) from exc
 
     audio_path = _locate_downloaded_audio(tmp_dir, info)
     if not audio_path:
@@ -1527,7 +1645,60 @@ def _try_transcribe_mlx(audio_path: str) -> list[TranscriptSegment] | None:
         return None
 
 
-def _transcribe_audio(audio_path: str, video_title: str | None = None) -> list[TranscriptSegment]:
+def _supported_transcribe_kwargs(model: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter transcribe kwargs to what this faster-whisper build accepts.
+
+    Older builds lack newer anti-loop options (e.g. ``repetition_penalty``);
+    passing them would raise TypeError and kill the scan, so unsupported
+    keys are dropped silently. Builds accepting ``**kwargs`` get everything.
+    """
+    try:
+        params = inspect.signature(model.transcribe).parameters
+    except (TypeError, ValueError):
+        return {k: v for k, v in kwargs.items() if k not in _WHISPER_ANTI_LOOP_KWARGS}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _acquire_whisper_lock(
+    cancel_event: threading.Event | None = None,
+    warn_callback: Any | None = None,
+) -> bool:
+    """Acquire _WHISPER_LOCK with a timed wait, heartbeats, and cancel support.
+
+    Returns True with the lock held. Raises TranscriptUnavailableError when
+    the scan is cancelled while queued or when the wait exceeds
+    _WHISPER_LOCK_TIMEOUT_SEC — never blocks forever behind another scan.
+    """
+    if _WHISPER_LOCK.acquire(timeout=0):
+        return True
+    logger.info("Whisper queue: waiting on _WHISPER_LOCK (another transcription in progress)")
+    _notify_warn(warn_callback, "Waiting for local Whisper...")
+    deadline = time.monotonic() + _WHISPER_LOCK_TIMEOUT_SEC
+    last_heartbeat = time.monotonic()
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranscriptUnavailableError(
+                "Transcription cancelled while waiting for local Whisper."
+            )
+        if time.monotonic() >= deadline:
+            raise TranscriptUnavailableError(
+                "Timed out waiting for local Whisper (another transcription is stuck)."
+            )
+        if _WHISPER_LOCK.acquire(timeout=0.25):
+            return True
+        if time.monotonic() - last_heartbeat >= 5.0:
+            last_heartbeat = time.monotonic()
+            _notify_warn(warn_callback, "Waiting for local Whisper...")
+
+
+def _transcribe_audio(
+    audio_path: str,
+    video_title: str | None = None,
+    cancel_event: threading.Event | None = None,
+    warn_callback: Any | None = None,
+) -> list[TranscriptSegment]:
     try:
         size = Path(audio_path).stat().st_size
     except OSError as exc:
@@ -1540,30 +1711,44 @@ def _transcribe_audio(audio_path: str, video_title: str | None = None) -> list[T
         return mlx_result
 
     # Serialise Whisper work: the base int8 model is CPU-heavy and one cached
-    # instance is shared across FastAPI's worker threads.
-    if _WHISPER_LOCK.locked():
-        logger.info("Whisper queue: waiting on _WHISPER_LOCK (another transcription in progress)")
-    with _WHISPER_LOCK:
+    # instance is shared across FastAPI's worker threads. The wait is timed
+    # and cancellable so a superseded scan releases the queue immediately.
+    _acquire_whisper_lock(cancel_event=cancel_event, warn_callback=warn_callback)
+    try:
         model = _get_whisper_model_locked()
         try:
             # Default (and overwhelmingly common) path: translate straight
             # to English in one pass — beam_size=1 vad_filter=True. This
             # cannot emit Urdu/Arabic script for Hindi/Urdu speech.
             task = os.getenv("WHISPER_TASK", "translate").strip().lower()
-            transcribe_kwargs: dict[str, Any] = {"vad_filter": True, "beam_size": 1}
+            raw_kwargs: dict[str, Any] = {
+                "vad_filter": True,
+                "beam_size": 1,
+                **_WHISPER_ANTI_LOOP_KWARGS,
+            }
             if task == "transcribe":
                 # Explicit non-translate mode is pinned to Hindi with a
                 # Devanagari prompt so Whisper can never auto-detect Urdu.
-                transcribe_kwargs.update(
+                raw_kwargs.update(
                     task="transcribe",
                     language="hi",
                     initial_prompt="नमस्ते, यह हिंदी में एक समाचार और बहस का वीडियो है।",
                 )
             else:
-                transcribe_kwargs["task"] = "translate"
+                raw_kwargs["task"] = "translate"
+            transcribe_kwargs = _supported_transcribe_kwargs(model, raw_kwargs)
+            deadline = time.monotonic() + _WHISPER_MAX_SECONDS
+
             def _collect(segment_iter: Any) -> list[TranscriptSegment]:
                 collected: list[TranscriptSegment] = []
                 for segment in segment_iter:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TranscriptUnavailableError("Transcription cancelled.")
+                    if time.monotonic() > deadline:
+                        raise TranscriptUnavailableError(
+                            f"Transcription timed out after {_WHISPER_MAX_SECONDS:g}s "
+                            "(local Whisper ceiling); try a shorter clip."
+                        )
                     text = " ".join(str(getattr(segment, "text", "")).split())
                     if not text:
                         continue
@@ -1592,9 +1777,17 @@ def _transcribe_audio(audio_path: str, video_title: str | None = None) -> list[T
                     "Whisper detected %r for likely-Hindi audio; re-running pinned language='hi' task='translate'.",
                     detected,
                 )
-                pinned_iter, _pinned_info = model.transcribe(
-                    audio_path, task="translate", language="hi", vad_filter=True, beam_size=1
+                pinned_kwargs = _supported_transcribe_kwargs(
+                    model,
+                    {
+                        "task": "translate",
+                        "language": "hi",
+                        "vad_filter": True,
+                        "beam_size": 1,
+                        **_WHISPER_ANTI_LOOP_KWARGS,
+                    },
                 )
+                pinned_iter, _pinned_info = model.transcribe(audio_path, **pinned_kwargs)
                 pinned = _collect(pinned_iter)
                 if pinned:
                     first_share = _perso_arabic_share(" ".join(seg.get("text", "") for seg in result))
@@ -1608,6 +1801,8 @@ def _transcribe_audio(audio_path: str, video_title: str | None = None) -> list[T
             raise TranscriptUnavailableError(
                 f"Audio transcription failed: {cleaned}" if cleaned else "Audio transcription failed."
             ) from exc
+    finally:
+        _WHISPER_LOCK.release()
 
     result.sort(key=lambda segment: segment["start"])
     return result

@@ -970,9 +970,11 @@ html.doomfilter-cc-minting .ytp-caption-window-container {
   visibility: hidden !important;
 }
 
-/* Native transcript panel harvest (Tier 1.5): park the engagement panel
-   in a 1px fixed offscreen box INSIDE the viewport — invisible with zero
-   layout shift, while IntersectionObserver still renders its rows. */
+/* Native transcript panel harvest (Tier 1.5): hide the engagement panel
+   at NORMAL dimensions (400x600, fixed top-right, fully transparent).
+   Shrinking it to a tiny box starves YouTube's IntersectionObserver-driven
+   virtualized list — rows never mount — so the panel keeps its real size
+   and layout while remaining invisible with zero page layout shift. */
 html.doomfilter-transcript-harvest ytd-engagement-panel-section-list-renderer,
 html.doomfilter-transcript-harvest #panels,
 html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
@@ -981,10 +983,9 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
   position: fixed !important;
   top: 0 !important;
   right: 0 !important;
-  width: 1px !important;
-  height: 1px !important;
-  overflow: hidden !important;
-  z-index: -1 !important;
+  width: 400px !important;
+  height: 600px !important;
+  z-index: -9999 !important;
 }
 
 /* ROI selection studio + deepfake result card --------------------------------

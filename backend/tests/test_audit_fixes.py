@@ -1570,7 +1570,8 @@ def test_groq_failure_falls_through_to_local(monkeypatch, tmp_path):
     )
     assert source == "whisper"
     assert segments[0]["text"] == "local result"
-    assert warns and "Groq" in warns[0]
+    # Download/transcribe heartbeats may precede the Groq warning.
+    assert warns and any("Groq" in w for w in warns)
 
 
 def test_phase_token_budgets_reasoning_vs_lean(monkeypatch):

@@ -1766,6 +1766,36 @@
       function fail(reason) {
         return { segments: [], source: "failed", debugReason: reason };
       }
+      // Ephemeral in-page reuse: segments harvested for one video are held
+      // on window.__doomfilterPageTranscript (no persistent storage) so a
+      // same-video rescan returns instantly without re-opening YouTube's
+      // transcript DOM. A different SPA videoId (or a page reload, which
+      // wipes window state) invalidates the entry automatically.
+      function pageTranscriptCache() {
+        try {
+          var cached = window.__doomfilterPageTranscript;
+          if (
+            cached &&
+            cached.videoId &&
+            cached.videoId === pageVideoId() &&
+            Array.isArray(cached.segments) &&
+            cached.segments.length >= 3
+          ) {
+            return cached;
+          }
+        } catch (cacheError) { /* fall through to live tiers */ }
+        return null;
+      }
+      function rememberPageTranscript(segments) {
+        try {
+          if (segments && segments.length >= 3) {
+            window.__doomfilterPageTranscript = {
+              videoId: pageVideoId(),
+              segments: segments
+            };
+          }
+        } catch (rememberError) { /* cache is best-effort only */ }
+      }
       function pageVideoId() {
         try {
           var v = new URLSearchParams(window.location.search).get("v");
@@ -2194,12 +2224,18 @@
         }
         return finishPanelSegments(viewModelSegments.length ? viewModelSegments : legacy, 4);
       }
+      var lastPanelHarvestFailure = "";
       async function harvestTranscriptPanel(panelVideoId) {
         var savedY = window.scrollY || 0;
         var openedByUs = false;
         var harvestClassAdded = false;
+        lastPanelHarvestFailure = "";
         // Hide every transcript engagement panel BEFORE touching the DOM so
         // the user never sees the native panel flash open (or stay open).
+        // Keep NORMAL dimensions (400x600): shrinking the panel starves
+        // YouTube's virtualized, IntersectionObserver-driven segment list
+        // so rows never mount. Fully transparent + pointer-events:none
+        // keeps it invisible with zero page layout shift.
         var hideStyle = null;
         try {
           hideStyle = document.createElement("style");
@@ -2208,13 +2244,16 @@
             'ytd-engagement-panel-section-list-renderer[target-id*="transcript"], ' +
             '#panels ytd-engagement-panel-section-list-renderer[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"] ' +
             '{ opacity: 0 !important; pointer-events: none !important; position: fixed !important; ' +
-            'top: 0 !important; right: 0 !important; width: 1px !important; height: 1px !important; ' +
-            'overflow: hidden !important; z-index: -9999 !important; }';
+            'top: 0 !important; right: 0 !important; width: 400px !important; height: 600px !important; ' +
+            'z-index: -9999 !important; }';
           (document.head || document.documentElement).appendChild(hideStyle);
         } catch (styleError) { /* class-based park below still applies */ }
         try {
           var existing = parseTranscriptPanelDom();
           if (existing.length >= 3) {
+            // Panel already expanded with rows: read them immediately.
+            // openedByUs stays false, so the finally block neither toggles
+            // it closed nor touches YouTube's panel state.
             return existing;
           }
           document.documentElement.classList.add("doomfilter-transcript-harvest");
@@ -2236,6 +2275,7 @@
             }
           }
           if (!button) {
+            lastPanelHarvestFailure = "panel-btn-missing";
             return [];
           }
           /* No scrollIntoView: harvest clicks programmatic-only so the page
@@ -2244,9 +2284,10 @@
             button.click();
             openedByUs = true;
           } catch (clickError) {
+            lastPanelHarvestFailure = "panel-click-failed";
             return [];
           }
-          var harvestDeadline = Date.now() + 1800;
+          var harvestDeadline = Date.now() + 3500;
           while (Date.now() < harvestDeadline) {
             var domSegments = parseTranscriptPanelDom();
             if (domSegments.length >= 3) {
@@ -2265,11 +2306,20 @@
             }
             await new Promise(function (resolve) { setTimeout(resolve, 100); });
           }
-          return parseTranscriptPanelDom();
+          var finalSegments = parseTranscriptPanelDom();
+          if (finalSegments.length >= 3) {
+            return finalSegments;
+          }
+          lastPanelHarvestFailure = finalSegments.length
+            ? "panel-rows-timeout-3500ms"
+            : "panel-rows-timeout-3500ms;panel-empty";
+          return finalSegments;
         } finally {
           if (openedByUs) {
-            // Close EVERY matching close affordance, then force-hide as a
-            // backup — a single missed button used to leave the panel open.
+            // Close ONLY via YouTube's native close button(s). Never
+            // force-mutate the panel's visibility attribute here: that
+            // desyncs YouTube's Polymer state and breaks rescanning the
+            // same video afterwards.
             var closeSelectors = [
               'button[aria-label*="Close transcript" i]',
               '#visibility-button button',
@@ -2287,11 +2337,6 @@
                 try { btn.click(); } catch (closeError) { /* ignore */ }
               });
             });
-            try {
-              document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id*="transcript"]').forEach(function (panel) {
-                panel.setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_HIDDEN");
-              });
-            } catch (hideError) { /* ignore */ }
             await new Promise(function (resolve) { setTimeout(resolve, 120); });
           }
           if (hideStyle) {
@@ -2309,6 +2354,16 @@
         if (!videoId) {
           return fail("no-video-id");
         }
+        // Same-video rescan: reuse in-page segments harvested earlier in
+        // this page session (SPA navigation to another video misses here).
+        var pageCached = pageTranscriptCache();
+        if (pageCached) {
+          return {
+            segments: pageCached.segments,
+            source: pageCached.source || "transcript-panel",
+            debugReason: "page-transcript-cache"
+          };
+        }
         var tracks = getTracks();
 
         // Tier 1a: player already fetched captions — sniffed body, ~5ms.
@@ -2317,6 +2372,7 @@
           if (cachedBody && cachedBody.text) {
             var cachedSegments = parseTimedtextBody(cachedBody.text);
             if (cachedSegments.length >= 3) {
+              rememberPageTranscript(cachedSegments);
               return { segments: cachedSegments, source: "pot-body", debugReason: "sniffed-body" };
             }
             failures.push("tier1-cached-body-empty");
@@ -2331,6 +2387,7 @@
         try {
           var panelSegments = parseTranscriptPanelDom();
           if (panelSegments.length >= 3) {
+            rememberPageTranscript(panelSegments);
             return { segments: panelSegments, source: "transcript-panel", debugReason: "panel-dom" };
           }
           var sniffedTranscript = window.__doomfilterTranscriptBodies && window.__doomfilterTranscriptBodies[videoId];
@@ -2340,6 +2397,7 @@
               collectTranscriptSegments(JSON.parse(sniffedTranscript.text), sniffedSegments2, 0);
               sniffedSegments2.sort(function (a, b) { return a.start - b.start; });
               if (sniffedSegments2.length >= 3) {
+                rememberPageTranscript(sniffedSegments2);
                 return { segments: sniffedSegments2, source: "get_transcript-sniffed", debugReason: "sniffed-get_transcript" };
               }
             } catch (sniffParseError) {
@@ -2348,8 +2406,10 @@
           }
           var harvestedSegments = await harvestTranscriptPanel(videoId);
           if (harvestedSegments.length >= 3) {
+            rememberPageTranscript(harvestedSegments);
             return { segments: harvestedSegments, source: "transcript-panel", debugReason: "panel-harvest" };
           }
+          failures.push(lastPanelHarvestFailure || "panel-empty");
         } catch (panelError) {
           failures.push("panel-error");
         }
@@ -2487,6 +2547,7 @@
               }
               var segments = parseTimedtextBody(body);
               if (segments.length >= 3) {
+                rememberPageTranscript(segments);
                 return { segments: segments, source: "pot-timedtext", debugReason: "pot-url" };
               }
               failures.push("tier1-no-segments");
@@ -2585,6 +2646,7 @@
                 collectTranscriptSegments(transcriptData, transcriptSegments, 0);
                 transcriptSegments.sort(function (x, y) { return x.start - y.start; });
                 if (transcriptSegments.length >= 3) {
+                  rememberPageTranscript(transcriptSegments);
                   return { segments: transcriptSegments, source: "get_transcript", debugReason: "tier2-params" };
                 }
                 failures.push("tier2-no-segments");
@@ -2630,12 +2692,12 @@
       var timedOut = new Promise(function (resolve) {
         setTimeout(function () {
           resolve(null);
-        }, 6000);
+        }, 8000);
       });
       var result = await Promise.race([injection, timedOut]);
       var elapsedMs = Date.now() - startedAt;
       if (!result) {
-        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-6s", elapsedMs: elapsedMs };
+        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-8s", elapsedMs: elapsedMs };
       }
       var payload = result && result[0] ? result[0].result : null;
       if (!payload) {
@@ -2710,14 +2772,70 @@
     }
   }
 
+  async function tabVideoIdOrNull(tabId) {
+    try {
+      if (!ext.tabs || typeof ext.tabs.get !== "function") {
+        return null;
+      }
+      var tabNow = await ext.tabs.get(tabId);
+      return tabNow && tabNow.url ? extractYouTubeId(new URL(tabNow.url)) : null;
+    } catch (tabError) {
+      return null;
+    }
+  }
+
+  function rememberTabPageTranscript(videoId, hint) {
+    try {
+      if (videoId && hint && hint.segments && hint.segments.length >= 3) {
+        window.__doomfilterPageTranscript = {
+          videoId: videoId,
+          segments: hint.segments,
+          source: hint.source || "transcript-panel"
+        };
+      }
+    } catch (rememberError) { /* ephemeral cache is best-effort only */ }
+  }
+
   async function collectExtensionTranscript(tabId, platform) {
     var startedAt = Date.now();
     var best = null;
+    var cacheVideoId = null;
     if (platform === "youtube") {
+      // Same-video rescan fast path: segments harvested earlier for this
+      // exact video are held on window.__doomfilterPageTranscript, so no
+      // YouTube DOM re-open is needed. An entry for a DIFFERENT video
+      // (SPA navigation) is dropped instead of reused.
+      cacheVideoId = await tabVideoIdOrNull(tabId);
+      try {
+        var cachedPage = window.__doomfilterPageTranscript;
+        if (cachedPage && cacheVideoId && cachedPage.videoId !== cacheVideoId) {
+          try { delete window.__doomfilterPageTranscript; } catch (clearError) { /* ignore */ }
+          cachedPage = null;
+        }
+        if (
+          cachedPage &&
+          cacheVideoId &&
+          cachedPage.videoId === cacheVideoId &&
+          Array.isArray(cachedPage.segments) &&
+          cachedPage.segments.length >= 3
+        ) {
+          var pageHit = {
+            segments: sanitizeExtensionSegments(cachedPage.segments),
+            source: cachedPage.source || "transcript-panel",
+            debugReason: "page-transcript-cache",
+            elapsedMs: Date.now() - startedAt
+          };
+          if (pageHit.segments.length >= 3) {
+            console.log("[DoomFilter] transcript hint: " + debugLabelForHint(pageHit));
+            return pageHit;
+          }
+        }
+      } catch (cacheError) { /* fall through to live harvest tiers */ }
       var tier12 = await fetchYouTubeTimedtextTranscript(tabId);
       tier12.elapsedMs = Date.now() - startedAt;
       best = tier12;
       if (tier12.segments && tier12.segments.length >= 3) {
+        rememberTabPageTranscript(cacheVideoId, tier12);
         console.log("[DoomFilter] transcript hint: " + debugLabelForHint(tier12));
         try {
           var tabNow = await ext.tabs.get(tabId);
@@ -2735,6 +2853,7 @@
     var live = await fetchLiveCaptionTranscript(tabId);
     live.elapsedMs = Date.now() - startedAt;
     if (live.segments && live.segments.length >= 3) {
+      rememberTabPageTranscript(cacheVideoId, live);
       console.log("[DoomFilter] transcript hint: " + debugLabelForHint(live));
       return live;
     }

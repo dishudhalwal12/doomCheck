@@ -15,6 +15,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 DEFAULT_YOUTUBE_PLAYER_CLIENTS = ("web_safari", "visionos")
+# One-shot 403 recovery profile (transcript audio download): when the
+# default clients are rejected with HTTP 403, retrying once with the
+# ``web_safari,tv`` extractor args + forced IPv4 frequently succeeds
+# where a straight re-try fails identically.
+ALTERNATE_YOUTUBE_PLAYER_CLIENTS = ("web_safari", "tv")
 _YT_HOSTS = {"youtube.com", "youtu.be", "youtube-nocookie.com"}
 
 
@@ -79,4 +84,19 @@ def apply_ytdlp_options(
     if browser_spec:
         options["cookiesfrombrowser"] = _parse_browser_spec(browser_spec)
 
+    return options
+
+
+def apply_alternate_youtube_client(options: dict[str, Any]) -> dict[str, Any]:
+    """Switch ``options`` to the alternate-client 403-recovery profile in place.
+
+    Equivalent to CLI ``--extractor-args "youtube:player_client=web_safari,tv"``
+    plus ``--force-ipv4``. Returns ``options`` for chaining.
+    """
+    extractor_args = dict(options.get("extractor_args") or {})
+    youtube_args = dict(extractor_args.get("youtube") or {})
+    youtube_args["player_client"] = list(ALTERNATE_YOUTUBE_PLAYER_CLIENTS)
+    extractor_args["youtube"] = youtube_args
+    options["extractor_args"] = extractor_args
+    options["force_ipv4"] = True
     return options
