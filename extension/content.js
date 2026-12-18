@@ -376,20 +376,31 @@
   // zero-code-change art swap.
   // -------------------------------------------------------------------------
 
-  // Strict conditional routing: VERIFIED/AUTHENTIC always renders
-  // verified_custom.png; every flagged verdict renders
-  // not_verified_custom.png. Missing custom files fall back to the
-  // per-verdict bundled PNG, then to the inline SVG sticker.
+  // Strict per-verdict custom routing (sticker key -> custom PNG):
+  // VERIFIED/AUTHENTIC -> verified_custom.png, FALSE/DEEPFAKE_DETECTED
+  // -> no_cap_custom.png, MISLEADING/SUSPICIOUS -> misleading_custom.png,
+  // OUT_OF_CONTEXT -> doom_real.png. Missing custom files fall back to
+  // the bundled per-verdict PNG, then to the inline SVG sticker.
   function stickerStateForVerdict(verdict) {
     var v = String(verdict || "").toUpperCase();
     return v === "VERIFIED" || v === "AUTHENTIC" ? "VERIFIED" : "NOT_VERIFIED";
+  }
+
+  function stickerKeyForVerdict(verdict) {
+    var v = String(verdict || "").toUpperCase();
+    if (v === "VERIFIED" || v === "AUTHENTIC") return "VERIFIED_SHIELD";
+    if (v === "FALSE" || v === "DEEPFAKE_DETECTED" || v === "VOICE_CLONE_DETECTED" || v === "AI_GENERATED") return "HULK_NO_CAP";
+    if (v === "OUT_OF_CONTEXT") return "DOOM_CONTEXT";
+    return "TONY_DONT_LIE";
   }
 
   function buildConditionalStickerNode(state, fallbackStickerKey) {
     var catalog = root.DoomFilterStickers;
     var customFile = null;
     try {
-      if (catalog && catalog.conditionalFiles) {
+      if (catalog && catalog.customFiles && catalog.customFiles[fallbackStickerKey]) {
+        customFile = catalog.customFiles[fallbackStickerKey];
+      } else if (catalog && catalog.conditionalFiles) {
         customFile = catalog.conditionalFiles[state] || null;
       }
     } catch (error) {
@@ -2802,6 +2813,26 @@
     };
   }
 
+  // Rescan hygiene: wipe the previous timeline, markers, pending triggers
+  // and any active HUD card before a fresh scan arms new checkpoints.
+  function clearTimelineState() {
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    } else {
+      stopSpeech();
+    }
+    stopOpenCvHud();
+    state.timeline = null;
+    state.triggers = [];
+    if (state.triggeredIds && typeof state.triggeredIds.clear === "function") {
+      state.triggeredIds.clear();
+    }
+    clearPendingTriggers();
+    state.seekOrigin = null;
+    state.armedLocationKey = null;
+    rebuildMarkers();
+  }
+
   function armTimeline(raw) {
     var clean = sanitizeTimeline(raw);
 
@@ -4353,7 +4384,7 @@
     card.setAttribute("role", "status");
     var resultSticker = buildConditionalStickerNode(
       stickerStateForVerdict(verdict),
-      danger ? "DOOM_CONTEXT" : "VERIFIED_SHIELD"
+      stickerKeyForVerdict(verdict)
     );
     resultSticker.classList.add("doomfilter-roi-result-sticker");
     card.appendChild(resultSticker);
@@ -4996,8 +5027,8 @@
       core: showNumbers ? "CORE " + openCvHudScoreText(visualCore) : "",
       swap: showNumbers ? "SWAP " + openCvHudScoreText(faceSwap) : "",
       ai: showNumbers ? "AI " + openCvHudScoreText(aiSynth) : "",
-      fps: showNumbers ? hud.boxTimes.length + " FPS" : "",
-      latency: showNumbers ? (typeof hud.latencyMs === "number" ? hud.latencyMs + "ms" : "--ms") : "",
+      fps: showNumbers ? (hud.video && hud.video.paused ? "PAUSED" : hud.boxTimes.length + " FPS") : "",
+      latency: showNumbers ? (hud.video && hud.video.paused ? "--ms" : (typeof hud.latencyMs === "number" ? hud.latencyMs + "ms" : "--ms")) : "",
       error: hud.error ? "1" : ""
     };
     var cacheKey = [next.status, next.style, next.core, next.swap, next.ai, next.fps, next.latency, next.error].join("|");
@@ -5296,9 +5327,22 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_CLEAR_TIMELINE") {
+        try {
+          if (messageVideoIdMatches(message)) {
+            clearTimelineState();
+          }
+        } catch (error) {
+          /* ambient; the new scan re-arms from scratch regardless */
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
       if (message.type === "DOOMFILTER_SCAN_STARTED") {
         try {
           if (messageVideoIdMatches(message)) {
+            clearTimelineState();
             handleScanProgress({
               status: "running",
               videoId: message.videoId || currentVideoId(),

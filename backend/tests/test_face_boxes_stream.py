@@ -194,3 +194,52 @@ def test_deepfake_stream_faces_and_structured_steps(monkeypatch):
     analysis = result_event["payload"]["deepfake_analysis"]
     assert analysis["face_boxes"]
     assert analysis["face_boxes"][0]["w"] == pytest.approx(0.25)
+
+
+def test_semantic_llm_token_budget_not_starved(monkeypatch):
+    import factcheck_service as svc
+
+    captured: dict = {}
+
+    def fake_chat(client, config, messages, **kwargs):
+        captured.update(kwargs)
+        return {"verdict": "VERIFIED_REAL_EVENT", "credibility_risk": 0.1, "summary": "ok"}
+
+    monkeypatch.setattr(svc, "_chat_json", fake_chat)
+    monkeypatch.setattr(svc, "_semantic_search_evidence", lambda queries: [])
+    monkeypatch.setattr(svc, "_make_client", lambda cfg: object())
+    monkeypatch.setattr(
+        svc, "get_llm_config",
+        lambda: svc.LLMConfig(api_key="x", base_url="https://opencode.ai", model="m", timeout=30),
+    )
+    result = svc.verify_clip_authenticity_context(
+        video_title="A long enough spoken excerpt for the semantic check to run",
+        spoken_text="The minister announced a new policy during the speech today.",
+        url=VIDEO_URL,
+    )
+    assert result["status"] == "completed"
+    assert captured.get("max_tokens", 0) >= 1200
+
+
+def test_caption_ip_block_ttl_skips_probe(monkeypatch):
+    import transcript_service as ts
+
+    monkeypatch.setattr(ts, "_CAPTION_IP_BLOCKED_UNTIL", 0.0)
+    assert ts._caption_ip_blocked_recently() is False
+    ts._remember_caption_ip_block()
+    assert ts._caption_ip_blocked_recently() is True
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("caption probe ran despite active IP-block TTL")
+
+    monkeypatch.setattr(ts, "_fetch_youtube_captions", must_not_run)
+    monkeypatch.setattr(
+        ts, "_transcript_hint_or_whisper",
+        lambda *a, **k: ([{"start": 0.0, "end": 1.0, "text": "hi"}], "extension_hint"),
+    )
+    segments, source = ts.fetch_transcript_with_source(VIDEO_URL)
+    assert source == "extension_hint"
+    assert segments[0]["text"] == "hi"
+    # Expired TTL probes again.
+    monkeypatch.setattr(ts, "_CAPTION_IP_BLOCKED_UNTIL", 0.0)
+    assert ts._caption_ip_blocked_recently() is False

@@ -188,6 +188,12 @@
     }
     var controller = new AbortController();
     activeScans.set(tabId, controller);
+    // Rescan hygiene: drop the previous timeline/markers/HUD cards on the
+    // tab before this scan arms anything new (no stale higher-id markers).
+    notifyTab(tabId, {
+      type: "DOOMFILTER_CLEAR_TIMELINE",
+      videoId: videoIdFromUrl(url || "")
+    });
     var heartbeatTimer = null;
 
     // MV3 keepalive: Chrome terminates idle service workers after ~30s even

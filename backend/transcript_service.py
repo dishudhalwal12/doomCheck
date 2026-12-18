@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -47,6 +48,21 @@ YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _WHISPER_LOCK = threading.Lock()
 _WHISPER_MODEL: Any | None = None
+# Ephemeral IP-block memory: after youtube-transcript-api reports an
+# IP-level block, skip the doomed ~2s caption-API probe on later scans
+# for a few minutes and go straight to browser hint / MPS Whisper.
+# This caches NO scan results — only the block timestamp.
+_CAPTION_IP_BLOCKED_UNTIL = 0.0
+_CAPTION_IP_BLOCK_TTL_SEC = 300.0
+
+
+def _caption_ip_blocked_recently() -> bool:
+    return time.monotonic() < _CAPTION_IP_BLOCKED_UNTIL
+
+
+def _remember_caption_ip_block() -> None:
+    global _CAPTION_IP_BLOCKED_UNTIL
+    _CAPTION_IP_BLOCKED_UNTIL = time.monotonic() + _CAPTION_IP_BLOCK_TTL_SEC
 _YOUTUBE_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -381,6 +397,18 @@ def fetch_transcript_with_source(
         return browser_hint, "extension_hint"
     caption_error: TranscriptUnavailableError | None = None
 
+    if platform == "youtube" and video_id and _caption_ip_blocked_recently():
+        logger.info(
+            "Caption IP-block TTL active for %s: skipping caption probe, going straight to hint/Whisper.",
+            video_id,
+        )
+        return _fetch_youtube_transcript_fallbacks(
+            url, video_id,
+            TranscriptUnavailableError("YouTube caption API IP-blocked (cached 5m TTL)."),
+            fallback_segments, warn_callback=warn_callback,
+            video_title=video_title, ip_blocked=True,
+        )
+
     if platform == "youtube" and video_id:
         skip_any_language = False
         try:
@@ -436,6 +464,7 @@ def fetch_transcript_with_source(
                 # will fail identically — short-circuit to yt-dlp/Whisper.
                 skip_any_language = True
                 ip_blocked = True
+                _remember_caption_ip_block()
                 logger.info(
                     "YouTube caption API IP-blocked for %s (%s); skipping "
                     "sparse/any-language retries, going straight to fallbacks.",
@@ -1512,6 +1541,8 @@ def _transcribe_audio(audio_path: str, video_title: str | None = None) -> list[T
 
     # Serialise Whisper work: the base int8 model is CPU-heavy and one cached
     # instance is shared across FastAPI's worker threads.
+    if _WHISPER_LOCK.locked():
+        logger.info("Whisper queue: waiting on _WHISPER_LOCK (another transcription in progress)")
     with _WHISPER_LOCK:
         model = _get_whisper_model_locked()
         try:

@@ -822,6 +822,7 @@
    fullscreen via the Popover top layer). Never interactive. ------------- */
 
 .doomfilter-scan-pill-host {
+  --df-mint: #ECFDF5;
   position: fixed !important;
   pointer-events: none !important;
   z-index: 2147483646 !important;
@@ -898,7 +899,7 @@
   background: rgba(7, 9, 11, 0.82) !important;
   backdrop-filter: blur(10px) !important;
   -webkit-backdrop-filter: blur(10px) !important;
-  color: var(--df-mint) !important;
+  color: #FFFFFF !important;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif !important;
   font-size: 11px !important;
   font-weight: 600 !important;

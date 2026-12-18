@@ -42,6 +42,9 @@ backend/model_cache/
 backend/benchmark_results/
 backend/eval_data/
 
+# Local-only extension harness (kept on disk, untracked; CI skips if absent)
+/tests/
+
 # Node/OS/Build artifacts
 node_modules/
 dist/

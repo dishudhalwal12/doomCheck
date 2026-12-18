@@ -24,6 +24,7 @@
 
       <div class="df-hero-idle">
         <p class="df-hero-prompt">Verify claims &amp; deepfakes on<br>this video in one click</p>
+        <p class="df-error-banner" id="scanErrorBanner" role="alert" hidden></p>
         <div class="df-action-dock" aria-label="Investigation actions">
           <span class="df-btn-slot" id="scanSlot">
             <button type="button" class="df-primary-btn" id="scanBtn" title="Fact-check claims with live web search" disabled>
@@ -96,8 +97,11 @@
           <span class="df-result-action" id="resultActionSlot"></span>
         </div>
         <div class="df-result-footer">
-          <span class="df-result-footer-label">Analyzed video</span>
-          <strong id="resultFooterTitle">Reading active tab…</strong>
+          <div class="df-result-footer-text">
+            <span class="df-result-footer-label">Analyzed video</span>
+            <strong id="resultFooterTitle">Reading active tab…</strong>
+          </div>
+          <span class="df-result-secondary" id="resultSecondarySlot"></span>
         </div>
       </div>
     </section>

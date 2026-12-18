@@ -25,6 +25,8 @@
     streamStatusText: "",
     lastTimeline: null,
     lastDeepfakeAnalysis: null,
+    resultIsDeepfake: null,
+    resultUpdatedAt: 0,
     lightningFiredForScan: false,
     apiKeyValue: "",
     initialized: false
@@ -266,6 +268,8 @@
     els.deepfakeSlot = document.getElementById("deepfakeSlot");
     els.scanCancelSlot = document.getElementById("scanCancelSlot");
     els.resultActionSlot = document.getElementById("resultActionSlot");
+    els.resultSecondarySlot = document.getElementById("resultSecondarySlot");
+    els.scanErrorBanner = document.getElementById("scanErrorBanner");
     els.scanElapsed = document.getElementById("scanElapsed");
     els.videoPreviewImg = document.getElementById("videoPreviewImg");
     els.previewFallback = document.getElementById("previewFallback");
@@ -420,6 +424,9 @@
   }
 
   function currentResultIsDeepfake() {
+    if (typeof state.resultIsDeepfake === "boolean") {
+      return state.resultIsDeepfake;
+    }
     var timeline = state.lastTimeline || {};
     var analysis = state.lastDeepfakeAnalysis || timeline.deepfake_analysis || {};
     var status = String(analysis.status || "").toUpperCase();
@@ -456,10 +463,14 @@
     if (phase === "scanning") {
       appendButtonToSlot(els.scanBtn, els.scanCancelSlot);
     } else if (phase === "result") {
+      // Primary = redo of the completed mode; secondary = the other mode,
+      // so neither scan type is ever unreachable from a result screen.
       if (currentResultIsDeepfake()) {
         appendButtonToSlot(els.deepfakeBtn, els.resultActionSlot);
+        appendButtonToSlot(els.scanBtn, els.resultSecondarySlot);
       } else {
         appendButtonToSlot(els.scanBtn, els.resultActionSlot);
+        appendButtonToSlot(els.deepfakeBtn, els.resultSecondarySlot);
       }
     } else {
       appendButtonToSlot(els.scanBtn, els.scanSlot);
@@ -484,7 +495,9 @@
     placeActionButtons(phase);
     if (phase === "scanning") {
       if (!state.scanPhaseTimer) {
-        state.scanStartedAt = Date.now();
+        if (!state.scanStartedAt || state.scanStartedAt > Date.now()) {
+          state.scanStartedAt = Date.now();
+        }
         if (els.scanElapsed) {
           els.scanElapsed.textContent = "0:00";
         }
@@ -740,7 +753,12 @@
     triggerDoomLightning();
   }
 
-  function renderVerdictReport(timeline) {
+  function renderVerdictReport(timeline, meta) {
+    var updatedAt = meta && Number(meta.updatedAt) ? Number(meta.updatedAt) : Date.now();
+    if (state.resultUpdatedAt && updatedAt < state.resultUpdatedAt) {
+      return;
+    }
+    state.resultUpdatedAt = updatedAt;
     state.lastTimeline = timeline || null;
     var panel = els.verdictReportPanel;
     var pill = els.verdictSummaryPill;
@@ -773,6 +791,7 @@
       dfVerdict === "AUTHENTIC" ||
       dfVerdict === "NO_FACE_DETECTED" ||
       (isDeepfake && !triggers.some(function (t) { return t && t.kind !== "deepfake"; }));
+    state.resultIsDeepfake = Boolean(isDeepfake || isDeepfakePipeline);
 
     if (hasFalse || isDeepfake) {
       pill.textContent = isDeepfake ? "DEEPFAKE / FALSE" : "FALSE CLAIMS";
@@ -820,10 +839,10 @@
     placeActionButtons(resultPhaseApp ? resultPhaseApp.dataset.phase : "result");
     if (!state.busy) {
       if (els.scanBtnLabel) {
-        els.scanBtnLabel.textContent = currentResultIsDeepfake() ? "Scan the facts" : "Scan again \u2192";
+        els.scanBtnLabel.textContent = currentResultIsDeepfake() ? "Scan the facts \u2192" : "Scan again \u2192";
       }
       if (els.deepfakeBtnLabel) {
-        els.deepfakeBtnLabel.textContent = currentResultIsDeepfake() ? "Check Face \u2192" : "Deepfake Detection";
+        els.deepfakeBtnLabel.textContent = currentResultIsDeepfake() ? "Scan Face Again \u2192" : "Deepfake Detection \u2192";
       }
     }
     renderResultChips();
@@ -1350,7 +1369,7 @@
     if (scanning || detecting) {
       els.scanBtnLabel.textContent = "Cancel Scan";
     } else if (busyDeepfake) {
-      els.scanBtnLabel.textContent = "Scan the facts";
+      els.scanBtnLabel.textContent = "Scan the facts \u2192";
     } else if (phase === "result") {
       els.scanBtnLabel.textContent = "Scan again \u2192";
     } else {
@@ -1365,7 +1384,7 @@
     } else if (typeof els.scanBtn.removeAttribute === "function") {
       els.scanBtn.removeAttribute("aria-label");
     }
-    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : (busyDeepfake ? "Check Face \u2192" : "Deepfake Detection");
+    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : (busyDeepfake ? "Scan Face Again \u2192" : (phase === "result" ? "Deepfake Detection \u2192" : "Deepfake Detection"));
     syncControls();
   }
 
@@ -2227,7 +2246,7 @@
           } catch (clickError) {
             return [];
           }
-          var harvestDeadline = Date.now() + 4000;
+          var harvestDeadline = Date.now() + 1800;
           while (Date.now() < harvestDeadline) {
             var domSegments = parseTranscriptPanelDom();
             if (domSegments.length >= 3) {
@@ -2362,7 +2381,7 @@
           }
           var ccWasOn = Boolean(ccButton && ccButton.getAttribute("aria-pressed") === "true");
           if (ccButton) {
-            var mintDeadline = Date.now() + 2000;
+            var mintDeadline = Date.now() + 1200;
             try {
               document.documentElement.classList.add("doomfilter-cc-minting");
               var playerEl = document.getElementById("movie_player");
@@ -2611,12 +2630,12 @@
       var timedOut = new Promise(function (resolve) {
         setTimeout(function () {
           resolve(null);
-        }, 10000);
+        }, 6000);
       });
       var result = await Promise.race([injection, timedOut]);
       var elapsedMs = Date.now() - startedAt;
       if (!result) {
-        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-10s", elapsedMs: elapsedMs };
+        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-6s", elapsedMs: elapsedMs };
       }
       var payload = result && result[0] ? result[0].result : null;
       if (!payload) {
@@ -2753,14 +2772,15 @@
   function attachToBackgroundScan(tab, existingState) {
     var seq = ++state.actionSeq;
     clearStatusTimers();
+    // Hydrate the scanning elapsed timer from the persisted scan start so
+    // reopening mid-scan shows true elapsed time, not 0:00.
+    var persistedStart = Number(existingState && existingState.startedAt || 0);
+    var scanStartedAt = persistedStart && persistedStart <= Date.now() ? persistedStart : Date.now();
+    state.scanStartedAt = scanStartedAt;
     setBusy(true, "scan");
     if (existingState) {
       applyScanState(existingState, seq);
     }
-    // Elapsed timer must survive popup close/reopen: anchor it to the scan's
-    // persisted start time, not to this (re)attach moment.
-    var persistedStart = Number(existingState && existingState.startedAt || 0);
-    var scanStartedAt = persistedStart && persistedStart <= Date.now() ? persistedStart : Date.now();
     state.elapsedTimer = setInterval(function () {
       if (seq !== state.actionSeq || !state.busy) {
         return;
@@ -2804,13 +2824,18 @@
     }
     stopScanPoll();
     clearStatusTimers();
-    setBusy(false, null);
     if (scanState.status === "complete") {
       // Fact-check pipeline only: never mix in deepfake state here.
+      // Render BEFORE setBusy(false): lastTimeline must exist when the
+      // phase is computed, or a reopened popup drops back to idle and the
+      // result (with its Redo pill) never shows.
       renderVerdictReport({
         triggers: Array.isArray(scanState.triggers) ? scanState.triggers : [],
         deepfake_analysis: null
-      });
+      }, { updatedAt: scanState.updatedAt });
+      setBusy(false, null);
+      setPopupPhase("result");
+      placeActionButtons("result");
       maybeFireLightning();
       var count = Number(scanState.totalTriggers || scanState.armed || 0);
       setStatus(
@@ -2822,7 +2847,9 @@
             : "")
       );
     } else {
+      setBusy(false, null);
       setStatus("error", "Scan failed", scanState.detail || "Background scan failed.");
+      showScanError(scanState.detail || "Background scan failed.");
     }
   }
 
@@ -2877,10 +2904,25 @@
     notifyTabScanSignal(tabId, "DOOMFILTER_SCAN_ENDED");
   }
 
+  function showScanError(message) {
+    if (els.scanErrorBanner) {
+      els.scanErrorBanner.textContent = String(message || "Scan failed.");
+      els.scanErrorBanner.hidden = false;
+    }
+  }
+
+  function clearScanError() {
+    if (els.scanErrorBanner) {
+      els.scanErrorBanner.textContent = "";
+      els.scanErrorBanner.hidden = true;
+    }
+  }
+
   function revertScanLaunch(message) {
     state.scanLaunchInFlight = false;
     notifyScanEnded(state.activeTab && state.activeTab.id);
     setBusy(false, null);
+    showScanError(message);
     renderPipelineSteps([{
       step_id: "scan",
       status: "error",
@@ -2941,6 +2983,7 @@
     // frame. Transcript harvest + transport selection run behind it.
     var launchSeq = ++state.actionSeq;
     state.scanLaunchInFlight = true;
+    clearScanError();
     setHeroTone("emerald");
     setPopupPhase("scanning");
     setBusy(true, "scan");
@@ -3002,7 +3045,18 @@
         scanMessage.transcript_hint_debug = debugLabelForHint(extensionTranscript);
       }
       var resp = await ext.runtime.sendMessage(scanMessage);
-      if (launchAborted()) return;
+      if (launchAborted()) {
+        // Cancelled while START_SCAN was in flight: the background may
+        // already have started it, so explicitly cancel there too.
+        try {
+          var cancelPending = ext.runtime.sendMessage({
+            type: "DOOMFILTER_CANCEL_SCAN",
+            tabId: tab.id
+          });
+          if (cancelPending && typeof cancelPending.catch === "function") cancelPending.catch(function () {});
+        } catch (error) { /* background may be asleep; local cancel already applied */ }
+        return;
+      }
       if (!resp || !resp.ok) {
         throw new Error("background unavailable");
       }
@@ -3324,6 +3378,7 @@
       }
       clearStatusTimers();
       setStatus("error", "Scan failed", friendlyError(error));
+      showScanError(friendlyError(error));
     } finally {
       clearStatusTimers();
       if (seq === state.actionSeq) {
@@ -3543,7 +3598,7 @@
         pipeline: "deepfake",
         deepfake_analysis: analysis,
         triggers: restoredTriggers
-      });
+      }, { updatedAt: saved.updatedAt });
       setBusy(false, null);
       setStatus(
         "success",
@@ -3849,6 +3904,9 @@
       setBusy(false, null);
       state.resolvedVideoUrl = null;
       state.lastTimeline = null;
+      state.resultIsDeepfake = null;
+      state.resultUpdatedAt = 0;
+      clearScanError();
       setPopupPhase("idle");
       if (els.verdictReportPanel) {
         els.verdictReportPanel.hidden = true;
