@@ -535,7 +535,7 @@
       Object.assign(svg.style, {
         width: "100%",
         height: "100%",
-        filter: "drop-shadow(0 0 12px #10B981)"
+        filter: "drop-shadow(0 0 12px #22c55e)"
       });
       var path = document.createElementNS(svgNS, "path");
       path.setAttribute("d", "M78 0 L68 28 L77 32 L62 68 L71 72 L55 100");

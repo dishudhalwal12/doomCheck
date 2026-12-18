@@ -623,7 +623,7 @@
       color: "#F5F5F7",
       border: "1px solid rgba(34, 197, 94, 0.5)",
       borderRadius: "14px",
-      boxShadow: "0 0 32px rgba(34, 197, 94, 0.22), 0 18px 42px rgba(0, 0, 0, 0.75)",
+      boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 32px rgba(34, 197, 94, 0.22), 0 18px 42px rgba(0, 0, 0, 0.75)",
       fontFamily: "system-ui, -apple-system, sans-serif",
       fontSize: "12.5px",
       lineHeight: "1.45",
@@ -2925,12 +2925,13 @@
       return;
     }
     var resultEl = els.audioCheckResult;
+    var fileLabel = String(file.name || "Audio clip").trim().slice(0, 80) || "Audio clip";
     if (file.size > 15 * 1024 * 1024) {
-      resultEl.textContent = "Audio clip is larger than 15 MB.";
+      resultEl.textContent = "\"" + fileLabel + "\" is larger than 15 MB.";
       resultEl.dataset.kind = "danger";
       return;
     }
-    resultEl.textContent = "Checking audio clip for voice cloning\u2026";
+    resultEl.textContent = "Checking \"" + fileLabel + "\" for voice cloning\u2026";
     delete resultEl.dataset.kind;
     if (els.audioFileInput) {
       els.audioFileInput.disabled = true;
@@ -2960,7 +2961,7 @@
       var pctText = "";
       if (Number.isFinite(fake)) pctText += " Fake " + Math.round(Math.max(0, Math.min(1, fake)) * 100) + "%";
       if (Number.isFinite(real)) pctText += " \u00b7 Real " + Math.round(Math.max(0, Math.min(1, real)) * 100) + "%";
-      resultEl.textContent = verdict + pctText + (data && data.duration_sec ? " \u00b7 " + Number(data.duration_sec).toFixed(1) + "s analyzed" : "");
+      resultEl.textContent = "\"" + fileLabel + "\" \u2014 " + verdict + pctText + (data && data.duration_sec ? " \u00b7 " + Number(data.duration_sec).toFixed(1) + "s analyzed" : "");
       if (verdict.indexOf("CLONE") >= 0 || verdict.indexOf("SUSPICIOUS") >= 0) {
         resultEl.dataset.kind = "danger";
       } else if (data && data.status === "COMPLETED") {

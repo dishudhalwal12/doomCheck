@@ -79,17 +79,17 @@
 
   var VERIFIED_SHIELD = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 76" role="img" aria-label="Verified Shield sticker: emerald shield with a check mark and the words Facts Checked">',
-    '<rect x="2" y="2" width="256" height="72" rx="18" fill="#131318" stroke="#10B981" stroke-width="3"/>',
+    '<rect x="2" y="2" width="256" height="72" rx="18" fill="#131318" stroke="#22c55e" stroke-width="3"/>',
     '<path d="M22 8.5H238" stroke="#F5F5F7" stroke-opacity="0.14" stroke-width="2" stroke-linecap="round"/>',
     '<rect x="11" y="12" width="54" height="52" rx="14" fill="#0B0B0D" stroke="#F5F5F7" stroke-opacity="0.16" stroke-width="1.5"/>',
     // Shield silhouette
-    '<path d="M38 13L56.6 19.8C56.6 34.2 50.8 47.8 38 59.5C25.2 47.8 19.4 34.2 19.4 19.8Z" fill="#10B981" stroke="#F5F5F7" stroke-width="2.4" stroke-linejoin="round"/>',
+    '<path d="M38 13L56.6 19.8C56.6 34.2 50.8 47.8 38 59.5C25.2 47.8 19.4 34.2 19.4 19.8Z" fill="#22c55e" stroke="#F5F5F7" stroke-width="2.4" stroke-linejoin="round"/>',
     // Inner shield line
     '<path d="M38 19.6L50.6 24.4C50.4 35.2 46 45.4 38 53.8C30 45.4 25.6 35.2 25.4 24.4Z" fill="none" stroke="#0B0B0D" stroke-opacity="0.34" stroke-width="1.7" stroke-linejoin="round"/>',
     // Check mark
     '<path d="M29.6 36.2L35.6 42.4L47.6 28.8" fill="none" stroke="#0B0B0D" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>',
     '<text x="78" y="39" fill="#F5F5F7" font-family="Arial Black, Arial, Helvetica, sans-serif" font-size="21" font-weight="900" letter-spacing="0.2" textLength="166" lengthAdjust="spacingAndGlyphs">FACTS CHECKED</text>',
-    '<text x="79" y="55" fill="#10B981" font-family="Arial, Helvetica, sans-serif" font-size="8.2" font-weight="700" letter-spacing="1.45">SOURCE-BACKED</text>',
+    '<text x="79" y="55" fill="#22c55e" font-family="Arial, Helvetica, sans-serif" font-size="8.2" font-weight="700" letter-spacing="1.45">SOURCE-BACKED</text>',
     "</svg>"
   ].join("");
 

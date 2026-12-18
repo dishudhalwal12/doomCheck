@@ -11,7 +11,7 @@
   --df-bg: #07090B;
   --df-text: #F5F5F7;
   --df-muted: rgba(245, 245, 247, 0.74);
-  --df-dim: rgba(245, 245, 247, 0.46);
+  --df-dim: rgba(245, 245, 247, 0.60);
   --df-line: rgba(255, 255, 255, 0.12);
 
   position: fixed !important;
@@ -87,7 +87,7 @@
   box-shadow:
     0 22px 54px rgba(0, 0, 0, 0.72),
     0 0 22px rgba(var(--df-accent-rgb), 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
+    inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
   -webkit-backdrop-filter: blur(20px) saturate(150%) !important;
   backdrop-filter: blur(20px) saturate(150%) !important;
   outline: none !important;
@@ -599,7 +599,8 @@
     animation: none !important;
   }
   .doomfilter-btn,
-  .doomfilter-source {
+  .doomfilter-source,
+  .doomfilter-marker {
     transition: none !important;
   }
 }
@@ -641,10 +642,22 @@
   border-radius: 3px !important;
   border: 1px solid rgba(7, 9, 11, 0.45) !important;
   transform: translate(-50%, -50%) !important;
+  transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease !important;
   pointer-events: auto !important;
   cursor: pointer !important;
   appearance: none !important;
   -webkit-appearance: none !important;
+}
+
+/* Transparent 14px-wide hit target around the sleek 6px visible tick. */
+.doomfilter-marker::before {
+  content: "" !important;
+  position: absolute !important;
+  top: 50% !important;
+  left: 50% !important;
+  width: 14px !important;
+  height: 22px !important;
+  transform: translate(-50%, -50%) !important;
 }
 
 .doomfilter-marker-risk {
@@ -660,6 +673,17 @@
 .doomfilter-marker:hover,
 .doomfilter-marker:focus-visible {
   filter: brightness(1.3) !important;
+  transform: translate(-50%, -50%) scaleY(1.25) !important;
+}
+
+.doomfilter-marker-risk:hover,
+.doomfilter-marker-risk:focus-visible {
+  box-shadow: 0 0 14px rgba(225, 29, 72, 0.95), 0 0 4px rgba(225, 29, 72, 0.95) !important;
+}
+
+.doomfilter-marker-verified:hover,
+.doomfilter-marker-verified:focus-visible {
+  box-shadow: 0 0 14px rgba(34, 197, 94, 0.95), 0 0 4px rgba(34, 197, 94, 0.95) !important;
 }
 
 .doomfilter-marker:focus-visible {
@@ -712,7 +736,7 @@
   z-index: 2 !important;
   pointer-events: none !important;
   overflow: hidden !important;
-  background: radial-gradient(circle at 50% 35%, rgba(var(--df-accent-rgb, 16, 185, 129), 0.18), rgba(7, 9, 11, 0.55) 75%) !important;
+  background: radial-gradient(circle at 50% 35%, rgba(var(--df-accent-rgb, 34, 197, 94), 0.18), rgba(7, 9, 11, 0.55) 75%) !important;
   animation: doomcheck-lightning-overlay 1500ms ease-out forwards !important;
 }
 

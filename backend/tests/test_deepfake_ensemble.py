@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
+import types
 import wave
 from pathlib import Path
 
@@ -367,6 +369,18 @@ def test_audio_pipeline_receives_raw_dict(monkeypatch):
             return [{"label": "fake", "score": 0.9}, {"label": "real", "score": 0.1}]
 
     monkeypatch.setattr(svc, "_AUDIO_PIPELINES", {"MelodyMachine/Deepfake-audio-detection-V2": FakePipeline()})
+    monkeypatch.setattr(svc, "_AUDIO_FAILED_MODELS", {})
+    # CI installs core requirements only (no `transformers`), so the service's
+    # `from transformers import pipeline` guard would return early before the
+    # cached fake classifier is ever invoked. Stub the module (the factory is
+    # never called because the classifier is pre-cached above) so this test
+    # exercises the raw-dict payload contract with or without transformers.
+    def _unused_factory(*args, **kwargs):
+        raise AssertionError("pipeline factory must not be called when classifier is cached")
+
+    _fake_transformers = types.ModuleType("transformers")
+    _fake_transformers.pipeline = _unused_factory  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", _fake_transformers)
     monkeypatch.delenv("AUDIO_DEEPFAKE_MODEL", raising=False)
     samples = np.zeros(16000, dtype=np.float32)
     fake, real, model_used = svc._audio_fake_probabilities(samples)
