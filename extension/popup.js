@@ -959,7 +959,7 @@
 
   // FLOAT widget: injected into the page via scripting.executeScript({func}).
   // Must stay fully self-contained (page globals only) and build every node
-  // with createElement/textContent -- zero innerHTML, Trusted Types safe on
+  // with createElement/textContent -- zero HTML-string sinks, Trusted Types safe on
   // YouTube, X, and Instagram.
   function mountDraggableDoomWidget(timeline) {
     function doomSafeHttpUrl(value) {
@@ -1431,7 +1431,7 @@
 
   // Live Pipeline Feed: rebuild rows from persisted step state (DOM APIs
   // only). Running = pulsing emerald glyph, done = green check, warn =
-  // crimson/silver bang (never amber/orange). Timestamps are M:SS.
+  // crimson/silver bang (never warm-toned). Timestamps are M:SS.
   function renderPipelineSteps(steps) {
     if (!els.pipelineLog) {
       return;
@@ -3526,7 +3526,7 @@
           var scale = Math.min(1, maxW / sw);
           canvas.width = Math.max(1, Math.round(sw * scale));
           canvas.height = Math.max(1, Math.round(sh * scale));
-          var ctx = canvas.getContext("2d");
+          var ctx = canvas.getContext("2d", { willReadFrequently: true });
           ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
           var out = canvas.toDataURL("image/jpeg", 0.82);
           var comma = out.indexOf(",");

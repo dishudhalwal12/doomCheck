@@ -5,7 +5,7 @@
  * filenames into that folder makes the overlay use them with zero code
  * changes. Fallback: four self-contained inline SVG stickers with a dark
  * MCU/Doomsday meme-badge look, parsed by content.js via DOMParser and
- * imported as <svg> nodes (no innerHTML / Trusted Types sinks involved).
+ * imported as <svg> nodes (no HTML-string / Trusted Types sinks involved).
  */
 (function (global) {
   "use strict";

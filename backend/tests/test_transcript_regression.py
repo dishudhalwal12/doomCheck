@@ -274,3 +274,14 @@ def test_llm_client_timeout_capped_at_60s(monkeypatch):
                           model="m", timeout=30.0)
     fs._make_client(fast)
     assert captured["timeout"] == 30.0
+
+
+def test_whisper_model_size_alias(monkeypatch):
+    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    monkeypatch.setenv("WHISPER_MODEL_SIZE", "tiny")
+    assert ts._whisper_model_name() == "tiny"
+    monkeypatch.setenv("WHISPER_MODEL", "small")
+    assert ts._whisper_model_name() == "small"  # WHISPER_MODEL wins
+    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    monkeypatch.delenv("WHISPER_MODEL_SIZE", raising=False)
+    assert ts._whisper_model_name() == "base"

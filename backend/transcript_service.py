@@ -1808,6 +1808,15 @@ def _transcribe_audio(
     return result
 
 
+def _whisper_model_name() -> str:
+    """faster-whisper model size: ``WHISPER_MODEL`` wins, ``WHISPER_MODEL_SIZE`` is an alias."""
+    return (
+        os.getenv("WHISPER_MODEL", "").strip()
+        or os.getenv("WHISPER_MODEL_SIZE", "").strip()
+        or "base"
+    )
+
+
 def _get_whisper_model_locked() -> Any:
     """Load the cached faster-whisper model. Caller must hold ``_WHISPER_LOCK``."""
 
@@ -1822,7 +1831,7 @@ def _get_whisper_model_locked() -> Any:
             "faster-whisper is not available. Install backend requirements and retry."
         ) from exc
 
-    model_name = os.getenv("WHISPER_MODEL", "base").strip() or "base"
+    model_name = _whisper_model_name()
     revision = WHISPER_MODEL_REVISIONS.get(model_name)
     # WHISPER_DEVICE: explicit cpu/mps/cuda, or "auto" (default). On Apple
     # Silicon, ctranslate2's MPS backend is ~2x faster than CPU int8; try

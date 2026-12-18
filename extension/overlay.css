@@ -1,7 +1,7 @@
 /* DoomFilter corner HUD — obsidian dark-glass checkpoint card anchored at
    top:14px/right:14px inside the player so the speaker's face and YouTube
    captions stay unobstructed. Palette: dark glass rgba(10,12,16,0.90), ink #F5F5F7,
-   emerald #22c55e (verified), crimson #E11D48 (alerts). No orange.
+   emerald #22c55e (verified), crimson #E11D48 (alerts). No warm hues.
    All selectors are namespaced with .doomfilter-* so page styles cannot
    collide. Card + sticker-wrap stay fully inside #movie_player bounds
    (width min(348px, 100% - 28px), sticker inset inside the card). */

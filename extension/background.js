@@ -755,7 +755,7 @@
   // NOTE: this function is serialized and injected into the page via
   // scripting.executeScript({ func }) -- it must stay fully self-contained
   // (page globals only, DOM construction via createElement/textContent,
-  // zero innerHTML so Trusted Types policies accept it).
+  // zero HTML-string sinks so Trusted Types policies accept it).
   function showToastInPage(title, body, verdict, withLightning) {
     var existing = document.getElementById("doomfilter-toast");
     if (existing) existing.remove();

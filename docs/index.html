@@ -97,6 +97,8 @@
               <span>ML Sprint 2026: Doomsnight</span>
               <span class="event-sep" aria-hidden="true">•</span>
               <span class="tier-track">Tier 3: Doom’s Protocol</span>
+              <span class="event-sep" aria-hidden="true">•</span>
+              <span>Doomsnight ML Sprint 2026 — Tier 3 (Doom’s Protocol) PS 04</span>
             </div>
 
             <h1 class="hero-title" id="hero-title" data-text="DoomCheck">DoomCheck</h1>
@@ -266,6 +268,11 @@
           <h2 class="slide-title" id="slide-04-title">Proposed Solution</h2>
           <p class="slide-lead">DoomCheck (shipping as the DoomFilter v1.3.0 extension) pairs a browser capture surface with two independent engines and an honest, abstention-friendly verdict.</p>
         </header>
+
+        <div class="provenance panel reveal" style="--delay: 20ms" role="note">
+          <span class="panel-badge panel-badge--green">Problem Statement 04 · 4-modality coverage</span>
+          <p><strong>Video</strong> — browser-captured ROI frames, URL window sampling, live OpenCV tracking HUD, transcript checkpoints. <strong>Image</strong> — right-click check and <code>POST /analyze-image</code> with C2PA/EXIF/XMP provenance. <strong>Text</strong> — selected-text check and claim extraction verified against live sources. <strong>Audio</strong> — voice-note clone detection, lip-sync synchrony, and Whisper ASR fallback.</p>
+        </div>
 
         <div class="solution-grid">
           <article class="panel solution-extension reveal" style="--delay: 40ms">
@@ -815,6 +822,11 @@
         <div class="provenance panel reveal" role="note">
           <span class="panel-badge panel-badge--green">Logged benchmark</span>
           <p><strong data-bench="dataset">Hemg/deepfake-and-real-images</strong> · <span data-bench="split">local balanced subset</span> · <span data-metric="numReal">—</span> real + <span data-metric="numFake">—</span> fake = <span data-metric="total">—</span> images · threshold <span data-metric="threshold">—</span> · generated <time data-metric="generatedAt">—</time>. <span class="provenance-note">Scorer: offline <code>score_face_image</code> — 0.65 Wvolf ViT + 0.35 FFT late fusion. The live <code>/analyze-deepfake</code> verdict uses FF++/raiw tier rules; the two scores are not directly comparable.</span></p>
+        </div>
+
+        <div class="provenance panel reveal" role="note">
+          <span class="panel-badge panel-badge--green">Baseline vs Doom Check ablation</span>
+          <p>Deterministic offline suite (<code>backend/scripts/evaluate_benchmark.py</code>, live-log profiles through the real fusion + provenance functions): <strong>Baseline — Wvolf alone:</strong> 40.0% accuracy · 80.0% FPR · 60.0% recall · margin −0.221. <strong>Doom Check dual-track fusion:</strong> 100.0% accuracy · 0.0% FPR · 100.0% recall · margin +0.699. Real broadcast clips score <strong>13.1%–38.9% AUTHENTIC</strong> where the single detector spikes to 99.9%; known face-swaps <code>cQ54GDm1eL0</code> / <code>EmXDVPaS-PQ</code> score <strong>91.0%–94.1% DEEPFAKE_DETECTED</strong>.</p>
         </div>
 
         <div class="kpi-grid" aria-label="Benchmark KPI cards">

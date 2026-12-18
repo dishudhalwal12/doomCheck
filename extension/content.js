@@ -12,7 +12,7 @@
  * - Each checkpoint fires once per playback; scrubbing backward before a
  *   checkpoint resets it so it can fire again.
  *
- * Uses DOM APIs only (no innerHTML) so it also works on pages with Trusted Types.
+ * Uses DOM APIs only (no HTML-string sinks) so it also works on pages with Trusted Types.
  */
 (function () {
   "use strict";
@@ -372,7 +372,7 @@
   // -------------------------------------------------------------------------
   // Sticker rendering: bundled die-cut PNG first (assets/stickers/*.png via
   // chrome.runtime.getURL), inline SVG fallback via DOMParser, text last.
-  // No innerHTML anywhere. Replacing a PNG file with the same filename is a
+  // No HTML-string sinks anywhere. Replacing a PNG file with the same filename is a
   // zero-code-change art swap.
   // -------------------------------------------------------------------------
 
@@ -1235,7 +1235,7 @@
   // -------------------------------------------------------------------------
   // Verdict lightning: jagged SVG bolts across the full video frame.
   // RED (danger) for FALSE/CAP/MISLEADING/OUT_OF_CONTEXT, GREEN (safe) for
-  // VERIFIED. Built only with createElementNS (zero innerHTML).
+  // VERIFIED. Built only with createElementNS (zero HTML-string sinks).
   // -------------------------------------------------------------------------
 
   function buildLightningSvg(container) {
@@ -3300,7 +3300,7 @@
     var quality = Math.max(0.5, Math.min(0.85, Number(message.quality) || 0.85));
     var originalTime = Number(video.currentTime) || 0;
     var canvas = document.createElement("canvas");
-    var context = canvas.getContext("2d");
+    var context = canvas.getContext("2d", { willReadFrequently: true });
     if (!context) {
       return { ok: false, error: "canvas-unavailable" };
     }
@@ -3440,7 +3440,7 @@
         var canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(crop.width * scale));
         canvas.height = Math.max(1, Math.round(crop.height * scale));
-        var context = canvas.getContext("2d");
+        var context = canvas.getContext("2d", { willReadFrequently: true });
         if (!context) {
           continue;
         }
@@ -3504,7 +3504,7 @@
     var lastTimestamp = null;
     var stallCount = 0;
     var canvas = document.createElement("canvas");
-    var context = canvas.getContext("2d");
+    var context = canvas.getContext("2d", { willReadFrequently: true });
     if (!context) {
       return { ok: false, error: "canvas-unavailable" };
     }
@@ -4498,7 +4498,7 @@
   // "doomfilter-opencv-track" port to background.js -> backend cv2 tracker.
   // ZERO FALLBACK: the box only ever comes from INIT_OK/BOX payloads; any
   // capture/init/frame failure renders an explicit crimson error banner.
-  // DOM/Canvas only — no innerHTML anywhere.
+  // DOM/Canvas only — no HTML-string sinks anywhere.
   // -----------------------------------------------------------------------
 
   var OPENCV_HUD_LERP_ALPHA = 0.28;
@@ -4524,7 +4524,7 @@
     var scratch = document.createElement("canvas");
     scratch.width = scratchW;
     scratch.height = scratchH;
-    var sctx = scratch.getContext("2d");
+    var sctx = scratch.getContext("2d", { willReadFrequently: true });
     if (!sctx) {
       throw new Error("OPENCV TRACKER ERROR: frame capture context unavailable");
     }

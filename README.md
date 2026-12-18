@@ -8,9 +8,22 @@ Built for GDG on Campus NSEC Doomsnight 2026 · Tier 3: Doom's Protocol
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-E11D48)](https://developer.chrome.com/docs/extensions/develop/concepts/architecture-overview)
 [![GHCR Package](https://img.shields.io/badge/GHCR-doomcheck--backend-E11D48?logo=docker&logoColor=white)](https://github.com/dishudhalwal12/doomCheck/pkgs/container/doomcheck-backend)
 
+> **GDG on Campus NSEC — Doomsnight ML Sprint 2026** · **Tier 3 / Level 3 Difficult (Doom's Protocol)** · **Problem Statement 04: Multimodal Misinformation & Deepfake Detection System**
+>
+> Live page: [dishudhalwal12.github.io/doomCheck](https://dishudhalwal12.github.io/doomCheck/)
+
 Late one night you are scrolling YouTube or Instagram and a clip of a well-known political leader starts spreading fast, complete with a news ticker at the bottom, dramatic captions over the speaker, and thousands of shares before anyone has had time to check it. You pause it and try to verify the claim yourself, which turns into 15 minutes of rewinding, transcribing by ear, and digging through five browser tabs for the original speech. So you drop the clip into a single deepfake checker you found online, and it can flag a real TV news anchor as 99% fake, likely because YouTube compression, lower-thirds, and scrolling chyrons left artifacts all over the frame. The next clip is the reverse problem: a real face-swap slips through at a low score because an AI-art detector averaged its number into the pile and pulled the result down.
 
 DoomFilter, powered by the Doom Check verification engine, does that check inside the player. You select the face and the seconds you doubt, click once, and get a verdict with sources without leaving the page or waiting on a server scraper to fetch the video. Frames are captured in your browser, and the analysis runs on your own machine through Docker.
+
+### 4-modality coverage
+
+| Modality | Supported | How Doom Check handles it |
+| --- | --- | --- |
+| **Video** | Yes | Browser-captured ROI frames scored locally, URL window sampling, live OpenCV face/item tracking HUD, plus transcript fact-check checkpoints |
+| **Image** | Yes | Right-click image check and `POST /analyze-image`: face-swap + synthetic-artifact tracks and the C2PA/EXIF/XMP provenance scanner |
+| **Text** | Yes | Selected-text check (`POST /analyze-text`) and full claim extraction from transcripts, verified against live sources with evidence-tier gating |
+| **Audio** | Yes | Uploaded voice-note clone detection (`POST /analyze-audio`), video lip-sync synchrony, and Whisper ASR for caption-less videos |
 
 ## Where people use it
 
@@ -50,7 +63,9 @@ flowchart TD
     E --> G["Live search<br/>DDGS, Google News, Wikipedia"]
     G --> H["Verdict + 10-tag checkpoints<br/>Fullscreen HUD"]
     B -->|"ROI Box + Time Slider Deepfake"| I["ROI crop + range frames<br/>optional audio / lip-sync toggle"]
+    I --> T["Live OpenCV Tracker (MV3 port)<br/>/track-opencv/* real-time face/item HUD"]
     I --> J["FastAPI backend"]
+    T -->|"tracked box over the playing video"| A
     J --> K["Doom Check dual-track scoring<br/>Visual Core + Face-Swap Voter<br/>Synthetic Guard + Provenance"]
     J --> L["Cross-modal fact-check<br/>scoped transcript + live search"]
     K --> M["Fuse visual and spoken evidence"]
@@ -62,12 +77,13 @@ flowchart TD
 
 | Module | What it does | Practical notes |
 | --- | --- | --- |
-| **Doom Check Visual Core** | Primary face-forensics backbone. It crops with 28% face padding around the facial boundary, which catches blending artifacts along the jaw and cheeks where a swap usually leaves its edge. | About 47 ms per crop warm on Apple Silicon MPS, 113 ms on CPU |
-| **Doom Check Face-Swap Voter** | Secondary corroborator and calibrated tiebreaker on the face-swap track. Compression damage on broadcast footage can spike a single score, so this voter has to agree before the track carries weight. | Prevents single-model broadcast spikes from becoming a verdict on their own |
-| **Doom Check Synthetic Guard** | Dedicated AI and diffusion detector kept on its own track. Its score stays out of the face-swap average, and a clean guard score stays out of the swap verdict. | No cross-family dilution in either direction |
-| **Doom Check Provenance** | Zero-dependency C2PA, EXIF, and XMP byte scanner plus a platform AI-disclosure reader. It separates a genuine camera C2PA credential from generative markers. | Works on the raw media bytes |
+| **Doom Check Visual Core** | Primary face-forensics backbone: a CLIP ViT-L/14 face-forensics model running locally on Apple Silicon MPS, chosen for strong cross-generator generalization on compressed social video. It crops with 28% face padding around the facial boundary, which catches blending artifacts along the jaw and cheeks where a swap usually leaves its edge. | About 47 ms per crop warm on Apple Silicon MPS, 113 ms on CPU |
+| **Doom Check Face-Swap Voter** | Independent ViT face-swap corroborator and calibrated tiebreaker on the face-swap track. Compression damage on broadcast footage can spike a single score, so this independent voter has to agree before the track carries weight. | Prevents single-model broadcast spikes from becoming a verdict on their own |
+| **Doom Check Synthetic Guard** | Dedicated SigLIP2 / diffusion-artifact detector kept on its own AI-generation track, isolated from the face-swap track. Its score stays out of the face-swap average, and a clean guard score stays out of the swap verdict. | No cross-family dilution in either direction |
+| **Doom Check Provenance Scanner** | Zero-dependency binary C2PA, EXIF, and XMP parser plus a platform AI-disclosure reader. It separates a genuine camera C2PA credential (for example a Pixel `digitalCapture` signature) from generative markers such as `TrainedAlgorithmicMedia`. | Works on the raw media bytes |
 | **Doom Check Voice & Lip-Sync** | Optional targeted check for spoken clips and uploaded voice notes. On video it compares speech against mouth movement over time. On an uploaded `.wav` or `.mp3` it checks the voice itself for cloning artifacts. | Fail-soft, and off by default for speed |
-| **Doom Check Fact-Check Engine** | Scoped transcript for the exact selected window plus live multi-source verification. It acts as the cross-modal dampener or booster for the visual score. | A documented real speech calms a borderline visual score. A known parody or a claim that contradicts the record raises confidence in a fake verdict |
+| **Doom Check Live Tracker (OpenCV)** | Native OpenCV real-time face/item tracking over the MV3 port (`/track-opencv/*`), drawing the tracked box live over the playing video. Strict zero-fallback transparency: if tracking cannot run, the HUD says so instead of faking a box. | 15-20 FPS-class HUD updates on MPS |
+| **Doom Check Cross-Modal Fact-Check Engine** | Browser-first caption extraction (sniffed timedtext, native transcript panel, live captions) with an Apple Silicon MPS `faster-whisper` ASR fallback (`condition_on_previous_text=False` anti-loop decoding, VAD-filtered) plus live multi-source search grounding across DuckDuckGo, Google News, and Wikipedia. It also cross-verifies deepfake clips: the spoken claim can dampen or boost the visual verdict. | Browser captions typically land in under 500 ms when the panel harvest succeeds; a documented real speech calms a borderline visual score, while a known parody or a claim that contradicts the record raises confidence in a fake verdict |
 
 We built a calibrated local engine instead of calling a black-box API because the scans involve your browser frames and your viewing. Frames stay on your machine. Deepfake scans need no LLM key and carry no per-scan API bill. The Docker image ships pinned module revisions (`MODEL_REVISIONS` in `backend/deepfake_service.py`, baked in by `backend/scripts/prefetch_models.py`), so the weights you run today are the weights you run next month, offline. Every module writes what it did into `model_trace[]`, and a module that could not run shows up there as missing or errored. Nothing silently falls back to a guessed score.
 
@@ -94,18 +110,41 @@ Every deepfake scan is paired with a fact-check of the spoken words in the same 
 
 Each result carries a `model_trace[]` entry per module with its status (`ran`, `skipped`, or `error`) and its latency, so a missing signal is visible in the response instead of being filled in with a guess. If a module cannot load or its toggle is off, the trace says so, and the verdict is built from the modules that ran.
 
-The weights are pinned by revision (`MODEL_REVISIONS` in `backend/deepfake_service.py`) and baked into the Docker image, so `docker compose up --build -d` produces the same offline setup on every machine. The test suite backs that up: 221 pytest checks pass in both full-ML and core-only CI modes, alongside the extension harness and lint results in the measured numbers below.
+The weights are pinned by revision (`MODEL_REVISIONS` in `backend/deepfake_service.py`) and baked into the Docker image, so `docker compose up --build -d` produces the same offline setup on every machine. The test suite backs that up: 252 pytest checks pass in both full-ML and core-only (transformers-blocked) CI modes, alongside the extension harness and lint results in the measured numbers below.
+
+## Data processing and feature engineering
+
+The pipeline is built to throw away the parts of a frame that lie about manipulation before any model sees them:
+
+- **Rendered-video ROI geometry** (`computeRenderedVideoRect` in the extension): the user's box is mapped onto the actually-rendered video rect, so TV chyrons, news tickers, lower-thirds, and letterboxing outside the selected region never enter the crop.
+- **Face geometry with 28% facial-boundary padding**: crops expand past the detected face by 28% of the face box, preserving the jaw and cheek blend boundaries where face-swaps usually leave their edge, instead of cropping them away.
+- **Laplacian sharpness gating (`sharp_ffpp`)**: face crops below the Laplacian-variance sharpness bar are rejected as evidence, so motion-blurred or tiny faces cannot convict or acquit — the scan abstains on unexaminable frames.
+- **Frequency-domain tiebreaker**: an FFT grid-artifact score acts only as a small tiebreaker bonus in fusion, never as a denominator that can veto a track.
+- **Binary provenance features**: a zero-dependency byte scan extracts C2PA/JUMBF presence, `digitalCapture` camera credentials, and generative markers (`TrainedAlgorithmicMedia`, `c2pa.ai_generative`, tool signatures) straight from the media bytes — bare vendor names are deliberately not matched.
+- **VAD-filtered Whisper segmentation** for the ASR fallback: voice-activity filtering strips silence before decoding, anti-loop settings (`condition_on_previous_text=False`, repetition penalty) stop degenerate repetition loops, and a 60s wall-clock ceiling bounds every transcription.
+- **Temporal partitioning and pacing**: transcripts are split into 4-5 parts processed in parallel lane order, claims are paced at 18s minimum spacing, and a **3-tier evidence gate** (confidence floor 0.35; direct / indirect / absent tiers) decides verdicts only from live evidence — absent evidence skips the claim instead of guessing.
 
 ## Measured results
 
-These are live numbers from this repo's own testing, not a benchmark suite result.
+First, the reproducible offline ablation. `python backend/scripts/evaluate_benchmark.py` feeds curated per-model score profiles taken from verified live logs through the real `fuse_dual_track_scores` and `inspect_media_provenance` functions — no downloads, no inference, deterministic, well under 2s:
+
+| System | Accuracy | False-Positive Rate (FPR) | Recall | Mean Real-vs-Fake Separation Margin |
+| --- | --- | --- | --- | --- |
+| Baseline (Wvolf alone, threshold 0.78) | 40.0% | 80.0% | 60.0% | -0.221 |
+| Doom Check Dual-Track + Cross-Modal Fusion | 100.0% | 0.0% | 100.0% | +0.699 |
+
+The suite covers four real broadcast clips where the legacy single detector spikes to 0.970-0.999 (**100% false positives** on the baseline vs **0.131, 0.153, 0.234, 0.389 → `AUTHENTIC`** under fusion), two known face-swap deepfakes (`cQ54GDm1eL0` **91.0%**, `EmXDVPaS-PQ` **94.1%** → `DEEPFAKE_DETECTED`), generative-C2PA vs authentic Pixel camera provenance (zero false positives on genuine camera metadata), and both no-dilution guards (AI-art 0.0 does not dilute a 0.94 face-swap, and vice versa).
+
+These are live numbers from this repo's own testing on real platform video, not a benchmark suite result.
 
 | Test | Result |
 | --- | --- |
-| Real broadcast clips on YouTube (`sV7Yzwa2ww4`, `WFc6t-c892A`) | **15.3%**, **23.4%**, and **38.9%** → `AUTHENTIC`, even when a single naive detector spiked to **99.9%** on the same footage |
-| Known face-swap deepfake (`cQ54GDm1eL0`) | **91.0% to 93.1%** across 5 of 5 faces → `DEEPFAKE DETECTED` |
-| Speed | **~47 ms** per face crop warm on Apple Silicon MPS (**113 ms** on CPU); a typical region scan finishes in 2 to 4 seconds; browser-native YouTube transcript capture lands in under 2 seconds |
-| Reliability | **221** automated backend tests passing in both full-ML and core-only CI modes, **79** extension harness checks, **0 errors / 0 warnings** on Firefox `web-ext lint`, **0** `innerHTML` calls in the extension, **0** persistent cache staleness because every scan runs 100% live |
+| Real broadcast clips on YouTube (`sV7Yzwa2ww4`, `WFc6t-c892A`) | **13.1%**, **15.3%**, **23.4%**, and **38.9%** → `AUTHENTIC`, even when a single naive detector spiked to **99.9%** on the same footage |
+| Known face-swap deepfakes (`cQ54GDm1eL0`, `EmXDVPaS-PQ`) | **91.0%** and **94.1%** → `DEEPFAKE_DETECTED` |
+| Speed | **~47 ms** per face crop warm on Apple Silicon MPS (**113 ms** on CPU); a typical region scan finishes in 2 to 4 seconds; browser transcript-panel harvest lands in **under 500 ms** on a healthy page (162 segments in 481 ms in live logs); MPS Whisper transcribes a 5.5-minute clip in **~4.5s**; live OpenCV HUD tracking runs at **15-20 FPS** |
+| Reliability | **252** automated backend tests passing in both full-ML and core-only (transformers-blocked) CI modes, extension harness suites passing, **0 errors / 0 warnings** on Firefox `web-ext lint`, **0** `innerHTML` calls in the extension, **0** persistent cache staleness because every scan runs 100% live |
+
+**Honest limitations.** Social platforms strip C2PA/EXIF metadata on re-encode, so missing provenance never proves authenticity — absence of evidence abstains rather than acquits. A single model family alone can never convict (it caps at `SUSPICIOUS_MANIPULATION`), which trades some recall on lone-signal clips for the near-zero false-positive rate above. Fact-check recall depends on live search evidence: claims whose sources cannot be found in English or Hindi search results are skipped, not guessed. And the LLM claim extractor can return empty lists on noisy ASR transcripts (especially non-English Whisper output), so a caption-less, non-English video may arm fewer checkpoints than it spoke claims.
 
 An older offline benchmark still lives in `backend/benchmark_results/` and is worth knowing about for its limits. It measured the legacy face scorer alone on a local balanced set of 20 real and 20 fake images: accuracy 0.800, precision 0.714, recall 1.000, F1 0.833, ROC-AUC 0.985, at 43.4 ms per sample. Every fake was caught and 8 of 20 real images were flagged, which is exactly the false-positive habit the live fused verdict above was built to fix. The live `POST /analyze-deepfake` verdict uses the multi-track fusion in this README, so the two scores are not comparable. To rerun it with 100 images per class:
 
@@ -290,6 +329,7 @@ doomCheck/
 │   ├── evaluate_benchmark.py
 │   ├── ytdlp_utils.py      # shared yt-dlp player-client and cookie options
 │   ├── scripts/prefetch_models.py  # Docker build: bakes pinned modules into the image
+│   ├── scripts/evaluate_benchmark.py  # offline Baseline-vs-Doom-Check ablation (no downloads)
 │   ├── tests/              # offline pytest suite and extension harnesses
 │   ├── Dockerfile
 │   ├── requirements.txt
@@ -301,6 +341,7 @@ doomCheck/
 │   ├── stickers.js         # sticker catalog (PNG map + inline SVG fallback)
 │   └── assets/             # stickers/*.png (die-cut art) + icon.svg
 ├── docs/
+│   ├── index.html           # GitHub Pages judging page (Doomsnight Tier 3 PS 04)
 │   └── REFERENCE_AUDIT.md
 ├── scripts/
 │   ├── run_backend.sh      # canonical local backend launcher
@@ -310,6 +351,57 @@ doomCheck/
 ├── LICENSE                 # MIT
 └── README.md
 ```
+
+## Reproducibility and 8-minute demo
+
+Everything below runs from a fresh clone. No step needs a cloud GPU: the Docker image bakes every model in at a pinned revision and runs fully offline.
+
+**(a) One-command offline Docker backend**
+
+```bash
+./run.sh        # macOS/Linux
+# or: powershell -ExecutionPolicy Bypass -File .\run.ps1   (Windows)
+# or: docker compose up --build -d
+curl http://127.0.0.1:8000/health   # expect deepfake_status ACTIVE_LOCAL
+```
+
+**(b) Local dev backend (no Docker)**
+
+```bash
+cd backend && python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt requirements-ml.txt
+cp .env.example .env   # then set LLM_API_KEY / LLM_BASE_URL / LLM_MODEL for fact-checking
+cd .. && ./scripts/run_backend.sh
+```
+
+**(c) Extension load**
+
+- Chrome/Brave/Edge: `chrome://extensions` → Developer mode → **Load unpacked** → select the repo's `extension` folder. Pin DoomFilter to the toolbar.
+- Firefox: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → select `extension/manifest.json`.
+
+**(d) Automated tests + evaluation ablation**
+
+```bash
+./scripts/package_extension.sh dev >/dev/null 2>&1 || true   # optional; only for the lint below
+python backend/scripts/evaluate_benchmark.py   # deterministic offline ablation table, <2s, exit 0
+ruff check backend/
+python -m pytest backend/tests -q              # full offline suite (also passes transformers-blocked)
+node --check extension/*.js
+node backend/tests/hint_waterfall_harness.js
+node backend/tests/popup_stream_harness.js
+docker compose config --quiet
+```
+
+**8-minute live demo flow** (matches the Saturday presentation format: 8-minute demo + 2-minute Q&A):
+
+| Time | On screen |
+| --- | --- |
+| 0:00-1:00 | The problem: a real TV anchor flagged 99% fake by a naive detector — compression and tickers fool single models |
+| 1:00-2:30 | Architecture: dual-track fusion that never dilutes, provenance scanner, browser-first fact-check engine (flow chart above) |
+| 2:30-4:00 | Live deepfake scan of a known face-swap (`EmXDVPaS-PQ`) → **94.1% DEEPFAKE_DETECTED** with per-module trace |
+| 4:00-5:30 | Same scanner on a real broadcast clip → **13.1-38.9% AUTHENTIC**; single-model spike explained by the trace |
+| 5:30-7:00 | Fact-check scan: browser captions in <500ms, claims verified against live sources, checkpoints arm on the timeline |
+| 7:00-8:00 | The ablation table (100% vs 40% accuracy, 0% vs 80% FPR), Docker one-command reproducibility, test suite green |
 
 ## Tests, lint, and releasing
 
