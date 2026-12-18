@@ -1285,6 +1285,86 @@ def _local_vit_probabilities(crops_bgr: Sequence[Any]) -> list[float | None] | N
     return None
 
 
+def _v2_model_id() -> str:
+    raw = os.getenv("DEEPFAKE_V2_MODEL", "").strip()
+    return raw if raw and "/" in raw else DEFAULT_VIT_FALLBACK_MODEL
+
+
+def _v2_enabled() -> bool:
+    raw = os.getenv("DEEPFAKE_V2_MODEL", "").strip().lower()
+    return raw not in {"off", "false", "none", "0"}
+
+
+def _v2_face_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
+    """prithivMLmods Deep-Fake-Detector-v2 as an independent face-swap voter.
+
+    Calibration note (live probe + benchmark history in the module header):
+    this model's raw "Deepfake" probability is inverted on face crops
+    (true fakes score Realism ~0.9, true reals score Deepfake ~0.8 on
+    Hemg). We therefore return the corrected probability ``1 - p`` so the
+    voter agrees in direction with Wvolf/FF++ before median fusion.
+    Local pipeline only (shared _VIT_PIPELINES cache); fail-soft to Nones.
+    """
+    if not crops_bgr or not _v2_enabled():
+        return [None] * len(crops_bgr) if crops_bgr else []
+    try:
+        from PIL import Image
+        from transformers import pipeline as hf_pipeline
+    except Exception:
+        return [None] * len(crops_bgr)
+    try:
+        import cv2
+    except Exception:
+        return [None] * len(crops_bgr)
+    model_id = _v2_model_id()
+    images = []
+    for crop in crops_bgr:
+        if crop is None or getattr(crop, "size", 0) == 0:
+            images.append(None)
+        else:
+            images.append(Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
+    valid = [img for img in images if img is not None]
+    if not valid:
+        return [None] * len(crops_bgr)
+    with _VIT_LOCK:
+        if _model_in_failure_cooldown(_VIT_FAILED_MODELS, model_id):
+            return [None] * len(crops_bgr)
+        classifier = _VIT_PIPELINES.get(model_id)
+        if classifier is None:
+            try:
+                classifier = hf_pipeline(
+                    "image-classification", model=model_id,
+                    revision=model_revision(model_id), device=-1,
+                )
+                _VIT_PIPELINES[model_id] = classifier
+            except Exception as exc:
+                logger.warning("Could not load v2 face-swap model %s: %s", model_id, exc)
+                _mark_model_failed(_VIT_FAILED_MODELS, model_id)
+                return [None] * len(crops_bgr)
+        try:
+            raw = classifier(valid)
+        except Exception as exc:
+            logger.warning("v2 face-swap inference failed: %s", exc)
+            _mark_model_failed(_VIT_FAILED_MODELS, model_id)
+            return [None] * len(crops_bgr)
+    raw = _relabel_outputs_from_id2label(raw, _classifier_id2label(classifier))
+    if isinstance(raw, dict):
+        raw = [raw]
+    corrected_by_valid_index = {}
+    for position, item in enumerate(raw if isinstance(raw, list) else []):
+        prob = _fake_prob_from_label_scores(item)
+        corrected_by_valid_index[position] = _clamp01(1.0 - float(prob)) if prob is not None else None
+    results: list[float | None] = []
+    valid_position = 0
+    for image in images:
+        if image is None:
+            results.append(None)
+        else:
+            results.append(corrected_by_valid_index.get(valid_position))
+            valid_position += 1
+    return results
+
+
 def _vit_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
     """Mean per-crop fake probabilities; None entries when a signal is absent."""
     if not crops_bgr:
@@ -1644,6 +1724,10 @@ def fuse_dual_track_scores(
     audio_clone: float | None = None,
     lip_mismatch: bool = False,
     is_verified: bool = False,
+    v2_prob: float | None = None,
+    faces_detected: int = 0,
+    frames_analyzed: int = 0,
+    sharp_ffpp: int = 0,
 ) -> dict[str, Any]:
     """Dual-track fusion: Face-Swap and AI-Generation tracks never dilute.
 
@@ -1671,24 +1755,63 @@ def fuse_dual_track_scores(
     clone = _num(audio_clone)
     hits = int(raiw_hits or 0)
 
-    # Track 1 — Face-Swap (Wvolf + FF++)
+    # Track 1 — Face-Swap (median of Wvolf / FF++ / Deep-Fake-Detector-v2).
+    # The median stops one over-sensitive model (Wvolf=1.00 on compressed
+    # broadcast footage) from dragging a borderline FF++ up to a conviction.
+    v2 = _num(v2_prob)
+    voters = [v for v in (wvolf, ffpp, v2) if v is not None]
+    ai_all_low = all(v is None or v < 0.15 for v in (siglip, raiw, fft))
+    coverage_ok = not (frames_analyzed >= 3 and faces_detected < 3)
+    ffpp_coverage_gap = (
+        ffpp is not None and ffpp >= 0.82 and frames_analyzed >= 3 and sharp_ffpp < 3
+    )
     face_swap_track: float | None = None
     disagreement = False
     single_face_swap = False
     fs_corroborated = False
     fs_corroborated_verified = False
-    if wvolf is not None and ffpp is not None:
-        fs_corroborated = wvolf >= 0.72 and ffpp >= 0.65
-        fs_corroborated_verified = wvolf >= 0.80 and ffpp >= 0.72
-        if max(wvolf, ffpp) >= 0.75 and min(wvolf, ffpp) < 0.35:
+    if len(voters) >= 2:
+        fs_median = _median_or_none(voters)
+        high_voters = sum(1 for v in voters if v >= 0.80)
+        if max(voters) >= 0.75 and min(voters) < 0.35:
             # Strong contradiction (e.g. isolated Wvolf spike on a real
-            # anchor): trust the calmer FF++ and cap below suspicious.
-            face_swap_track = min(0.45, 0.35 * wvolf + 0.65 * ffpp)
+            # anchor while another voter says real): cap below suspicious.
+            face_swap_track = min(0.45, fs_median if fs_median is not None else 0.45)
             disagreement = True
         else:
-            face_swap_track = 0.5 * wvolf + 0.5 * ffpp
-    elif wvolf is not None or ffpp is not None:
-        face_swap_track = wvolf if wvolf is not None else ffpp
+            face_swap_track = fs_median
+        if ai_all_low:
+            # Broadcast false-positive guard: when every AI-gen signal is
+            # ~0, face-swap conviction needs a high median, a high FF++,
+            # >=2 voters >=0.80, and >=3 clear face frames.
+            fs_corroborated = (
+                fs_median is not None
+                and fs_median >= 0.85
+                and ffpp is not None
+                and ffpp >= 0.82
+                and high_voters >= 2
+                and coverage_ok
+                and not ffpp_coverage_gap
+            )
+        else:
+            fs_corroborated = (
+                sum(1 for v in voters if v >= 0.72) >= 2
+                and fs_median is not None
+                and fs_median >= 0.72
+                and coverage_ok
+                and not ffpp_coverage_gap
+            )
+        fs_corroborated_verified = (
+            fs_median is not None
+            and fs_median >= 0.88
+            and ffpp is not None
+            and ffpp >= 0.86
+            and (v2 is None or v2 >= 0.75)
+            and coverage_ok
+            and not ffpp_coverage_gap
+        )
+    elif voters:
+        face_swap_track = voters[0]
         single_face_swap = True
 
     # Track 2 — AI-Generation (SigLIP2 + RAIW + generative provenance)
@@ -1760,6 +1883,11 @@ def fuse_dual_track_scores(
                 tags.append("SINGLE MODEL SIGNAL")
         else:
             verdict = "AUTHENTIC"
+    if verdict == "DEEPFAKE_DETECTED" and frames_analyzed >= 3 and faces_detected < 3:
+        # Too few clear front-facing frames (profile/mic/glasses) — never
+        # convict on a multi-frame scan with <3 detected faces.
+        verdict = "SUSPICIOUS_MANIPULATION"
+        tags.append(f"LOW FACE COVERAGE ({faces_detected}/{frames_analyzed})")
     if verdict == "DEEPFAKE_DETECTED" and ai_corroborated and not fs_corroborated:
         plain_verdict = "AI-GENERATED CONTENT"
     return {
@@ -1889,7 +2017,13 @@ def _ffpp_fake_probabilities(crops_bgr: Sequence[Any]) -> list[float | None]:
         rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB) if getattr(crop, "ndim", 2) == 3 else cv2.cvtColor(crop, cv2.COLOR_GRAY2RGB)
         if rgb.shape[0] != _FFPP_INPUT_SIZE or rgb.shape[1] != _FFPP_INPUT_SIZE:
             rgb = cv2.resize(rgb, (_FFPP_INPUT_SIZE, _FFPP_INPUT_SIZE))
-        arr = np.ascontiguousarray(rgb, dtype=np.float32) / 255.0
+        # NOTE: raw 0-255 float32, deliberately NO /255 scaling and NO
+        # ImageNet normalization. Live probe on Hemg/deepfake-and-real-images
+        # (12 fake + 12 real, 0=Fake/1=Real): /255 saturates every input to
+        # ~1.0 (AUC 0.497, useless), ImageNet norm inverts (AUC 0.396),
+        # raw 0-255 separates best (AUC 0.667, reals all 0.0). This
+        # checkpoint was evidently trained on unscaled inputs.
+        arr = np.ascontiguousarray(rgb, dtype=np.float32)
         tensors.append(np.transpose(arr, (2, 0, 1)))
     try:
         batch = torch.from_numpy(np.stack(tensors))
@@ -2396,6 +2530,35 @@ def analyze_video_frames_base64(
         _ffpp_med_early, _ffpp_started, _ffpp_detail,
     )
     _emit("ffpp", "error" if _ffpp_error else ("done" if _ffpp_med_early is not None else "warn"), f"FF++ EfficientNet (Face-Swap): {int(_ffpp_med_early * 100) if _ffpp_med_early is not None else 'n/a'}% \u00b7 {len(sharp_indexes)}/{len(face_entries)} sharp ({int((time.monotonic() - _ffpp_started) * 1000)}ms)" + (f" \u2014 error: {_ffpp_error}" if _ffpp_error else ""))
+    # Deep-Fake-Detector-v2 tiebreaker voter: runs when a face-swap model
+    # scores high (the median-of-voters then decides, not Wvolf alone).
+    _v2_started = time.monotonic()
+    _v2_error: str | None = None
+    median_v2: float | None = None
+    _need_v2 = (
+        (_wvolf_med_early is not None and _wvolf_med_early >= 0.70)
+        or (_ffpp_med_early is not None and _ffpp_med_early >= 0.70)
+    )
+    if _need_v2 and _v2_enabled():
+        try:
+            _v2_probs = _v2_face_fake_probabilities(crops)
+        except Exception as exc:
+            _v2_error = str(exc)
+            _v2_probs = [None] * len(crops)
+        median_v2 = _median_or_none([float(v) for v in _v2_probs if v is not None])
+        _trace(
+            "Deep-Fake-Detector-v2",
+            "error" if _v2_error else ("ran" if median_v2 is not None else "skipped"),
+            median_v2, _v2_started,
+            _v2_error or ("corrected (1-p) median; raw score inverted on benchmark" if median_v2 is not None else "returned no scores"),
+        )
+        _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)" + (f" \u2014 error: {_v2_error}" if _v2_error else ""))
+    else:
+        _trace(
+            "Deep-Fake-Detector-v2", "skipped", None, _v2_started,
+            "disabled via DEEPFAKE_V2_MODEL" if not _v2_enabled()
+            else "not run (face-swap scores below 0.70 tiebreaker threshold)",
+        )
     fused_scores: list[float] = []
     face_timestamps: list[float] = []
     wvolf_values: list[float] = []
@@ -2469,6 +2632,10 @@ def analyze_video_frames_base64(
         median_fft,
         generative_provenance=bool(provenance and provenance.get("generative_found")),
         is_verified=_is_verified_account(page_metadata),
+        v2_prob=median_v2,
+        faces_detected=len(face_entries),
+        frames_analyzed=len(decoded_frames),
+        sharp_ffpp=len(sharp_indexes),
     )
     median_score = float(dual["score"])
     verdict = str(dual["verdict"])
@@ -2494,6 +2661,8 @@ def analyze_video_frames_base64(
         models_used.append(get_vit_models()[0])
     if ffpp_values:
         models_used.append(FFPP_MODEL_ID)
+    if median_v2 is not None:
+        models_used.append(_v2_model_id())
     if any(item is not None for item in raiw_results):
         models_used.append(RAIW_SOURCE_MODEL_ID)
     if ai_values:
@@ -3887,6 +4056,24 @@ def _analyze_windows(
                     ffpp_mean = sum(ffpp_values) / len(ffpp_values)
             _trace("FF++ EfficientNet", "error" if _ffpp_error else ("ran" if ffpp_mean is not None else "skipped"), ffpp_mean, _ffpp_started, _ffpp_error or f"{len(sharp_crops)}/{len(all_crops)} sharp (>=64px, Laplacian>=18)")
             _emit("ffpp", "error" if _ffpp_error else ("done" if ffpp_mean is not None else "warn"), f"FF++ EfficientNet (Face-Swap): {int(ffpp_mean * 100) if ffpp_mean is not None else 'n/a'}% \u00b7 {len(sharp_crops)}/{len(all_crops)} sharp")
+            _v2_started = time.monotonic()
+            _v2_error: str | None = None
+            median_v2: float | None = None
+            _need_v2 = (
+                (visual_mean is not None and visual_mean >= 0.70)
+                or (ffpp_mean is not None and ffpp_mean >= 0.70)
+            )
+            if _need_v2 and _v2_enabled():
+                try:
+                    _v2_probs = _v2_face_fake_probabilities(all_crops)
+                except Exception as exc:
+                    _v2_error = str(exc)
+                    _v2_probs = [None] * len(all_crops)
+                median_v2 = _median_or_none([float(v) for v in _v2_probs if v is not None])
+                _trace("Deep-Fake-Detector-v2", "error" if _v2_error else ("ran" if median_v2 is not None else "skipped"), median_v2, _v2_started, _v2_error or ("corrected (1-p) median" if median_v2 is not None else "returned no scores"))
+                _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)")
+            else:
+                _trace("Deep-Fake-Detector-v2", "skipped", None, _v2_started, "disabled via DEEPFAKE_V2_MODEL" if not _v2_enabled() else "not run (face-swap scores below 0.70 tiebreaker threshold)")
             family_values = [v for v in (visual_mean, ffpp_mean) if v is not None]
             visual_family = (sum(family_values) / len(family_values)) if family_values else None
             # SigLIP2 fused per crop exactly as on the browser-frame path
@@ -3988,6 +4175,10 @@ def _analyze_windows(
                 median_fft if median_fft is not None else fft_mean,
                 lip_mismatch=(lip_status == "LIP_SYNC_MISMATCH"),
                 is_verified=verified_account,
+                v2_prob=median_v2,
+                faces_detected=len(all_crops),
+                frames_analyzed=len(all_frames),
+                sharp_ffpp=len(sharp_indexes),
             )
             _dual_inputs = [visual_mean, ffpp_mean, siglip_fake_med, raiw_med]
             _core_ran_b = sum(
@@ -4051,6 +4242,11 @@ def _analyze_windows(
                 result["raiw_score"] = round(_clamp01(float(raiw_med)), 4)
                 result["raiw_hits"] = int(raiw_hits)
                 result["ai_generated_score"] = round(_clamp01(float(raiw_med)), 4)
+            if median_v2 is not None:
+                _used_v2 = list(result.get("models_used") or [])
+                if _v2_model_id() not in _used_v2:
+                    _used_v2.append(_v2_model_id())
+                result["models_used"] = _used_v2
             if siglip_ai_med is not None:
                 _current_ai = result.get("ai_generated_score")
                 result["ai_generated_score"] = round(

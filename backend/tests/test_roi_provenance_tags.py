@@ -16,10 +16,11 @@ def _jpeg_b64(cv2, np, value: int = 128, size: int = 200) -> str:
     return base64.b64encode(encoded.tobytes()).decode("ascii")
 
 
-def _patch_signals(monkeypatch, svc, *, vit, siglip, fft=0.0):
+def _patch_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, v2=None):
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50))
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_raiw_classify_frames", lambda frames: [None] * len(frames))
+    monkeypatch.setattr(svc, "_v2_face_fake_probabilities", lambda crops: list(v2) if v2 is not None else [None] * len(crops))
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: list(vit))
     monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", lambda crops: list(siglip))
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: fft)
@@ -543,6 +544,7 @@ def test_dual_track_obama_path_a_integration(monkeypatch):
     _patch_signals(
         monkeypatch, svc, vit=[0.999] * 3,
         siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 3, fft=0.0,
+        v2=[0.90] * 3,
     )
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 150, 150))
     monkeypatch.setattr(svc, "_is_sharp_crop", lambda crop: True)
@@ -561,7 +563,9 @@ def test_dual_track_obama_path_a_integration(monkeypatch):
     assert result["plain_verdict"] == "FAKE \u2014 DEEPFAKE DETECTED"
     assert "FACE SWAP" in result["forensic_tags"]
     trace_models = {entry["model"] for entry in result["model_trace"]}
-    assert {"Wvolf ViT", "FF++ EfficientNet", "SigLIP2", "RAIW", "OpenCV FFT"} <= trace_models
+    assert {"Wvolf ViT", "FF++ EfficientNet", "SigLIP2", "RAIW", "OpenCV FFT", "Deep-Fake-Detector-v2"} <= trace_models
+    v2_entry = next(e for e in result["model_trace"] if e["model"] == "Deep-Fake-Detector-v2")
+    assert v2_entry["status"] == "ran" and v2_entry["score"] == pytest.approx(0.90)
     assert result["face_detector_used"]
 
 
@@ -650,6 +654,85 @@ def test_deepfake_stream_ndjson_steps_then_result(monkeypatch):
     analysis = payload["deepfake_analysis"]
     assert analysis["model_trace"]
     assert payload["url"] == "https://x.com/home"
+
+
+def test_jaishankar_real_clip_telemetry_not_deepfake_unit():
+    import deepfake_service as svc
+
+    # Exact 1:28 PM live telemetry: 2/5 faces, Wvolf 1.00, FF++ 0.76 (2 sharp),
+    # SigLIP2 0, RAIW 0.02, FFT 0, verified channel. MUST NOT convict.
+    dual = svc.fuse_dual_track_scores(
+        1.0, 0.76, 0.0, 0.02, 0, 0.0,
+        is_verified=True, v2_prob=0.15,
+        faces_detected=2, frames_analyzed=5, sharp_ffpp=2,
+    )
+    assert dual["verdict"] != "DEEPFAKE_DETECTED"
+    assert dual["verdict"] in {"AUTHENTIC", "SUSPICIOUS_MANIPULATION"}
+
+
+def test_jaishankar_real_clip_telemetry_not_deepfake_path_a(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[1.0, 1.0],
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 2, fft=0.0,
+        v2=[0.15, 0.15],
+    )
+    calls = {"n": 0}
+
+    def detect_two_of_five(frame):
+        calls["n"] += 1
+        return (10, 10, 150, 150) if calls["n"] <= 2 else None
+
+    monkeypatch.setattr(svc, "_detect_face_box", detect_two_of_five)
+    monkeypatch.setattr(svc, "_is_sharp_crop", lambda crop: True)
+    monkeypatch.setattr(svc, "_ffpp_fake_probabilities", lambda crops: [0.76] * len(crops))
+    monkeypatch.setattr(
+        svc, "_raiw_classify_frames",
+        lambda frames: [{"label": "real", "synthetic_detected": False, "synthetic_probability": 0.02}] * len(frames),
+    )
+    frames = [_jpeg_b64(cv2, np)] * 5
+    result = svc.analyze_video_frames_base64(
+        frames, [0.0, 1.0, 2.0, 3.0, 4.0], "canvas",
+        page_metadata={"is_verified_account": True, "platform": "youtube"},
+    )
+    assert result["verdict"] != "DEEPFAKE_DETECTED"
+    assert result["plain_verdict"] != "FAKE \u2014 DEEPFAKE DETECTED"
+
+
+def test_obama_deepfake_telemetry_convicts_unit():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.999, 0.941, 0.0, 0.026, 0, 0.0,
+        is_verified=True, v2_prob=0.90,
+        faces_detected=6, frames_analyzed=6, sharp_ffpp=6,
+    )
+    assert dual["score"] >= 0.94
+    assert dual["verdict"] == "DEEPFAKE_DETECTED"
+
+
+def test_v2_tiebreaker_blocks_isolated_wvolf_spike():
+    import deepfake_service as svc
+
+    # Wvolf alone screams fake; the v2 voter (corrected) says real. The
+    # median-of-voters + disagreement cap must not convict.
+    dual = svc.fuse_dual_track_scores(1.0, None, 0.0, 0.02, 0, 0.0, v2_prob=0.10)
+    assert dual["verdict"] == "AUTHENTIC"
+    assert "MODEL DISAGREEMENT" in dual["tags"]
+
+
+def test_low_face_coverage_caps_deepfake_verdict():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.99, 0.95, 0.92, 0.88, 3, 0.0,
+        v2_prob=0.95, faces_detected=2, frames_analyzed=6, sharp_ffpp=2,
+    )
+    assert dual["verdict"] == "SUSPICIOUS_MANIPULATION"
+    assert "LOW FACE COVERAGE (2/6)" in dual["tags"]
 
 
 def test_ip_block_short_circuits_caption_retries(monkeypatch):

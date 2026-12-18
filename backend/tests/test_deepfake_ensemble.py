@@ -26,10 +26,11 @@ def _raiw_none(frames):
     return [None] * len(frames)
 
 
-def _patch_frame_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, face=True):
+def _patch_frame_signals(monkeypatch, svc, *, vit, siglip, fft=0.0, face=True, v2=None):
     monkeypatch.setattr(svc, "_detect_face_box", lambda frame: (10, 10, 50, 50) if face else None)
     monkeypatch.setattr(svc, "_new_frame_tracker", lambda: None)
     monkeypatch.setattr(svc, "_raiw_classify_frames", _raiw_none)
+    monkeypatch.setattr(svc, "_v2_face_fake_probabilities", lambda crops: list(v2) if v2 is not None else [None] * len(crops))
     monkeypatch.setattr(svc, "_vit_fake_probabilities", lambda crops: list(vit))
     monkeypatch.setattr(svc, "_secondary_siglip2_probabilities", lambda crops: list(siglip))
     monkeypatch.setattr(svc, "compute_fft_artifact_score", lambda gray: fft)
