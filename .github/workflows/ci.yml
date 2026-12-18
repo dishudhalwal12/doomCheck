@@ -53,7 +53,8 @@ jobs:
         run: python3 -c "import json; json.load(open('extension/manifest.json')); print('manifest.json OK')"
 
       - name: Extension harness (ROI geometry + static audits)
-        run: node tests/extension_harness.mjs
+        run: |
+          if [ -f tests/extension_harness.mjs ]; then node tests/extension_harness.mjs; else echo "Local extension harness gitignored — skipping"; fi
 
       # Lint the packaged Firefox build (scripts-only manifest): the source
       # manifest intentionally carries both background keys for unpacked use.

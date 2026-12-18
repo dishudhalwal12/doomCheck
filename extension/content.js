@@ -376,6 +376,68 @@
   // zero-code-change art swap.
   // -------------------------------------------------------------------------
 
+  // Strict per-verdict custom routing (sticker key -> custom PNG):
+  // VERIFIED/AUTHENTIC -> verified_custom.png, FALSE/DEEPFAKE_DETECTED
+  // -> no_cap_custom.png, MISLEADING/SUSPICIOUS -> misleading_custom.png,
+  // OUT_OF_CONTEXT -> doom_real.png. Missing custom files fall back to
+  // the bundled per-verdict PNG, then to the inline SVG sticker.
+  function stickerStateForVerdict(verdict) {
+    var v = String(verdict || "").toUpperCase();
+    return v === "VERIFIED" || v === "AUTHENTIC" ? "VERIFIED" : "NOT_VERIFIED";
+  }
+
+  function stickerKeyForVerdict(verdict) {
+    var v = String(verdict || "").toUpperCase();
+    if (v === "VERIFIED" || v === "AUTHENTIC") return "VERIFIED_SHIELD";
+    if (v === "FALSE" || v === "DEEPFAKE_DETECTED" || v === "VOICE_CLONE_DETECTED" || v === "AI_GENERATED") return "HULK_NO_CAP";
+    if (v === "OUT_OF_CONTEXT") return "DOOM_CONTEXT";
+    return "TONY_DONT_LIE";
+  }
+
+  function buildConditionalStickerNode(state, fallbackStickerKey) {
+    var catalog = root.DoomFilterStickers;
+    var customFile = null;
+    try {
+      if (catalog && catalog.customFiles && catalog.customFiles[fallbackStickerKey]) {
+        customFile = catalog.customFiles[fallbackStickerKey];
+      } else if (catalog && catalog.conditionalFiles) {
+        customFile = catalog.conditionalFiles[state] || null;
+      }
+    } catch (error) {
+      customFile = null;
+    }
+    var runtime = ext && ext.runtime;
+    if (customFile && runtime && typeof runtime.getURL === "function") {
+      var img = document.createElement("img");
+      img.className = "doomfilter-sticker doomfilter-sticker-png";
+      img.alt = state === "VERIFIED" ? "VERIFIED" : "NOT VERIFIED";
+      img.src = runtime.getURL("assets/stickers/" + customFile);
+      var fallbackTried = false;
+      img.addEventListener("error", function () {
+        if (!fallbackTried) {
+          fallbackTried = true;
+          try {
+            var fallbackFile = catalog && typeof catalog.fileFor === "function"
+              ? catalog.fileFor(fallbackStickerKey)
+              : null;
+            if (fallbackFile) {
+              img.src = runtime.getURL("assets/stickers/" + fallbackFile);
+              return;
+            }
+          } catch (error) {
+            /* fall through to the SVG sticker */
+          }
+        }
+        var fallbackNode = buildStickerSvgNode(fallbackStickerKey);
+        if (img.parentNode) {
+          img.parentNode.replaceChild(fallbackNode, img);
+        }
+      });
+      return img;
+    }
+    return buildStickerNode(fallbackStickerKey);
+  }
+
   function buildStickerNode(stickerKey) {
     var catalog = root.DoomFilterStickers;
     var pngFile = null;
@@ -1110,10 +1172,17 @@
     badgeImg.className = "doomfilter-scan-sticker-img";
     badgeImg.alt = "";
     try {
-      badgeImg.src = ext.runtime.getURL("assets/icon.svg");
+      badgeImg.src = ext.runtime.getURL("assets/stickers/doom_real.png");
     } catch (error) {
-      badgeImg.src = "assets/icon.svg";
+      badgeImg.src = "assets/stickers/doom_real.png";
     }
+    badgeImg.addEventListener("error", function () {
+      try {
+        badgeImg.src = ext.runtime.getURL("assets/icon.svg");
+      } catch (error) {
+        badgeImg.src = "assets/icon.svg";
+      }
+    });
     pill.appendChild(badgeImg);
     var tip = document.createElement("span");
     tip.className = "doomfilter-scan-pill-tip";
@@ -1310,7 +1379,7 @@
 
     // Pop-out die-cut PNG sticker overlapping the card's top-left corner.
     var stickerWrap = createEl("div", "doomfilter-sticker-wrap");
-    stickerWrap.appendChild(buildStickerNode(trigger.sticker));
+    stickerWrap.appendChild(buildConditionalStickerNode(stickerStateForVerdict(trigger.verdict), trigger.sticker));
     card.appendChild(stickerWrap);
 
     // Header strip: verdict pill + timestamp badge + dismiss.
@@ -1462,7 +1531,7 @@
   function playCheckpointReveal(host, trigger) {
     var wrap = document.createElement("div");
     wrap.className = "doomfilter-checkpoint-takeover";
-    var stickerNode = buildStickerNode(trigger.sticker);
+    var stickerNode = buildConditionalStickerNode(stickerStateForVerdict(trigger.verdict), trigger.sticker);
     stickerNode.classList.add("doomfilter-checkpoint-sticker");
     wrap.appendChild(stickerNode);
     var caption = String(trigger.badge_tag || VERDICT_LABELS[trigger.verdict] || trigger.verdict || "");
@@ -1512,7 +1581,7 @@
     state.checkpointRevealTimer = window.setTimeout(function () {
       var badge = document.createElement("div");
       badge.className = "doomfilter-checkpoint-badge";
-      badge.appendChild(buildStickerNode(trigger.sticker));
+      badge.appendChild(buildConditionalStickerNode(stickerStateForVerdict(trigger.verdict), trigger.sticker));
       badge.style.visibility = "hidden";
       host.appendChild(badge);
       var fromRect = stickerNode.getBoundingClientRect();
@@ -2559,7 +2628,10 @@
     tab.appendChild(img);
     var tip = document.createElement("span");
     tip.className = "doomfilter-edge-tip";
-    tip.textContent = "\u2318J DoomFilter";
+    var navPlatform = typeof navigator !== "undefined" && navigator ? String(navigator.platform || "") : "";
+    var navUserAgent = typeof navigator !== "undefined" && navigator ? String(navigator.userAgent || "") : "";
+    var isMacPlatform = /Mac|iPhone|iPad|iPod/.test(navPlatform + " " + navUserAgent);
+    tip.textContent = isMacPlatform ? "\u2318 J" : "Ctrl J";
     tab.appendChild(tip);
     tab.addEventListener("click", function (event) {
       event.preventDefault();
@@ -2610,6 +2682,7 @@
   }
 
   function handleNavigationSignal() {
+    stopOpenCvHud();
     checkArmedLocationStillValid();
     state.navigationTimers.forEach(function (timer) {
       clearTimeout(timer);
@@ -2738,6 +2811,26 @@
       deepfake_analysis: raw.deepfake_analysis && typeof raw.deepfake_analysis === "object" ? raw.deepfake_analysis : null,
       triggers: triggers
     };
+  }
+
+  // Rescan hygiene: wipe the previous timeline, markers, pending triggers
+  // and any active HUD card before a fresh scan arms new checkpoints.
+  function clearTimelineState() {
+    if (state.overlayTrigger) {
+      closeOverlay({ resume: false, stopSpeech: true });
+    } else {
+      stopSpeech();
+    }
+    stopOpenCvHud();
+    state.timeline = null;
+    state.triggers = [];
+    if (state.triggeredIds && typeof state.triggeredIds.clear === "function") {
+      state.triggeredIds.clear();
+    }
+    clearPendingTriggers();
+    state.seekOrigin = null;
+    state.armedLocationKey = null;
+    rebuildMarkers();
   }
 
   function armTimeline(raw) {
@@ -4269,6 +4362,10 @@
   }
 
   function showRoiResultCard(analysis, triggers) {
+    if (state.opencvHud && !state.opencvHud.error) {
+      state.opencvHud.pendingResultCard = { analysis: analysis, triggers: triggers };
+      return;
+    }
     if (state.roiResultCard) {
       state.roiResultCard.dispose();
     }
@@ -4285,6 +4382,12 @@
     host.setAttribute("data-doomfilter", "roi-result");
     var card = createEl("div", "doomfilter-roi-result-card");
     card.setAttribute("role", "status");
+    var resultSticker = buildConditionalStickerNode(
+      stickerStateForVerdict(verdict),
+      stickerKeyForVerdict(verdict)
+    );
+    resultSticker.classList.add("doomfilter-roi-result-sticker");
+    card.appendChild(resultSticker);
     var title = createEl("span", "doomfilter-roi-result-title", String((analysis && analysis.plain_verdict) || verdict.replace(/_/g, " ")));
     card.appendChild(title);
     var reasonText = String((analysis && (analysis.plain_reason || analysis.reason)) || "");
@@ -4346,6 +4449,17 @@
     closeBtn.textContent = "\u2715";
     closeBtn.setAttribute("aria-label", "Dismiss result");
     card.appendChild(closeBtn);
+    var hudToggleBtn = document.createElement("button");
+    hudToggleBtn.type = "button";
+    hudToggleBtn.className = "doomfilter-roi-result-hud-toggle";
+    hudToggleBtn.textContent = state.opencvHud ? "Stop Tracking" : "Show Tracking";
+    hudToggleBtn.setAttribute("aria-label", "Toggle OpenCV face tracking");
+    hudToggleBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var active = toggleOpenCvHud(analysis || {});
+      hudToggleBtn.textContent = active ? "Stop Tracking" : "Show Tracking";
+    });
+    card.appendChild(hudToggleBtn);
     host.appendChild(card);
     var disposed = false;
     var intervalId = 0;
@@ -4378,6 +4492,665 @@
     void triggers;
   }
 
+  // -----------------------------------------------------------------------
+  // DoomFilterOpenCvHud: REAL-TIME native OpenCV tracking overlay.
+  // Frames are JPEG-captured from the live <video> and streamed via the
+  // "doomfilter-opencv-track" port to background.js -> backend cv2 tracker.
+  // ZERO FALLBACK: the box only ever comes from INIT_OK/BOX payloads; any
+  // capture/init/frame failure renders an explicit crimson error banner.
+  // DOM/Canvas only — no innerHTML anywhere.
+  // -----------------------------------------------------------------------
+
+  var OPENCV_HUD_LERP_ALPHA = 0.28;
+  var OPENCV_HUD_SEND_INTERVAL_MS = 55;
+  var OPENCV_HUD_CROSS_ORIGIN_ERROR =
+    "OPENCV TRACKING UNAVAILABLE \u2014 CROSS-ORIGIN VIDEO BLOCKED LIVE FRAME ACCESS";
+  var OPENCV_HUD_MODEL_STEPS = {
+    wvolf: true, siglip: true, raiw_fft: true, ffpp: true, v2: true,
+    gend: true, provenance: true, factcheck: true, audio: true
+  };
+
+  function opencvHudReducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function captureVideoFrameB64(video) {
+    var scratchW = Math.min(480, video.videoWidth || 480);
+    var scratchH = Math.max(2, Math.round(scratchW * (video.videoHeight || 270) / (video.videoWidth || 480)));
+    var scratch = document.createElement("canvas");
+    scratch.width = scratchW;
+    scratch.height = scratchH;
+    var sctx = scratch.getContext("2d");
+    if (!sctx) {
+      throw new Error("OPENCV TRACKER ERROR: frame capture context unavailable");
+    }
+    sctx.drawImage(video, 0, 0, scratchW, scratchH);
+    // Throws SecurityError on cross-origin-tainted video: callers surface
+    // OPENCV_HUD_CROSS_ORIGIN_ERROR explicitly (never a fake box).
+    return scratch.toDataURL("image/jpeg", 0.72);
+  }
+
+  function openCvHudSetError(hud, message) {
+    hud.error = String(message || "OPENCV TRACKER ERROR");
+    hud.mode = "error";
+    hud.inFlight = false;
+  }
+
+  function startOpenCvHud(video, roiBox) {
+    if (state.opencvHud) {
+      stopOpenCvHud();
+    }
+    var targetVideo = video && video.isConnected ? video : null;
+    if (!targetVideo) {
+      try { targetVideo = pickCaptureVideo(); } catch (error) { targetVideo = null; }
+    }
+    if (!targetVideo) {
+      return null;
+    }
+    var host = document.createElement("div");
+    host.className = "doomfilter-overlay-host doomfilter-opencv-host";
+    host.setAttribute("data-doomfilter", "opencv-hud");
+    host.setAttribute("aria-hidden", "true");
+    var canvas = document.createElement("canvas");
+    canvas.className = "doomfilter-opencv-canvas";
+    canvas.setAttribute("aria-hidden", "true");
+    host.appendChild(canvas);
+    document.body.appendChild(host);
+    var roiNorm = null;
+    if (roiBox && typeof roiBox === "object") {
+      var rx = Number(roiBox.x), ry = Number(roiBox.y), rw = Number(roiBox.w), rh = Number(roiBox.h);
+      if (Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rw) && Number.isFinite(rh) && rw > 0.01 && rh > 0.01) {
+        roiNorm = { x: rx, y: ry, w: rw, h: rh };
+      }
+    }
+    var hud = {
+      host: host,
+      canvas: canvas,
+      ctx: canvas.getContext ? canvas.getContext("2d") : null,
+      video: targetVideo,
+      box: null,
+      targetBox: null,
+      hasTarget: false,
+      lost: false,
+      sessionId: null,
+      trackerName: "",
+      targetType: "",
+      latencyMs: null,
+      port: null,
+      inFlight: false,
+      lastSendAt: 0,
+      boxTimes: [],
+      scores: {},
+      mode: "starting",
+      error: null,
+      verdict: "",
+      danger: false,
+      result: null,
+      visible: true,
+      tearingDown: false,
+      rafId: 0,
+      locationKey: currentLocationKey(),
+      reducedMotion: opencvHudReducedMotion(),
+      startedAt: Date.now()
+    };
+    hud.pendingResultCard = null;
+    var stripEl = document.createElement("div");
+    stripEl.className = "doomfilter-opencv-strip";
+    stripEl.setAttribute("role", "status");
+    function makeStripSpan(cls) {
+      var spanEl = document.createElement("span");
+      spanEl.className = cls;
+      return spanEl;
+    }
+    var stripStatus = makeStripSpan("doomfilter-opencv-strip-status");
+    stripStatus.textContent = "SCANNING";
+    var stripCore = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripSwap = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripAi = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripFps = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripLatency = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripDividers = [];
+    [stripStatus, stripCore, stripSwap, stripAi, stripFps, stripLatency].forEach(function (part, idx, arr) {
+      stripEl.appendChild(part);
+      if (idx < arr.length - 1) {
+        var divider = makeStripSpan("doomfilter-opencv-strip-divider");
+        divider.setAttribute("aria-hidden", "true");
+        stripDividers.push(divider);
+        stripEl.appendChild(divider);
+      }
+    });
+    var stripClose = document.createElement("button");
+    stripClose.type = "button";
+    stripClose.className = "doomfilter-opencv-strip-close";
+    stripClose.textContent = "\u00d7";
+    stripClose.setAttribute("aria-label", "Stop tracking");
+    stripClose.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var pending = hud.pendingResultCard || null;
+      stopOpenCvHud();
+      if (pending) {
+        showRoiResultCard(pending.analysis, pending.triggers);
+      }
+    });
+    stripEl.appendChild(stripClose);
+    hud.stripEl = stripEl;
+    hud.stripEls = {
+      status: stripStatus,
+      core: stripCore,
+      swap: stripSwap,
+      ai: stripAi,
+      fps: stripFps,
+      latency: stripLatency,
+      dividers: stripDividers,
+      close: stripClose
+    };
+    host.appendChild(stripEl);
+    state.opencvHud = hud;
+    var firstFrame = null;
+    try {
+      firstFrame = captureVideoFrameB64(targetVideo);
+    } catch (error) {
+      openCvHudSetError(hud, OPENCV_HUD_CROSS_ORIGIN_ERROR);
+      openCvHudTick();
+      return hud;
+    }
+    try {
+      hud.port = ext.runtime.connect({ name: "doomfilter-opencv-track" });
+    } catch (error) {
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String((error && error.message) || error));
+      openCvHudTick();
+      return hud;
+    }
+    if (hud.port && hud.port.onMessage && typeof hud.port.onMessage.addListener === "function") {
+      hud.port.onMessage.addListener(function (message) {
+        openCvHudPortMessage(hud, message);
+      });
+    }
+    if (hud.port && hud.port.onDisconnect && typeof hud.port.onDisconnect.addListener === "function") {
+      hud.port.onDisconnect.addListener(function () {
+        if (state.opencvHud === hud && !hud.tearingDown && !hud.error) {
+          openCvHudSetError(hud, "OPENCV TRACKER ERROR: tracking port disconnected");
+          hud.inFlight = false;
+        }
+      });
+    }
+    try {
+      hud.port.postMessage({ type: "INIT", frame_b64: firstFrame, crop_box: roiNorm });
+      hud.mode = "acquiring";
+    } catch (error) {
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String((error && error.message) || error));
+    }
+    openCvHudTick();
+    return hud;
+  }
+
+  function stopOpenCvHud() {
+    var hud = state.opencvHud;
+    if (!hud) {
+      return;
+    }
+    state.opencvHud = null;
+    hud.tearingDown = true;
+    if (hud.port) {
+      try {
+        if (hud.sessionId) {
+          hud.port.postMessage({ type: "CLOSE", session_id: hud.sessionId });
+        }
+        if (typeof hud.port.disconnect === "function") {
+          hud.port.disconnect();
+        }
+      } catch (error) { /* port already gone; background reaps on disconnect */ }
+      hud.port = null;
+    }
+    if (hud.rafId) {
+      try { cancelAnimationFrame(hud.rafId); } catch (error) { /* ignore */ }
+      hud.rafId = 0;
+    }
+    if (hud.host) {
+      releaseHostPopover(hud.host);
+      try { hud.host.remove(); } catch (error) { /* ignore */ }
+    }
+  }
+
+  function openCvHudPortMessage(hud, message) {
+    if (state.opencvHud !== hud || !message || typeof message !== "object") {
+      return;
+    }
+    if (message.type === "INIT_OK") {
+      hud.sessionId = message.session_id || hud.sessionId;
+      hud.trackerName = message.tracker_name ? String(message.tracker_name) : hud.trackerName;
+      hud.targetType = message.target_type ? String(message.target_type) : hud.targetType;
+      if (typeof message.latency_ms === "number") {
+        hud.latencyMs = message.latency_ms;
+      }
+      if (message.box && typeof message.box === "object") {
+        hud.targetBox = {
+          x: Number(message.box.x) || 0,
+          y: Number(message.box.y) || 0,
+          w: Number(message.box.w) || 0,
+          h: Number(message.box.h) || 0
+        };
+        hud.box = Object.assign({}, hud.targetBox);
+        hud.hasTarget = hud.targetBox.w > 0 && hud.targetBox.h > 0;
+        hud.lost = false;
+      }
+      if (hud.mode === "starting") {
+        hud.mode = "acquiring";
+      }
+      return;
+    }
+    if (message.type === "BOX") {
+      hud.inFlight = false;
+      if (message.tracker_name) {
+        hud.trackerName = String(message.tracker_name);
+      }
+      if (typeof message.latency_ms === "number") {
+        hud.latencyMs = message.latency_ms;
+      }
+      hud.boxTimes.push(Date.now());
+      hud.boxTimes = hud.boxTimes.filter(function (t) { return Date.now() - t < 1000; });
+      if (message.tracking && message.box && typeof message.box === "object") {
+        hud.targetBox = {
+          x: Number(message.box.x) || 0,
+          y: Number(message.box.y) || 0,
+          w: Number(message.box.w) || 0,
+          h: Number(message.box.h) || 0
+        };
+        if (!hud.box) {
+          hud.box = Object.assign({}, hud.targetBox);
+        }
+        hud.hasTarget = hud.targetBox.w > 0 && hud.targetBox.h > 0;
+        hud.lost = false;
+      } else if (message.lost || message.tracking === false) {
+        hud.lost = true;
+      }
+      return;
+    }
+    if (message.type === "ERROR") {
+      hud.inFlight = false;
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String(message.error || "unknown OpenCV error"));
+    }
+  }
+
+  function openCvHudUpdateStep(step) {
+    var hud = state.opencvHud;
+    if (!hud || !step || typeof step !== "object") {
+      return;
+    }
+    var stepId = String(step.step_id || "");
+    if (OPENCV_HUD_MODEL_STEPS[stepId] || step.model) {
+      hud.scores[stepId] = {
+        model: step.model ? String(step.model) : stepId,
+        score: typeof step.score === "number" ? step.score : null,
+        status: String(step.status || ""),
+        modelStatus: step.model_status ? String(step.model_status) : "",
+        latencyMs: typeof step.latency_ms === "number" ? step.latency_ms : null
+      };
+    }
+  }
+
+  function openCvHudUpdateFromSteps(steps) {
+    if (!state.opencvHud || !Array.isArray(steps)) {
+      return;
+    }
+    steps.forEach(openCvHudUpdateStep);
+  }
+
+  function openCvHudSetResult(analysis) {
+    var hud = state.opencvHud;
+    if (!hud) {
+      var video = state.video && state.video.isConnected ? state.video : null;
+      var firstBox = analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length
+        ? analysis.face_boxes[0]
+        : null;
+      hud = startOpenCvHud(video, firstBox ? { x: firstBox.x, y: firstBox.y, w: firstBox.w, h: firstBox.h } : null);
+      if (!hud) {
+        return;
+      }
+    }
+    var verdict = String((analysis && analysis.verdict) || "UNKNOWN").toUpperCase();
+    hud.verdict = verdict;
+    hud.result = analysis || null;
+    hud.danger = verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION" ||
+      verdict === "VOICE_CLONE_DETECTED" || verdict === "AI_GENERATED";
+    if (hud.mode !== "error") {
+      hud.mode = "locked";
+    }
+    var trace = analysis && Array.isArray(analysis.model_trace) ? analysis.model_trace : [];
+    trace.forEach(function (entry) {
+      if (!entry || !entry.model) return;
+      var name = String(entry.model);
+      var key = null;
+      if (/gend/i.test(name)) key = "gend";
+      else if (/wvolf/i.test(name)) key = "wvolf";
+      else if (/ff\+\+/i.test(name)) key = "ffpp";
+      else if (/siglip/i.test(name)) key = "siglip";
+      else if (/raiw/i.test(name)) key = "raiw_fft";
+      else if (/provenance/i.test(name)) key = "provenance";
+      else if (/fact-check/i.test(name)) key = "factcheck";
+      if (key && !hud.scores[key]) {
+        hud.scores[key] = {
+          model: name,
+          score: typeof entry.score === "number" ? entry.score : null,
+          status: "",
+          modelStatus: String(entry.status || ""),
+          latencyMs: typeof entry.latency_ms === "number" ? entry.latency_ms : null
+        };
+      }
+    });
+  }
+
+  function openCvHudSendFrame(hud) {
+    if (!hud.port || !hud.sessionId || hud.inFlight || hud.error) {
+      return;
+    }
+    hud.inFlight = true;
+    hud.lastSendAt = Date.now();
+    var frame = null;
+    try {
+      frame = captureVideoFrameB64(hud.video);
+    } catch (error) {
+      hud.inFlight = false;
+      openCvHudSetError(hud, OPENCV_HUD_CROSS_ORIGIN_ERROR);
+      return;
+    }
+    try {
+      hud.port.postMessage({ type: "FRAME", session_id: hud.sessionId, frame_b64: frame });
+    } catch (error) {
+      hud.inFlight = false;
+      openCvHudSetError(hud, "OPENCV TRACKER ERROR: " + String((error && error.message) || error));
+    }
+  }
+
+  function openCvHudScoreText(score) {
+    return typeof score === "number" && Number.isFinite(score)
+      ? String(Math.round(Math.max(0, Math.min(1, score)) * 100)) + "%"
+      : "--%";
+  }
+
+  function drawOpenCvHud(hud, geom) {
+    var ctx = hud.ctx;
+    var rectW = geom.rendered.width;
+    var rectH = geom.rendered.height;
+    ctx.clearRect(0, 0, geom.cssW, geom.cssH);
+    if (!hud.visible || hud.error) {
+      return;
+    }
+    if (!hud.hasTarget || !hud.box) {
+      return;
+    }
+    var ox = geom.originX;
+    var oy = geom.originY;
+    var boxPx = {
+      x: ox + hud.box.x * rectW,
+      y: oy + hud.box.y * rectH,
+      w: hud.box.w * rectW,
+      h: hud.box.h * rectH
+    };
+    var locked = hud.mode === "locked";
+    var result = hud.result || {};
+    var scorePct = typeof result.deepfake_score === "number"
+      ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+      : "--%";
+    var tagText;
+    var tagFill;
+    var tagColor;
+    if (hud.lost) {
+      tagText = "RE-ACQUIRING";
+      tagFill = "#18181B";
+      tagColor = "#FB7185";
+    } else if (locked && hud.danger) {
+      tagText = "FAKE " + scorePct;
+      tagFill = "#E11D48";
+      tagColor = "#FFFFFF";
+    } else if (locked) {
+      tagText = "REAL " + scorePct;
+      tagFill = "#10B981";
+      tagColor = "#07090B";
+    } else {
+      tagText = "SCANNING";
+      tagFill = "#10B981";
+      tagColor = "#07090B";
+    }
+    var frameStroke = hud.lost
+      ? "rgba(251, 113, 133, 0.75)"
+      : (locked && hud.danger ? "rgba(225, 29, 72, 0.55)" : "rgba(16, 185, 129, 0.55)");
+    var cornerColor = hud.lost
+      ? "#FB7185"
+      : (locked && hud.danger ? "#E11D48" : "#10B981");
+    ctx.save();
+    ctx.strokeStyle = frameStroke;
+    if (hud.lost) {
+      ctx.setLineDash([6, 4]);
+    }
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(boxPx.x, boxPx.y, boxPx.w, boxPx.h);
+    ctx.setLineDash([]);
+    ctx.strokeStyle = cornerColor;
+    ctx.lineWidth = 2;
+    ctx.lineCap = "square";
+    var arm = 14;
+    var corners = [
+      [boxPx.x, boxPx.y, 1, 1],
+      [boxPx.x + boxPx.w, boxPx.y, -1, 1],
+      [boxPx.x, boxPx.y + boxPx.h, 1, -1],
+      [boxPx.x + boxPx.w, boxPx.y + boxPx.h, -1, -1]
+    ];
+    ctx.beginPath();
+    corners.forEach(function (c) {
+      ctx.moveTo(c[0] + c[2] * arm, c[1]);
+      ctx.lineTo(c[0], c[1]);
+      ctx.lineTo(c[0], c[1] + c[3] * arm);
+    });
+    ctx.stroke();
+    ctx.restore();
+    // Single-line corner tag flush on the box's top-left edge.
+    ctx.save();
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    var tagW = Math.ceil(ctx.measureText(tagText).width) + 12;
+    var tagH = 18;
+    var tagX = boxPx.x;
+    var tagY = boxPx.y - tagH;
+    if (tagY < oy + 2) {
+      tagY = boxPx.y;
+    }
+    if (tagX + tagW > ox + rectW - 2) {
+      tagX = Math.max(ox + 2, ox + rectW - 2 - tagW);
+    }
+    ctx.fillStyle = tagFill;
+    ctx.fillRect(tagX, tagY, tagW, tagH);
+    ctx.fillStyle = tagColor;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tagText, tagX + 6, tagY + tagH / 2 + 0.5);
+    ctx.restore();
+  }
+
+  function openCvHudUpdateStrip(hud, geom) {
+    var stripEl = hud.stripEl;
+    var els = hud.stripEls;
+    if (!stripEl || !els) {
+      return;
+    }
+    if (!hud.visible) {
+      stripEl.hidden = true;
+      return;
+    }
+    stripEl.hidden = false;
+    var result = hud.result || {};
+    var scores = hud.scores || {};
+    function scoreOf(key) {
+      var entry = scores[key];
+      return entry && typeof entry.score === "number" ? entry.score : null;
+    }
+    var statusText;
+    var statusClass = "doomfilter-opencv-strip-status";
+    var showNumbers = true;
+    if (hud.error) {
+      var reason = hud.error === OPENCV_HUD_CROSS_ORIGIN_ERROR
+        ? "CROSS-ORIGIN VIDEO BLOCKED LIVE FRAME ACCESS"
+        : String(hud.error).replace(/^OPENCV TRACKER ERROR:\s*/, "");
+      statusText = "OPENCV ERR: " + reason;
+      statusClass += " is-error";
+      showNumbers = false;
+    } else if (hud.mode === "locked" && hud.danger) {
+      var fakePct = typeof result.deepfake_score === "number"
+        ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+        : "--%";
+      statusText = "FAKE " + fakePct;
+      statusClass += " is-fake";
+    } else if (hud.mode === "locked") {
+      var realPct = typeof result.deepfake_score === "number"
+        ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+        : "--%";
+      statusText = "REAL " + realPct;
+      statusClass += " is-real";
+    } else if (hud.lost) {
+      statusText = "RE-ACQUIRING";
+      statusClass += " is-lost";
+    } else {
+      statusText = "SCANNING";
+      statusClass += " is-scanning";
+    }
+    var visualCore = scoreOf("gend") !== null ? scoreOf("gend") : scoreOf("wvolf");
+    var faceSwap = typeof result.face_swap_score === "number" ? result.face_swap_score : (scoreOf("ffpp") !== null ? scoreOf("ffpp") : scoreOf("wvolf"));
+    var aiSynth = typeof result.ai_generated_score === "number" ? result.ai_generated_score : (scoreOf("siglip") !== null ? scoreOf("siglip") : scoreOf("raiw_fft"));
+    var now = Date.now();
+    hud.boxTimes = hud.boxTimes.filter(function (t) { return now - t < 1000; });
+    var next = {
+      status: statusText,
+      style: statusClass,
+      core: showNumbers ? "CORE " + openCvHudScoreText(visualCore) : "",
+      swap: showNumbers ? "SWAP " + openCvHudScoreText(faceSwap) : "",
+      ai: showNumbers ? "AI " + openCvHudScoreText(aiSynth) : "",
+      fps: showNumbers ? (hud.video && hud.video.paused ? "PAUSED" : hud.boxTimes.length + " FPS") : "",
+      latency: showNumbers ? (hud.video && hud.video.paused ? "--ms" : (typeof hud.latencyMs === "number" ? hud.latencyMs + "ms" : "--ms")) : "",
+      error: hud.error ? "1" : ""
+    };
+    var cacheKey = [next.status, next.style, next.core, next.swap, next.ai, next.fps, next.latency, next.error].join("|");
+    if (hud._stripCacheKey !== cacheKey) {
+      hud._stripCacheKey = cacheKey;
+      els.status.textContent = next.status;
+      els.status.className = next.style;
+      els.core.textContent = next.core;
+      els.swap.textContent = next.swap;
+      els.ai.textContent = next.ai;
+      els.fps.textContent = next.fps;
+      els.latency.textContent = next.latency;
+      var numericEls = [els.core, els.swap, els.ai, els.fps, els.latency];
+      numericEls.forEach(function (el) { el.hidden = !showNumbers; });
+      els.dividers.forEach(function (el) { el.hidden = !showNumbers; });
+      stripEl.classList.toggle("is-error", Boolean(hud.error));
+    }
+    if (geom) {
+      var stripW = stripEl.offsetWidth || 0;
+      var stripH = stripEl.offsetHeight || 0;
+      if (stripW > 0 && stripH > 0) {
+        var maxLeft = geom.originX + Math.max(8, geom.rendered.width - stripW - 8);
+        var left = geom.originX + geom.rendered.width - stripW - 14;
+        left = Math.min(maxLeft, Math.max(geom.originX + 8, left));
+        var top = geom.originY + geom.rendered.height - 54 - stripH;
+        top = Math.max(geom.originY + 8, top);
+        stripEl.style.left = left + "px";
+        stripEl.style.top = top + "px";
+        stripEl.style.right = "auto";
+        stripEl.style.bottom = "auto";
+      }
+    }
+  }
+
+  function openCvHudTick() {
+    var hud = state.opencvHud;
+    if (!hud) {
+      return;
+    }
+    hud.rafId = 0;
+    var video = hud.video;
+    if (!video || !video.isConnected || currentLocationKey() !== hud.locationKey) {
+      stopOpenCvHud();
+      return;
+    }
+    if (!positionHostToVideo(hud.host, video)) {
+      hud.rafId = window.requestAnimationFrame(openCvHudTick);
+      return;
+    }
+    var hostRect = hud.host.getBoundingClientRect();
+    var videoRect = video.getBoundingClientRect();
+    var cssW = Math.max(1, Math.round(hostRect.width));
+    var cssH = Math.max(1, Math.round(hostRect.height));
+    var dpr = 1;
+    try { dpr = Math.max(1, window.devicePixelRatio || 1); } catch (error) { dpr = 1; }
+    var targetW = Math.round(cssW * dpr);
+    var targetH = Math.round(cssH * dpr);
+    if (hud.canvas.width !== targetW || hud.canvas.height !== targetH) {
+      hud.canvas.width = targetW;
+      hud.canvas.height = targetH;
+    }
+    var roi = window.DoomFilterROI || null;
+    var fit = "contain";
+    try { fit = String(getComputedStyle(video).objectFit || "contain"); } catch (error) { fit = "contain"; }
+    var rendered = roi && roi.computeRenderedVideoRect
+      ? roi.computeRenderedVideoRect({ width: videoRect.width, height: videoRect.height }, video.videoWidth, video.videoHeight, fit)
+      : { x: 0, y: 0, width: videoRect.width, height: videoRect.height };
+    var ctx = hud.ctx;
+    if (ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // Frame pump: ~18Hz, one request in flight, paused while paused.
+      if (hud.port && hud.sessionId && !hud.error && !hud.inFlight && !video.paused &&
+          Date.now() - hud.lastSendAt >= OPENCV_HUD_SEND_INTERVAL_MS) {
+        openCvHudSendFrame(hud);
+      }
+      if (hud.box && hud.targetBox) {
+        var alpha = OPENCV_HUD_LERP_ALPHA;
+        hud.box.x += (hud.targetBox.x - hud.box.x) * alpha;
+        hud.box.y += (hud.targetBox.y - hud.box.y) * alpha;
+        hud.box.w += (hud.targetBox.w - hud.box.w) * alpha;
+        hud.box.h += (hud.targetBox.h - hud.box.h) * alpha;
+      }
+      var hudGeom = {
+        cssW: cssW,
+        cssH: cssH,
+        originX: videoRect.left - hostRect.left + rendered.x,
+        originY: videoRect.top - hostRect.top + rendered.y,
+        rendered: rendered
+      };
+      drawOpenCvHud(hud, hudGeom);
+      openCvHudUpdateStrip(hud, hudGeom);
+    }
+    if (state.opencvHud === hud) {
+      hud.rafId = window.requestAnimationFrame(openCvHudTick);
+    }
+  }
+
+  function toggleOpenCvHud(analysis) {
+    if (state.opencvHud) {
+      stopOpenCvHud();
+      return false;
+    }
+    var video = state.video && state.video.isConnected ? state.video : null;
+    var firstBox = analysis && Array.isArray(analysis.face_boxes) && analysis.face_boxes.length
+      ? analysis.face_boxes[0]
+      : null;
+    startOpenCvHud(video, firstBox ? { x: firstBox.x, y: firstBox.y, w: firstBox.w, h: firstBox.h } : null);
+    if (state.opencvHud && analysis) {
+      openCvHudSetResult(analysis);
+    }
+    return Boolean(state.opencvHud);
+  }
+
+  root.DoomFilterOpenCvHud = Object.freeze({
+    start: startOpenCvHud,
+    stop: stopOpenCvHud,
+    updateStep: openCvHudUpdateStep,
+    updateFromSteps: openCvHudUpdateFromSteps,
+    setResult: openCvHudSetResult,
+    toggle: toggleOpenCvHud
+  });
+
   async function analyzeRoiSelection() {
     var st = state.roiStudio;
     if (!st || st.analyzing) return;
@@ -4404,6 +5177,7 @@
       }
     }
     closeRoiStudio({ restore: false });
+    startOpenCvHud(video, cropBox);
     var badgeText = range && roi && roi.formatRangeBadge ? roi.formatRangeBadge(range.startSec, range.endSec) : null;
     handleScanProgress({
       status: "running",
@@ -4440,6 +5214,7 @@
         captureSource = frames.length ? "tab_capture" : null;
       }
       if (!frames.length) {
+        stopOpenCvHud();
         handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
         showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN", plain_verdict: "UNKNOWN \u2014 COULD NOT VERIFY", plain_reason: "No frames could be captured from the selected region. Play the video and try again." }, []);
         return;
@@ -4472,10 +5247,12 @@
       });
       if (response && response.ok && response.data) {
         showRoiResultCard(response.data.deepfake_analysis || {}, response.data.triggers || []);
+        openCvHudSetResult(response.data.deepfake_analysis || {});
         if (Array.isArray(response.data.triggers) && response.data.triggers.length && state.timeline) {
           state.timeline.deepfake_analysis = response.data.deepfake_analysis || null;
         }
       } else {
+        stopOpenCvHud();
         handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
         showRoiResultCard({
           status: "FAILED",
@@ -4485,6 +5262,7 @@
         }, []);
       }
     } catch (error) {
+      stopOpenCvHud();
       handleScanProgress({ status: "complete", videoId: currentVideoId(), steps: [] });
       showRoiResultCard({ status: "FAILED", verdict: "UNKNOWN" }, []);
     }
@@ -4530,6 +5308,7 @@
         try {
           if (messageVideoIdMatches(message) && message.deepfake_analysis) {
             showRoiResultCard(message.deepfake_analysis, message.triggers || []);
+            openCvHudSetResult(message.deepfake_analysis);
           }
         } catch (error) {
           /* result card is ambient; persisted popup state still renders */
@@ -4548,12 +5327,59 @@
         return false;
       }
 
+      if (message.type === "DOOMFILTER_CLEAR_TIMELINE") {
+        try {
+          if (messageVideoIdMatches(message)) {
+            clearTimelineState();
+          }
+        } catch (error) {
+          /* ambient; the new scan re-arms from scratch regardless */
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_SCAN_STARTED") {
+        try {
+          if (messageVideoIdMatches(message)) {
+            clearTimelineState();
+            handleScanProgress({
+              status: "running",
+              videoId: message.videoId || currentVideoId(),
+              startedAt: Date.now(),
+              armed: 0,
+              steps: [{
+                step_id: "scan",
+                status: "running",
+                message: "Scanning video...",
+                elapsed_sec: 0
+              }]
+            });
+          }
+        } catch (error) {
+          /* badge is ambient; background progress mounts it regardless */
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
+      if (message.type === "DOOMFILTER_SCAN_ENDED") {
+        try {
+          removeScanPill();
+        } catch (error) {
+          /* ambient */
+        }
+        sendResponse({ ok: true });
+        return false;
+      }
+
       if (message.type === "DOOMFILTER_SCAN_PROGRESS") {
         try {
           if (messageVideoIdMatches(message)) {
             handleScanProgress(Object.assign({}, message.scan, {
               videoId: (message.scan && message.scan.videoId) || message.videoId || null
             }));
+            openCvHudUpdateFromSteps(message.scan && message.scan.steps);
           }
         } catch (error) {
           /* pill is ambient; never break scanning */
@@ -4624,7 +5450,23 @@
 
   function bindGlobalEvents() {
     window.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && state.opencvHud) {
+        stopOpenCvHud();
+      }
+    });
+    window.addEventListener("keydown", function (event) {
       if ((event.metaKey || event.ctrlKey) && String(event.key || "").toLowerCase() === "j") {
+        if (event.repeat) {
+          return;
+        }
+        var target = event.target;
+        var inEditable = Boolean(target) && (
+          target.isContentEditable === true ||
+          (typeof target.closest === "function" && target.closest("input, textarea, select, [contenteditable]"))
+        );
+        if (inEditable) {
+          return;
+        }
         event.preventDefault();
         edgeDockActivate();
       }

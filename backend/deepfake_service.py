@@ -463,6 +463,7 @@ def _base_analysis(
     platform_ai_disclosure: dict[str, Any] | None = None,
     model_trace: Sequence[dict[str, Any]] | None = None,
     face_detector_used: str | None = None,
+    face_boxes: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     analysis: dict[str, Any] = {
         "status": status,
@@ -511,6 +512,7 @@ def _base_analysis(
     analysis["model_trace"] = [dict(entry) for entry in (model_trace or [])]
     if face_detector_used:
         analysis["face_detector_used"] = str(face_detector_used)
+    analysis["face_boxes"] = [dict(box) for box in (face_boxes or []) if isinstance(box, dict)]
     return _attach_forensic_summary(analysis)
 
 
@@ -641,6 +643,63 @@ def _apply_crop_box(frame_bgr: Any, crop_box: Any) -> Any:
     y2 = min(height_px, max(y1 + 1, int(round((y + h) * height_px))))
     cropped = frame_bgr[y1:y2, x1:x2]
     return cropped if getattr(cropped, "size", 0) else frame_bgr
+
+
+def _project_face_box_to_full_frame(
+    box: Any,
+    frame_w: float,
+    frame_h: float,
+    crop_box: tuple[float, float, float, float] | None,
+    roi_applied: bool,
+    timestamp_sec: float,
+    frame_index: int,
+    detector: str,
+    confidence: Any = None,
+) -> dict[str, Any] | None:
+    """Project a pixel face box detected in an (ROI-)cropped frame back to
+    full-frame normalized ``[0, 1]`` coordinates.
+
+    ``box`` is ``(x, y, w, h)`` in cropped-frame pixels; ``frame_w``/``frame_h``
+    are that cropped frame's dimensions. When ``roi_applied`` the crop offset
+    and scale are composed so the result addresses the ORIGINAL video frame.
+    """
+    try:
+        bx, by, bw, bh = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+        fw = float(frame_w)
+        fh = float(frame_h)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if fw <= 0 or fh <= 0 or bw <= 0 or bh <= 0:
+        return None
+    nx, ny, nw, nh = bx / fw, by / fh, bw / fw, bh / fh
+    if roi_applied and crop_box is not None:
+        cx, cy, cw, ch = crop_box
+        nx = cx + nx * cw
+        ny = cy + ny * ch
+        nw = nw * cw
+        nh = nh * ch
+    nx = min(1.0, max(0.0, nx))
+    ny = min(1.0, max(0.0, ny))
+    nw = min(1.0 - nx, max(0.0, nw))
+    nh = min(1.0 - ny, max(0.0, nh))
+    if nw <= 0.0 or nh <= 0.0:
+        return None
+    conf: float | None = None
+    try:
+        if confidence is not None:
+            conf = round(min(1.0, max(0.0, float(confidence))), 4)
+    except (TypeError, ValueError):
+        conf = None
+    return {
+        "frame_index": int(frame_index),
+        "timestamp_sec": round(float(timestamp_sec), 3),
+        "x": round(nx, 4),
+        "y": round(ny, 4),
+        "w": round(nw, 4),
+        "h": round(nh, 4),
+        "detector": str(detector),
+        "confidence": conf,
+    }
 
 
 _PLAIN_VERDICTS: dict[str, str] = {
@@ -2481,10 +2540,15 @@ def _resolve_semantic_check(
     """
     started = time.monotonic()
 
-    def _emit_safe(step_id: str, status: str, message: str) -> None:
+    def _emit_safe(step_id: str, status: str, message: str, extra: dict[str, Any] | None = None) -> None:
         if callable(emit):
             try:
-                emit(step_id, status, message)
+                emit(step_id, status, message, extra)
+            except TypeError:
+                try:
+                    emit(step_id, status, message)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -2533,7 +2597,11 @@ def _resolve_semantic_check(
             "latency_ms": int((time.monotonic() - started) * 1000),
             "detail": "not enabled by caller",
         })
-        _emit_safe("factcheck", "warn", "Fact-Check Cross-Check: skipped (not enabled)")
+        _emit_safe(
+            "factcheck", "warn", "Fact-Check Cross-Check: skipped (not enabled)",
+            {"model": "Fact-Check Context", "score": None, "model_status": "skipped",
+             "latency_ms": int((time.monotonic() - started) * 1000)},
+        )
         return None
     spoken_text = " ".join(seg["text"] for seg in sliced)[:1200]
     author = ""
@@ -2576,15 +2644,22 @@ def _resolve_semantic_check(
         "latency_ms": int(semantic.get("latency_ms") or 0) if status != "error" else int((time.monotonic() - started) * 1000),
         "detail": f"{semantic.get('verdict') or status}" + (f" \u2014 {detail_text}" if detail_text else ""),
     })
+    _factcheck_extra = {
+        "model": "Fact-Check Context",
+        "score": semantic.get("credibility_risk") if isinstance(semantic.get("credibility_risk"), (int, float)) else None,
+        "model_status": trace_status,
+        "latency_ms": int(semantic.get("latency_ms") or 0) if status != "error" else int((time.monotonic() - started) * 1000),
+    }
     if status == "completed":
         _emit_safe(
             "factcheck", "done",
             f"Fact-Check Cross-Check: {semantic.get('verdict')} \u2014 {detail_text} ({int(semantic.get('latency_ms') or 0)}ms)",
+            _factcheck_extra,
         )
     elif status == "skipped":
-        _emit_safe("factcheck", "warn", f"Fact-Check Cross-Check: skipped ({detail_text or semantic.get('reason') or 'no context'})")
+        _emit_safe("factcheck", "warn", f"Fact-Check Cross-Check: skipped ({detail_text or semantic.get('reason') or 'no context'})", _factcheck_extra)
     else:
-        _emit_safe("factcheck", "warn", f"Fact-Check Cross-Check: error ({detail_text or 'failed'})")
+        _emit_safe("factcheck", "warn", f"Fact-Check Cross-Check: error ({detail_text or 'failed'})", _factcheck_extra)
     return semantic
 
 
@@ -2618,10 +2693,15 @@ def analyze_video_frames_base64(
         return _base_analysis("SKIPPED", "UNKNOWN", (0.0, 0.0), capture_source=capture_source)
     trace: list[dict[str, Any]] = []
 
-    def _emit(step_id: str, status: str, message: str) -> None:
+    def _emit(step_id: str, status: str, message: str, extra: dict[str, Any] | None = None) -> None:
         if callable(step_callback):
             try:
-                step_callback(step_id, status, message)
+                step_callback(step_id, status, message, extra)
+            except TypeError:
+                try:
+                    step_callback(step_id, status, message)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -2716,6 +2796,7 @@ def analyze_video_frames_base64(
         "Provenance (C2PA/EXIF): "
         + ("generative markers found" if provenance and provenance.get("generative_found")
            else "C2PA present (camera/generic)" if provenance and provenance.get("c2pa_present") else "none"),
+        {"model": "C2PA/EXIF Provenance", "score": 0.85 if provenance and provenance.get("generative_found") else None, "model_status": "ran", "latency_ms": int((time.monotonic() - _prov_started) * 1000)},
     )
     face_entries: list[dict[str, Any]] = []
     tracker = _new_frame_tracker()
@@ -2724,14 +2805,25 @@ def analyze_video_frames_base64(
     fallback_faces = 0
     _faces_started = time.monotonic()
     try:
-        for frame_bgr, ts in zip(decoded_frames, decoded_timestamps, strict=False):
+        for _frame_index, (frame_bgr, ts) in enumerate(zip(decoded_frames, decoded_timestamps, strict=False)):
             box, _landmarks = _face_box_with_tracker(frame_bgr, tracker, float(ts))
             if box is None:
                 continue
             if _landmarks:
                 landmarks_used += 1
+                _detector = "mediapipe"
             else:
                 fallback_faces += 1
+                _yunet_path = os.getenv("DEEPFAKE_YUNET_MODEL_PATH", "").strip()
+                _detector = "opencv-yunet" if _yunet_path and Path(_yunet_path).expanduser().is_file() else "opencv-haar"
+            _projected_box = None
+            try:
+                _projected_box = _project_face_box_to_full_frame(
+                    box, int(frame_bgr.shape[1]), int(frame_bgr.shape[0]),
+                    crop_box_norm, roi_applied, float(ts), _frame_index, _detector,
+                )
+            except Exception:
+                _projected_box = None
             try:
                 crop = _crop_face(frame_bgr, box)
             except Exception:
@@ -2746,6 +2838,7 @@ def analyze_video_frames_base64(
             face_entries.append({
                 "crop": crop,
                 "gend_crop": gend_crop,
+                "face_box": _projected_box,
                 "timestamp": float(ts),
                 "ffpp_crop": _ffpp_face_crop(frame_bgr, box),
                 "box_w": int(box[2]),
@@ -2770,10 +2863,15 @@ def analyze_video_frames_base64(
         _trace(_fallback_name, "ran", None, _faces_started, f"{fallback_faces} faces via fallback detector")
     _median_face_w = _median_or_none([float(e["box_w"]) for e in face_entries])
     _median_lap = _median_or_none([float(e["laplacian"]) for e in face_entries])
+    face_boxes = [entry["face_box"] for entry in face_entries if entry.get("face_box")]
     _emit(
         "faces", "done" if face_entries else "warn",
         f"Face detection ({face_detector_used}): {len(face_entries)}/{len(decoded_frames)} faces found"
         + (f" (median {int(_median_face_w)}px, blur {_median_lap if _median_lap is None else int(_median_lap)})" if face_entries else ""),
+        {"model": face_detector_used, "score": None,
+         "model_status": "ran" if landmarks_used else ("ran" if fallback_faces else "skipped"),
+         "latency_ms": int((time.monotonic() - _faces_started) * 1000),
+         "face_boxes": face_boxes},
     )
 
     if not face_entries:
@@ -2839,7 +2937,7 @@ def analyze_video_frames_base64(
         _wvolf_med_early, _wvolf_started,
         _wvolf_error or ("median fake probability" if _wvolf_med_early is not None else "returned no scores"),
     )
-    _emit("wvolf", "error" if _wvolf_error else "done", f"Wvolf ViT (Face-Swap): {int(_wvolf_med_early * 100) if _wvolf_med_early is not None else 'n/a'}% ({int((time.monotonic() - _wvolf_started) * 1000)}ms)" + (f" \u2014 error: {_wvolf_error}" if _wvolf_error else ""))
+    _emit("wvolf", "error" if _wvolf_error else "done", f"Wvolf ViT (Face-Swap): {int(_wvolf_med_early * 100) if _wvolf_med_early is not None else 'n/a'}% ({int((time.monotonic() - _wvolf_started) * 1000)}ms)" + (f" \u2014 error: {_wvolf_error}" if _wvolf_error else ""), {"model": "Wvolf ViT", "score": _wvolf_med_early, "model_status": "error" if _wvolf_error else ("ran" if _wvolf_med_early is not None else "skipped"), "latency_ms": int((time.monotonic() - _wvolf_started) * 1000)})
     _siglip_started = time.monotonic()
     _siglip_error: str | None = None
     try:
@@ -2856,8 +2954,8 @@ def analyze_video_frames_base64(
         _siglip_fake_early, _siglip_started,
         _siglip_error or ("median fake+AI probability" if _siglip_fake_early is not None else "returned no scores"),
     )
-    _emit("siglip", "error" if _siglip_error else "done", f"SigLIP2 (AI-Gen): {int(_siglip_fake_early * 100) if _siglip_fake_early is not None else 'n/a'}% ({int((time.monotonic() - _siglip_started) * 1000)}ms)" + (f" \u2014 error: {_siglip_error}" if _siglip_error else ""))
-    _emit("raiw_fft", "done", f"RAIW (AI-Gen): {int(raiw_med * 100) if raiw_med is not None else 'n/a'}% \u00b7 FFT: {int(_median_fft_early * 100) if _median_fft_early is not None else 'n/a'}%")
+    _emit("siglip", "error" if _siglip_error else "done", f"SigLIP2 (AI-Gen): {int(_siglip_fake_early * 100) if _siglip_fake_early is not None else 'n/a'}% ({int((time.monotonic() - _siglip_started) * 1000)}ms)" + (f" \u2014 error: {_siglip_error}" if _siglip_error else ""), {"model": "SigLIP2", "score": _siglip_fake_early, "model_status": "error" if _siglip_error else ("ran" if _siglip_fake_early is not None else "skipped"), "latency_ms": int((time.monotonic() - _siglip_started) * 1000)})
+    _emit("raiw_fft", "done", f"RAIW (AI-Gen): {int(raiw_med * 100) if raiw_med is not None else 'n/a'}% \u00b7 FFT: {int(_median_fft_early * 100) if _median_fft_early is not None else 'n/a'}%", {"model": "RAIW + FFT", "score": raiw_med, "model_status": "ran" if raiw_med is not None else "skipped", "latency_ms": int((time.monotonic() - _raiw_started) * 1000)})
 
     # FF++ counts with enough sharp faces (relaxed gates: >=64px wide,
     # Laplacian >=18; >=2 sharp when >=3 faces exist else >=1). Probs are
@@ -2889,7 +2987,7 @@ def analyze_video_frames_base64(
         "error" if _ffpp_error else ("ran" if _ffpp_med_early is not None else "skipped"),
         _ffpp_med_early, _ffpp_started, _ffpp_detail,
     )
-    _emit("ffpp", "error" if _ffpp_error else ("done" if _ffpp_med_early is not None else "warn"), f"FF++ EfficientNet (Face-Swap): {int(_ffpp_med_early * 100) if _ffpp_med_early is not None else 'n/a'}% \u00b7 {len(sharp_indexes)}/{len(face_entries)} sharp ({int((time.monotonic() - _ffpp_started) * 1000)}ms)" + (f" \u2014 error: {_ffpp_error}" if _ffpp_error else ""))
+    _emit("ffpp", "error" if _ffpp_error else ("done" if _ffpp_med_early is not None else "warn"), f"FF++ EfficientNet (Face-Swap): {int(_ffpp_med_early * 100) if _ffpp_med_early is not None else 'n/a'}% \u00b7 {len(sharp_indexes)}/{len(face_entries)} sharp ({int((time.monotonic() - _ffpp_started) * 1000)}ms)" + (f" \u2014 error: {_ffpp_error}" if _ffpp_error else ""), {"model": "FF++ EfficientNet", "score": _ffpp_med_early, "model_status": "error" if _ffpp_error else ("ran" if _ffpp_med_early is not None else "skipped"), "latency_ms": int((time.monotonic() - _ffpp_started) * 1000)})
     # Deep-Fake-Detector-v2 tiebreaker voter: runs when a face-swap model
     # scores high (the median-of-voters then decides, not Wvolf alone).
     _v2_started = time.monotonic()
@@ -2912,7 +3010,7 @@ def analyze_video_frames_base64(
             median_v2, _v2_started,
             _v2_error or ("corrected (1-p) median; raw score inverted on benchmark" if median_v2 is not None else "returned no scores"),
         )
-        _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)" + (f" \u2014 error: {_v2_error}" if _v2_error else ""))
+        _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)" + (f" \u2014 error: {_v2_error}" if _v2_error else ""), {"model": "Deep-Fake-Detector-v2", "score": median_v2, "model_status": "error" if _v2_error else "ran", "latency_ms": int((time.monotonic() - _v2_started) * 1000)})
     else:
         _trace(
             "Deep-Fake-Detector-v2", "skipped", None, _v2_started,
@@ -2936,7 +3034,7 @@ def analyze_video_frames_base64(
         median_gend, _gend_started,
         _gend_error or (f"median fake probability on device={_GEND_MODEL_DEVICE or _gend_device()}; per-frame={[round(float(v), 3) if v is not None else None for v in _gend_probs]}" if median_gend is not None else "GenD unavailable or returned no scores"),
     )
-    _emit("gend", "error" if _gend_error else ("done" if median_gend is not None else "warn"), f"GenD CLIP-L/14 (WACV 2026): {int(median_gend * 100) if median_gend is not None else 'n/a'}% ({int((time.monotonic() - _gend_started) * 1000)}ms)" + (f" \u2014 error: {_gend_error}" if _gend_error else ""))
+    _emit("gend", "error" if _gend_error else ("done" if median_gend is not None else "warn"), f"GenD CLIP-L/14 (WACV 2026): {int(median_gend * 100) if median_gend is not None else 'n/a'}% ({int((time.monotonic() - _gend_started) * 1000)}ms)" + (f" \u2014 error: {_gend_error}" if _gend_error else ""), {"model": GEND_MODEL_NAME, "score": median_gend, "model_status": "error" if _gend_error else ("ran" if median_gend is not None else "skipped"), "latency_ms": int((time.monotonic() - _gend_started) * 1000)})
     fused_scores: list[float] = []
     face_timestamps: list[float] = []
     wvolf_values: list[float] = []
@@ -2987,12 +3085,13 @@ def analyze_video_frames_base64(
                 provenance=provenance, roi_applied=roi_applied,
                 selected_window_sec=selected_window,
                 model_trace=trace, face_detector_used=face_detector_used,
+                face_boxes=face_boxes,
             )
             strict_result = build_forensic_tags_and_summary(strict_result)
             strict_result["plain_reason"] = (
                 "Core visual detectors failed: " + "; ".join(_core_errors) + "."
             )
-            _emit("verdict", "error", "Verdict: SCAN ERROR \u2014 CORE MODELS FAILED")
+            _emit("verdict", "error", "Verdict: SCAN ERROR \u2014 CORE MODELS FAILED", {"model": "Verdict", "score": None, "model_status": "error", "latency_ms": None})
             return strict_result
         return _base_analysis(
             "FAILED", "UNKNOWN", window, frames=len(face_entries),
@@ -3000,6 +3099,7 @@ def analyze_video_frames_base64(
             provenance=provenance, roi_applied=roi_applied,
             selected_window_sec=selected_window,
             model_trace=trace, face_detector_used=face_detector_used,
+            face_boxes=face_boxes,
         )
     semantic_check = _resolve_semantic_check(
         include_factcheck=include_factcheck,
@@ -3083,6 +3183,7 @@ def analyze_video_frames_base64(
         face_detected=True, provenance=provenance, roi_applied=roi_applied,
         selected_window_sec=selected_window,
         model_trace=trace, face_detector_used=face_detector_used,
+        face_boxes=face_boxes,
     )
     if dual["tags"]:
         result["extra_tags"] = list(dual["tags"])
@@ -3112,10 +3213,10 @@ def analyze_video_frames_base64(
     _audio_started = time.monotonic()
     if not include_audio_lipsync:
         _trace("Audio/Lip-Sync", "skipped", None, _audio_started, "not enabled by caller")
-        _emit("audio", "warn", "Audio/Lip-Sync: skipped (not enabled)")
+        _emit("audio", "warn", "Audio/Lip-Sync: skipped (not enabled)", {"model": "Audio/Lip-Sync", "score": None, "model_status": "skipped", "latency_ms": int((time.monotonic() - _audio_started) * 1000)})
     elif not url or explicit_window is None:
         _trace("Audio/Lip-Sync", "skipped", None, _audio_started, "needs a URL and an explicit 2-30s range")
-        _emit("audio", "warn", "Audio/Lip-Sync: skipped (needs URL + selected range)")
+        _emit("audio", "warn", "Audio/Lip-Sync: skipped (needs URL + selected range)", {"model": "Audio/Lip-Sync", "score": None, "model_status": "skipped", "latency_ms": int((time.monotonic() - _audio_started) * 1000)})
     if include_audio_lipsync and url and explicit_window is not None:
         _span = explicit_window[1] - explicit_window[0]
         if 2.0 <= _span <= 30.0:
@@ -3127,14 +3228,14 @@ def analyze_video_frames_base64(
             )
             if not boost:
                 _trace("Audio/Lip-Sync", "error", None, _audio_started, "timed out after 10s or media unreachable (403/login wall); visual result preserved")
-                _emit("audio", "warn", "Audio/Lip-Sync: timed out / unreachable \u2014 visual result preserved")
+                _emit("audio", "warn", "Audio/Lip-Sync: timed out / unreachable \u2014 visual result preserved", {"model": "Audio/Lip-Sync", "score": None, "model_status": "error", "latency_ms": int((time.monotonic() - _audio_started) * 1000)})
             if boost:
                 clone = boost.get("audio_clone_score")
                 _trace(
                     "Audio/Lip-Sync", "ran", clone, _audio_started,
                     f"voice_clone={clone} lip_corr={boost.get('lip_corr')} lip_status={boost.get('lip_status')}",
                 )
-                _emit("audio", "done", f"Audio/Lip-Sync: voice_clone={int(float(clone) * 100) if clone is not None else 'n/a'}% lip={boost.get('lip_status') or 'UNKNOWN'}")
+                _emit("audio", "done", f"Audio/Lip-Sync: voice_clone={int(float(clone) * 100) if clone is not None else 'n/a'}% lip={boost.get('lip_status') or 'UNKNOWN'}", {"model": "Audio/Lip-Sync", "score": clone, "model_status": "ran", "latency_ms": int((time.monotonic() - _audio_started) * 1000)})
                 if clone is not None:
                     result["audio_clone_score"] = clone
                     if str(get_audio_model() or ""):
@@ -3172,6 +3273,7 @@ def analyze_video_frames_base64(
         f"Verdict: {result.get('plain_verdict') or result.get('verdict')} "
         f"(Face-Swap Track {int(float(dual['face_swap_track']) * 100) if dual['face_swap_track'] is not None else 'n/a'}% \u00b7 "
         f"AI-Gen Track {int(float(dual['ai_track']) * 100) if dual['ai_track'] is not None else 'n/a'}%)",
+        {"model": "Verdict", "score": result.get("deepfake_score"), "model_status": str(result.get("verdict") or ""), "latency_ms": None},
     )
     return result
 
@@ -4253,10 +4355,15 @@ def _analyze_windows(
     fallback_window = windows[0]
     trace: list[dict[str, Any]] = []
 
-    def _emit(step_id: str, status: str, message: str) -> None:
+    def _emit(step_id: str, status: str, message: str, extra: dict[str, Any] | None = None) -> None:
         if callable(step_callback):
             try:
-                step_callback(step_id, status, message)
+                step_callback(step_id, status, message, extra)
+            except TypeError:
+                try:
+                    step_callback(step_id, status, message)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -4424,7 +4531,7 @@ def _analyze_windows(
             if not tracker_seen_available:
                 _trace("MediaPipe FaceLandmarker", "error", None, time.monotonic(), "FaceLandmarker unavailable in windows path; OpenCV fallback used")
             _emit("decode", "done", f"Decoded {len(all_frames)} frames from {successful_windows}/{len(windows)} windows")
-            _emit("faces", "done" if all_crops else "warn", f"Face detection ({face_detector_used}): {len(all_crops)} crops")
+            _emit("faces", "done" if all_crops else "warn", f"Face detection ({face_detector_used}): {len(all_crops)} crops", {"model": face_detector_used, "score": None, "model_status": "ran" if all_crops else "skipped", "latency_ms": None, "face_boxes": []})
             if successful_windows == 0:
                 return _base_analysis("FAILED", "UNKNOWN", fallback_window, windows_analyzed=windows_analyzed)
             if not all_crops:
@@ -4445,7 +4552,7 @@ def _analyze_windows(
             visual_values = [float(v) for v in visual_probs if v is not None and math.isfinite(float(v))]
             visual_mean = sum(visual_values) / len(visual_values) if visual_values else None
             _trace("Wvolf ViT", "error" if _vit_error else ("ran" if visual_mean is not None else "skipped"), visual_mean, _vit_started, _vit_error or ("mean fake probability" if visual_mean is not None else "returned no scores"))
-            _emit("wvolf", "error" if _vit_error else "done", f"Wvolf ViT (Face-Swap): {int(visual_mean * 100) if visual_mean is not None else 'n/a'}% ({int((time.monotonic() - _vit_started) * 1000)}ms)" + (f" \u2014 error: {_vit_error}" if _vit_error else ""))
+            _emit("wvolf", "error" if _vit_error else "done", f"Wvolf ViT (Face-Swap): {int(visual_mean * 100) if visual_mean is not None else 'n/a'}% ({int((time.monotonic() - _vit_started) * 1000)}ms)" + (f" \u2014 error: {_vit_error}" if _vit_error else ""), {"model": "Wvolf ViT", "score": visual_mean, "model_status": "error" if _vit_error else ("ran" if visual_mean is not None else "skipped"), "latency_ms": int((time.monotonic() - _vit_started) * 1000)})
             fft_mean = sum(all_fft) / len(all_fft) if all_fft else None
             median_fft = _median_or_none(all_fft)
             # FF++ extra family member over sharp crops (same gates as frames),
@@ -4475,7 +4582,7 @@ def _analyze_windows(
                 if ffpp_values:
                     ffpp_mean = sum(ffpp_values) / len(ffpp_values)
             _trace("FF++ EfficientNet", "error" if _ffpp_error else ("ran" if ffpp_mean is not None else "skipped"), ffpp_mean, _ffpp_started, _ffpp_error or f"{len(sharp_crops)}/{len(all_crops)} sharp (>=64px, Laplacian>=18)")
-            _emit("ffpp", "error" if _ffpp_error else ("done" if ffpp_mean is not None else "warn"), f"FF++ EfficientNet (Face-Swap): {int(ffpp_mean * 100) if ffpp_mean is not None else 'n/a'}% \u00b7 {len(sharp_crops)}/{len(all_crops)} sharp")
+            _emit("ffpp", "error" if _ffpp_error else ("done" if ffpp_mean is not None else "warn"), f"FF++ EfficientNet (Face-Swap): {int(ffpp_mean * 100) if ffpp_mean is not None else 'n/a'}% \u00b7 {len(sharp_crops)}/{len(all_crops)} sharp", {"model": "FF++ EfficientNet", "score": ffpp_mean, "model_status": "error" if _ffpp_error else ("ran" if ffpp_mean is not None else "skipped"), "latency_ms": int((time.monotonic() - _ffpp_started) * 1000)})
             _v2_started = time.monotonic()
             _v2_error: str | None = None
             median_v2: float | None = None
@@ -4491,7 +4598,7 @@ def _analyze_windows(
                     _v2_probs = [None] * len(all_crops)
                 median_v2 = _median_or_none([float(v) for v in _v2_probs if v is not None])
                 _trace("Deep-Fake-Detector-v2", "error" if _v2_error else ("ran" if median_v2 is not None else "skipped"), median_v2, _v2_started, _v2_error or ("corrected (1-p) median" if median_v2 is not None else "returned no scores"))
-                _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)")
+                _emit("v2", "error" if _v2_error else "done", f"Deep-Fake-Detector-v2 (Face-Swap tiebreak): {int(median_v2 * 100) if median_v2 is not None else 'n/a'}% ({int((time.monotonic() - _v2_started) * 1000)}ms)", {"model": "Deep-Fake-Detector-v2", "score": median_v2, "model_status": "error" if _v2_error else "ran", "latency_ms": int((time.monotonic() - _v2_started) * 1000)})
             else:
                 _trace("Deep-Fake-Detector-v2", "skipped", None, _v2_started, "disabled via DEEPFAKE_V2_MODEL" if not _v2_enabled() else "not run (face-swap scores below 0.70 tiebreaker threshold)")
             _gend_started = time.monotonic()
@@ -4504,7 +4611,7 @@ def _analyze_windows(
                 _gend_probs = [None] * len(all_gend_crops)
             median_gend = _median_or_none([float(v) for v in _gend_probs if v is not None])
             _trace("GenD CLIP-L/14 (WACV 2026)", "error" if _gend_error else ("ran" if median_gend is not None else "skipped"), median_gend, _gend_started, _gend_error or (f"median fake probability on device={_GEND_MODEL_DEVICE or _gend_device()}" if median_gend is not None else "GenD unavailable or returned no scores"))
-            _emit("gend", "error" if _gend_error else ("done" if median_gend is not None else "warn"), f"GenD CLIP-L/14 (WACV 2026): {int(median_gend * 100) if median_gend is not None else 'n/a'}% ({int((time.monotonic() - _gend_started) * 1000)}ms)")
+            _emit("gend", "error" if _gend_error else ("done" if median_gend is not None else "warn"), f"GenD CLIP-L/14 (WACV 2026): {int(median_gend * 100) if median_gend is not None else 'n/a'}% ({int((time.monotonic() - _gend_started) * 1000)}ms)", {"model": GEND_MODEL_NAME, "score": median_gend, "model_status": "error" if _gend_error else ("ran" if median_gend is not None else "skipped"), "latency_ms": int((time.monotonic() - _gend_started) * 1000)})
             family_values = [v for v in (visual_mean, ffpp_mean) if v is not None]
             visual_family = (sum(family_values) / len(family_values)) if family_values else None
             # SigLIP2 fused per crop exactly as on the browser-frame path
@@ -4525,7 +4632,7 @@ def _analyze_windows(
                 float(item.get("ai_generated", 0.0)) for item in siglip_results if isinstance(item, dict)
             ])
             _trace("SigLIP2", "error" if _siglip_error else ("ran" if siglip_fake_med is not None else "skipped"), siglip_fake_med, _siglip_started, _siglip_error or ("median fake+AI probability" if siglip_fake_med is not None else "returned no scores"))
-            _emit("siglip", "error" if _siglip_error else "done", f"SigLIP2 (AI-Gen): {int(siglip_fake_med * 100) if siglip_fake_med is not None else 'n/a'}% ({int((time.monotonic() - _siglip_started) * 1000)}ms)" + (f" \u2014 error: {_siglip_error}" if _siglip_error else ""))
+            _emit("siglip", "error" if _siglip_error else "done", f"SigLIP2 (AI-Gen): {int(siglip_fake_med * 100) if siglip_fake_med is not None else 'n/a'}% ({int((time.monotonic() - _siglip_started) * 1000)}ms)" + (f" \u2014 error: {_siglip_error}" if _siglip_error else ""), {"model": "SigLIP2", "score": siglip_fake_med, "model_status": "error" if _siglip_error else ("ran" if siglip_fake_med is not None else "skipped"), "latency_ms": int((time.monotonic() - _siglip_started) * 1000)})
             fused_scores: list[float] = []
             for crop_index in range(len(all_crops)):
                 family_vals = [
@@ -4555,7 +4662,7 @@ def _analyze_windows(
             _trace("RAIW", "error" if _raiw_error else ("ran" if raiw_med is not None else "skipped"), raiw_med, _raiw_started, _raiw_error or (f"hits={raiw_hits}" if raiw_med is not None else "RAIW unavailable or returned no scores"))
             _fft_started = time.monotonic()
             _trace("OpenCV FFT", "ran", median_fft if median_fft is not None else fft_mean, _fft_started, f"median of {len(all_fft)} crops")
-            _emit("raiw_fft", "done", f"RAIW (AI-Gen): {int(raiw_med * 100) if raiw_med is not None else 'n/a'}% \u00b7 FFT: {int((median_fft or 0) * 100)}%")
+            _emit("raiw_fft", "done", f"RAIW (AI-Gen): {int(raiw_med * 100) if raiw_med is not None else 'n/a'}% \u00b7 FFT: {int((median_fft or 0) * 100)}%", {"model": "RAIW + FFT", "score": raiw_med, "model_status": "ran" if raiw_med is not None else "skipped", "latency_ms": int((time.monotonic() - _raiw_started) * 1000)})
 
             # Pick the highest-risk window for the overlay trigger timestamp.
             best_window = fallback_window
@@ -4727,7 +4834,7 @@ def _analyze_windows(
                 result["reason"] = f"{result['reason']} {guardrail_note}"
             result["model_trace"] = trace
             result = build_forensic_tags_and_summary(result)
-            _emit("verdict", "done", f"Verdict: {result.get('plain_verdict') or result.get('verdict')} (Face-Swap Track {int(float(dual['face_swap_track']) * 100) if dual['face_swap_track'] is not None else 'n/a'}% \u00b7 AI-Gen Track {int(float(dual['ai_track']) * 100) if dual['ai_track'] is not None else 'n/a'}%)")
+            _emit("verdict", "done", f"Verdict: {result.get('plain_verdict') or result.get('verdict')} (Face-Swap Track {int(float(dual['face_swap_track']) * 100) if dual['face_swap_track'] is not None else 'n/a'}% \u00b7 AI-Gen Track {int(float(dual['ai_track']) * 100) if dual['ai_track'] is not None else 'n/a'}%)", {"model": "Verdict", "score": result.get("deepfake_score"), "model_status": str(result.get("verdict") or ""), "latency_ms": None})
             return result
     except Exception as exc:
         logger.warning("Deepfake forensics failed for %s windows %s: %s", url, windows, exc)

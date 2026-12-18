@@ -18,10 +18,15 @@
     abortController: null,
     statusTimers: [],
     elapsedTimer: 0,
+    scanPhaseTimer: 0,
+    scanStartedAt: 0,
+    scanLaunchInFlight: false,
     scanPollTimer: 0,
     streamStatusText: "",
     lastTimeline: null,
     lastDeepfakeAnalysis: null,
+    resultIsDeepfake: null,
+    resultUpdatedAt: 0,
     lightningFiredForScan: false,
     apiKeyValue: "",
     initialized: false
@@ -259,6 +264,22 @@
     els.heroVerdictTitle = document.getElementById("heroVerdictTitle");
     els.heroVerdictSummary = document.getElementById("heroVerdictSummary");
     els.haloImg = document.getElementById("haloImg");
+    els.scanSlot = document.getElementById("scanSlot");
+    els.deepfakeSlot = document.getElementById("deepfakeSlot");
+    els.scanCancelSlot = document.getElementById("scanCancelSlot");
+    els.resultActionSlot = document.getElementById("resultActionSlot");
+    els.resultSecondarySlot = document.getElementById("resultSecondarySlot");
+    els.scanErrorBanner = document.getElementById("scanErrorBanner");
+    els.scanElapsed = document.getElementById("scanElapsed");
+    els.videoPreviewImg = document.getElementById("videoPreviewImg");
+    els.previewFallback = document.getElementById("previewFallback");
+    els.previewFallbackLabel = document.getElementById("previewFallbackLabel");
+    els.badgeCheckIcon = document.getElementById("badgeCheckIcon");
+    els.badgeAlertIcon = document.getElementById("badgeAlertIcon");
+    els.resultStatusCheck = document.getElementById("resultStatusCheck");
+    els.resultStatusAlert = document.getElementById("resultStatusAlert");
+    els.resultSummaryText = document.getElementById("resultSummaryText");
+    els.resultFooterTitle = document.getElementById("resultFooterTitle");
     els.resultChips = document.getElementById("resultChips");
     els.verdictReportList = document.getElementById("verdictReportList");
     els.floatBtn = document.getElementById("floatBtn");
@@ -288,6 +309,11 @@
       clearInterval(state.elapsedTimer);
       state.elapsedTimer = 0;
     }
+    if (state.scanPhaseTimer) {
+      clearInterval(state.scanPhaseTimer);
+      state.scanPhaseTimer = 0;
+    }
+    state.scanStartedAt = 0;
     if (state.scanPollTimer) {
       clearInterval(state.scanPollTimer);
       state.scanPollTimer = 0;
@@ -397,17 +423,118 @@
     }
   }
 
+  function currentResultIsDeepfake() {
+    if (typeof state.resultIsDeepfake === "boolean") {
+      return state.resultIsDeepfake;
+    }
+    var timeline = state.lastTimeline || {};
+    var analysis = state.lastDeepfakeAnalysis || timeline.deepfake_analysis || {};
+    var status = String(analysis.status || "").toUpperCase();
+    var verdict = String(analysis.verdict || "").toUpperCase();
+    var triggers = Array.isArray(timeline.triggers) ? timeline.triggers : [];
+    var hasDeepfakeTrigger = triggers.some(function (t) {
+      return t && t.kind === "deepfake" &&
+        (t.verdict === "FALSE" || t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT");
+    });
+    if (hasDeepfakeTrigger) {
+      return true;
+    }
+    if (timeline.pipeline === "deepfake") {
+      return true;
+    }
+    return status !== "SKIPPED" &&
+      verdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
+      (verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION" ||
+        verdict === "AUTHENTIC" || verdict === "NO_FACE_DETECTED");
+  }
+
+  function appendButtonToSlot(button, slot) {
+    if (button && slot && button.parentNode !== slot) {
+      slot.appendChild(button);
+    }
+  }
+
+  // The 4 static buttons are reparented (listeners/IDs preserved) into the
+  // idle stack, the scanning Cancel slot, or the result status-bar slot.
+  function placeActionButtons(phase) {
+    if (!els.scanBtn || !els.deepfakeBtn) {
+      return;
+    }
+    if (phase === "scanning") {
+      appendButtonToSlot(els.scanBtn, els.scanCancelSlot);
+    } else if (phase === "result") {
+      // Primary = redo of the completed mode; secondary = the other mode,
+      // so neither scan type is ever unreachable from a result screen.
+      if (currentResultIsDeepfake()) {
+        appendButtonToSlot(els.deepfakeBtn, els.resultActionSlot);
+        appendButtonToSlot(els.scanBtn, els.resultSecondarySlot);
+      } else {
+        appendButtonToSlot(els.scanBtn, els.resultActionSlot);
+        appendButtonToSlot(els.deepfakeBtn, els.resultSecondarySlot);
+      }
+    } else {
+      appendButtonToSlot(els.scanBtn, els.scanSlot);
+      appendButtonToSlot(els.deepfakeBtn, els.deepfakeSlot);
+    }
+  }
+
+  function setForensicsVisible(visible) {
+    if (els.forensicsPanel) {
+      els.forensicsPanel.hidden = !visible;
+    }
+  }
+
   function setPopupPhase(phase) {
     var app = document.getElementById("app");
     if (app) {
       app.dataset.phase = phase;
     }
+    if (phase === "idle" || phase === "scanning") {
+      setHeroTone("safe");
+    }
+    placeActionButtons(phase);
+    if (phase === "scanning") {
+      if (!state.scanPhaseTimer) {
+        if (!state.scanStartedAt || state.scanStartedAt > Date.now()) {
+          state.scanStartedAt = Date.now();
+        }
+        if (els.scanElapsed) {
+          els.scanElapsed.textContent = "0:00";
+        }
+        state.scanPhaseTimer = setInterval(function () {
+          if (els.scanElapsed && state.scanStartedAt) {
+            els.scanElapsed.textContent = formatTime(Math.floor((Date.now() - state.scanStartedAt) / 1000));
+          }
+        }, 250);
+      }
+    } else if (state.scanPhaseTimer) {
+      clearInterval(state.scanPhaseTimer);
+      state.scanPhaseTimer = 0;
+      state.scanStartedAt = 0;
+    }
   }
 
-  function setHeroTheme(theme) {
+  function setHeroTone(theme) {
+    var danger = theme === "danger";
     if (els.heroCard) {
-      els.heroCard.dataset.theme = theme === "danger" ? "danger" : "safe";
+      els.heroCard.dataset.tone = danger ? "crimson" : "emerald";
     }
+    // SVG elements: the hidden IDL property does not reflect to the
+    // attribute in every engine, so toggle the attribute explicitly
+    // (and the property too, for DOM stubs without removeAttribute).
+    function setSvgHidden(el, hide) {
+      if (!el) return;
+      if (hide) {
+        if (typeof el.setAttribute === "function") el.setAttribute("hidden", "");
+      } else if (typeof el.removeAttribute === "function") {
+        el.removeAttribute("hidden");
+      }
+      el.hidden = hide;
+    }
+    setSvgHidden(els.badgeCheckIcon, danger);
+    setSvgHidden(els.badgeAlertIcon, !danger);
+    setSvgHidden(els.resultStatusCheck, danger);
+    setSvgHidden(els.resultStatusAlert, !danger);
   }
 
   function renderResultChips() {
@@ -456,13 +583,19 @@
     chips.slice(0, 8).forEach(function (chip, index) {
       var el = document.createElement("div");
       el.className = "df-chip is-" + chip.kind;
-      el.style.animationDelay = String(index * 60) + "ms";
-      el.textContent = chip.text;
+      el.style.animationDelay = String(index * 55) + "ms";
+      el.appendChild(document.createTextNode(chip.text));
+      var icon = document.createElement("span");
+      icon.className = "df-chip-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.textContent = chip.kind === "risk" ? "!" : chip.kind === "safe" ? "\u2713" : "\u2022";
+      el.appendChild(icon);
       container.appendChild(el);
     });
   }
 
   function resetForensics() {
+    setForensicsVisible(false);
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "idle";
     }
@@ -576,6 +709,7 @@
   }
 
   function setForensicsAnalyzing() {
+    setForensicsVisible(true);
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "loading";
     }
@@ -619,7 +753,12 @@
     triggerDoomLightning();
   }
 
-  function renderVerdictReport(timeline) {
+  function renderVerdictReport(timeline, meta) {
+    var updatedAt = meta && Number(meta.updatedAt) ? Number(meta.updatedAt) : Date.now();
+    if (state.resultUpdatedAt && updatedAt < state.resultUpdatedAt) {
+      return;
+    }
+    state.resultUpdatedAt = updatedAt;
     state.lastTimeline = timeline || null;
     var panel = els.verdictReportPanel;
     var pill = els.verdictSummaryPill;
@@ -652,6 +791,7 @@
       dfVerdict === "AUTHENTIC" ||
       dfVerdict === "NO_FACE_DETECTED" ||
       (isDeepfake && !triggers.some(function (t) { return t && t.kind !== "deepfake"; }));
+    state.resultIsDeepfake = Boolean(isDeepfake || isDeepfakePipeline);
 
     if (hasFalse || isDeepfake) {
       pill.textContent = isDeepfake ? "DEEPFAKE / FALSE" : "FALSE CLAIMS";
@@ -673,21 +813,37 @@
       pill.dataset.kind = "safe";
     }
 
-    setHeroTheme(pill.dataset.kind === "danger" ? "danger" : "safe");
-    if (els.haloImg) {
-      var haloFile = "assets/icon.svg";
-      if (isDeepfake) haloFile = "assets/stickers/doom_context.png";
-      else if (hasFalse) haloFile = "assets/stickers/hulk_no_cap.png";
-      else if (hasMisleading) haloFile = "assets/stickers/tony_dont_lie.png";
-      else if (hasVerified) haloFile = "assets/stickers/verified_shield.png";
-      els.haloImg.src = haloFile;
-    }
+    setHeroTone(pill.dataset.kind === "danger" ? "danger" : "safe");
+    var hasDeepfakeResult = isDeepfakePipeline || isDeepfake ||
+      (dfStatus !== "" && dfStatus !== "SKIPPED" && dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE");
+    setForensicsVisible(hasDeepfakeResult);
     if (els.heroVerdictTitle) {
-      els.heroVerdictTitle.textContent = String(pill.textContent || "");
+      els.heroVerdictTitle.textContent = isDeepfake
+        ? "Heads up! Deepfake detected!"
+        : (hasFalse || hasMisleading)
+          ? "Hold on! Misleading claims found!"
+          : "Woohoo! This video checks out!";
     }
     if (els.heroVerdictSummary) {
-      var heroSummary = df.plain_reason || df.reason || (triggers[0] && triggers[0].explanation) || "";
-      els.heroVerdictSummary.textContent = heroSummary ? String(heroSummary) : "";
+      if (triggers.length) {
+        els.heroVerdictSummary.textContent =
+          "We checked " + triggers.length + " claim" + (triggers.length === 1 ? "" : "s") + " across this video";
+      } else {
+        var heroSummary = df.plain_reason || df.reason || "No claims flagged in this video.";
+        els.heroVerdictSummary.textContent = String(heroSummary);
+      }
+    }
+    // Timeline just changed: make sure the result-bar pill holds the right
+    // button even if setBusy(false) ran before this render (background scans).
+    var resultPhaseApp = document.getElementById("app");
+    placeActionButtons(resultPhaseApp ? resultPhaseApp.dataset.phase : "result");
+    if (!state.busy) {
+      if (els.scanBtnLabel) {
+        els.scanBtnLabel.textContent = currentResultIsDeepfake() ? "Scan the facts \u2192" : "Scan again \u2192";
+      }
+      if (els.deepfakeBtnLabel) {
+        els.deepfakeBtnLabel.textContent = currentResultIsDeepfake() ? "Scan Face Again \u2192" : "Deepfake Detection \u2192";
+      }
     }
     renderResultChips();
 
@@ -875,7 +1031,7 @@
 
     var title = document.createElement("strong");
     title.textContent = "DOOMFILTER \u00b7 PORTABLE SHIELD (DRAG ME)";
-    title.style.color = "#39ff14";
+    title.style.color = "#22c55e";
     title.style.fontSize = "11px";
     title.style.letterSpacing = "0.08em";
 
@@ -923,7 +1079,7 @@
     if (hasDeepfakeResult) {
       var dfRow = document.createElement("div");
       dfRow.textContent = "Deepfake Forensics: " + dfVerdict.replace(/_/g, " ") + " (" + scoreStr + ")";
-      dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
+      dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#22c55e";
       dfRow.style.fontWeight = "600";
       body.appendChild(dfRow);
       if (df.plain_reason) {
@@ -962,7 +1118,7 @@
         var tag = document.createElement("div");
         tag.textContent = "[" + String(t.verdict || "INFO") + "] " + (t.headline || "");
         tag.style.fontWeight = "700";
-        tag.style.color = (t.verdict === "VERIFIED") ? "#39ff14" : "#FB7185";
+        tag.style.color = (t.verdict === "VERIFIED") ? "#22c55e" : "#FB7185";
         card.appendChild(tag);
 
         if (t.explanation) {
@@ -992,7 +1148,7 @@
               borderRadius: "6px",
               background: "rgba(34, 197, 94, 0.12)",
               border: "1px solid rgba(34, 197, 94, 0.45)",
-              color: "#39ff14",
+              color: "#22c55e",
               fontSize: "12.5px",
               fontWeight: "700",
               textDecoration: "none"
@@ -1058,6 +1214,12 @@
       verdict === "SUSPICIOUS_MANIPULATION";
     els.forensicsPanel.dataset.state = status ? status.toLowerCase() : "unknown";
     els.forensicsPanel.dataset.risk = risk ? "true" : "false";
+    // Fact-check placeholders (SKIPPED / DISABLED_FOR_FACTCHECK_MODE) and
+    // empty analysis are not deepfake results: keep the panel hidden.
+    setForensicsVisible(
+      status === "COMPLETED" || status === "RUNNING" || status === "FAILED" ||
+      (verdict !== "" && verdict !== "UNKNOWN" && verdict !== "DISABLED_FOR_FACTCHECK_MODE")
+    );
 
     var stateText = verdict && verdict !== "UNKNOWN" ? verdict.replace(/_/g, " ") : status || "NOT RUN";
     els.forensicsState.textContent = stateText;
@@ -1093,7 +1255,7 @@
       els.lipSyncValue.dataset.kind = "unknown";
     }
     renderForensicTags(analysis);
-    setHeroTheme(risk ? "danger" : "safe");
+    setHeroTone(risk ? "danger" : "safe");
     renderResultChips();
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
@@ -1114,9 +1276,10 @@
   function syncControls() {
     var info = state.tabInfo;
     var scanning = state.busy && state.activeAction === "scan";
-    // While a scan is running the Scan button becomes Cancel Scan, so it must
-    // stay enabled; the deepfake action still waits for the scan to finish.
-    els.scanBtn.disabled = !info.scanSupported || (state.busy && !scanning);
+    // While any run is active the Scan button becomes Cancel Scan (in the
+    // scanning hero), so it must stay enabled for both scan and deepfake;
+    // the deepfake action still waits for the run to finish.
+    els.scanBtn.disabled = !state.busy && !info.scanSupported;
     els.deepfakeBtn.disabled = state.busy || !(info.deepfakeSupported || info.scanSupported);
     if (els.floatBtn) {
       els.floatBtn.disabled = !state.lastTimeline;
@@ -1178,6 +1341,9 @@
 
   function setBusy(busy, action) {
     state.busy = Boolean(busy);
+    if (!state.busy) {
+      state.scanLaunchInFlight = false;
+    }
     state.activeAction = state.busy ? action || null : null;
     var scanning = state.busy && action === "scan";
     var detecting = state.busy && action === "deepfake";
@@ -1198,14 +1364,27 @@
     } else if (!state.busy) {
       resetDeepfakeProgress();
     }
-    els.scanBtnLabel.textContent = scanning ? "Cancel Scan \u2715" : "Scan the facts";
-    setPopupPhase(state.busy ? "scanning" : (state.lastTimeline || state.lastDeepfakeAnalysis ? "result" : "idle"));
-    if (scanning) {
+    var phase = state.busy ? "scanning" : (state.lastTimeline || state.lastDeepfakeAnalysis ? "result" : "idle");
+    var busyDeepfake = phase === "result" && currentResultIsDeepfake();
+    if (scanning || detecting) {
+      els.scanBtnLabel.textContent = "Cancel Scan";
+    } else if (busyDeepfake) {
+      els.scanBtnLabel.textContent = "Scan the facts \u2192";
+    } else if (phase === "result") {
+      els.scanBtnLabel.textContent = "Scan again \u2192";
+    } else {
+      els.scanBtnLabel.textContent = "Scan the facts";
+    }
+    if (state.busy && action === "scan") {
+      setForensicsVisible(false);
+    }
+    setPopupPhase(phase);
+    if (scanning || detecting) {
       if (typeof els.scanBtn.setAttribute === "function") els.scanBtn.setAttribute("aria-label", "Cancel active scan");
     } else if (typeof els.scanBtn.removeAttribute === "function") {
       els.scanBtn.removeAttribute("aria-label");
     }
-    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Deepfake Detection";
+    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : (busyDeepfake ? "Scan Face Again \u2192" : (phase === "result" ? "Deepfake Detection \u2192" : "Deepfake Detection"));
     syncControls();
   }
 
@@ -1292,14 +1471,53 @@
     els.pipelineLog.scrollTop = els.pipelineLog.scrollHeight;
   }
 
+  function updatePreviewThumbnail(rawUrl) {
+    if (!els.videoPreviewImg) {
+      return;
+    }
+    var videoId = null;
+    try {
+      videoId = extractYouTubeId(new URL(rawUrl));
+    } catch (error) {
+      videoId = null;
+    }
+    if (videoId) {
+      els.videoPreviewImg.src = "https://i.ytimg.com/vi/" + encodeURIComponent(videoId) + "/hqdefault.jpg";
+      els.videoPreviewImg.hidden = false;
+      if (els.previewFallback) {
+        els.previewFallback.hidden = true;
+      }
+    } else {
+      els.videoPreviewImg.hidden = true;
+      els.videoPreviewImg.removeAttribute("src");
+      if (els.previewFallback) {
+        els.previewFallback.hidden = false;
+      }
+      if (els.previewFallbackLabel) {
+        els.previewFallbackLabel.textContent =
+          state.tabInfo && state.tabInfo.platformLabel ? state.tabInfo.platformLabel + " preview unavailable" : "Video preview";
+      }
+    }
+  }
+
   function renderTab() {
     var tab = state.activeTab;
     var rawUrl = tab && typeof tab.url === "string" ? tab.url : "";
-    els.tabUrl.textContent = cleanTabTitle(tab, rawUrl);
+    var cleanTitle = cleanTabTitle(tab, rawUrl);
+    els.tabUrl.textContent = cleanTitle;
     els.tabUrl.title = rawUrl || "";
+    if (els.resultFooterTitle) {
+      els.resultFooterTitle.textContent = cleanTitle;
+      els.resultFooterTitle.title = rawUrl || "";
+    }
+    if (els.resultSummaryText) {
+      els.resultSummaryText.textContent = cleanTitle;
+      els.resultSummaryText.title = rawUrl || "";
+    }
     els.platformPill.textContent = state.tabInfo.platformLabel;
     els.platformPill.dataset.kind = state.tabInfo.platform;
     els.platformPill.dataset.ready = state.tabInfo.scanSupported ? "true" : "false";
+    updatePreviewThumbnail(rawUrl);
   }
 
   function friendlyError(error) {
@@ -1977,14 +2195,28 @@
         return finishPanelSegments(viewModelSegments.length ? viewModelSegments : legacy, 4);
       }
       async function harvestTranscriptPanel(panelVideoId) {
-        var existing = parseTranscriptPanelDom();
-        if (existing.length >= 3) {
-          return existing;
-        }
         var savedY = window.scrollY || 0;
         var openedByUs = false;
         var harvestClassAdded = false;
+        // Hide every transcript engagement panel BEFORE touching the DOM so
+        // the user never sees the native panel flash open (or stay open).
+        var hideStyle = null;
         try {
+          hideStyle = document.createElement("style");
+          hideStyle.id = "doomfilter-hide-transcript-style";
+          hideStyle.textContent =
+            'ytd-engagement-panel-section-list-renderer[target-id*="transcript"], ' +
+            '#panels ytd-engagement-panel-section-list-renderer[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"] ' +
+            '{ opacity: 0 !important; pointer-events: none !important; position: fixed !important; ' +
+            'top: 0 !important; right: 0 !important; width: 1px !important; height: 1px !important; ' +
+            'overflow: hidden !important; z-index: -9999 !important; }';
+          (document.head || document.documentElement).appendChild(hideStyle);
+        } catch (styleError) { /* class-based park below still applies */ }
+        try {
+          var existing = parseTranscriptPanelDom();
+          if (existing.length >= 3) {
+            return existing;
+          }
           document.documentElement.classList.add("doomfilter-transcript-harvest");
           harvestClassAdded = true;
           function findTranscriptButton() {
@@ -2014,7 +2246,7 @@
           } catch (clickError) {
             return [];
           }
-          var harvestDeadline = Date.now() + 4000;
+          var harvestDeadline = Date.now() + 1800;
           while (Date.now() < harvestDeadline) {
             var domSegments = parseTranscriptPanelDom();
             if (domSegments.length >= 3) {
@@ -2036,15 +2268,34 @@
           return parseTranscriptPanelDom();
         } finally {
           if (openedByUs) {
-            var panelNow = findTranscriptPanel();
-            var closeBtn = panelNow ? panelNow.querySelector('#visibility-button button, button[aria-label*="Close" i]') : null;
-            if (!closeBtn) {
-              closeBtn = document.querySelector('button[aria-label*="Close transcript" i]')
-                || document.querySelector('ytd-engagement-panel-section-list-renderer button[aria-label*="Close" i]');
-            }
-            if (closeBtn) {
-              try { closeBtn.click(); } catch (closeError) { /* ignore */ }
-            }
+            // Close EVERY matching close affordance, then force-hide as a
+            // backup — a single missed button used to leave the panel open.
+            var closeSelectors = [
+              'button[aria-label*="Close transcript" i]',
+              '#visibility-button button',
+              'ytd-engagement-panel-title-header-renderer #visibility-button button'
+            ];
+            var clickedClose = {};
+            closeSelectors.forEach(function (sel) {
+              var buttons = [];
+              try { buttons = Array.prototype.slice.call(document.querySelectorAll(sel)); } catch (selError) { buttons = []; }
+              buttons.forEach(function (btn) {
+                if (clickedClose[btn.__doomfilterCloseKey || (btn.__doomfilterCloseKey = String(Math.random()))]) {
+                  return;
+                }
+                clickedClose[btn.__doomfilterCloseKey] = true;
+                try { btn.click(); } catch (closeError) { /* ignore */ }
+              });
+            });
+            try {
+              document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id*="transcript"]').forEach(function (panel) {
+                panel.setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_HIDDEN");
+              });
+            } catch (hideError) { /* ignore */ }
+            await new Promise(function (resolve) { setTimeout(resolve, 120); });
+          }
+          if (hideStyle) {
+            try { hideStyle.remove(); } catch (styleRemoveError) { /* ignore */ }
           }
           if (harvestClassAdded) {
             try { document.documentElement.classList.remove("doomfilter-transcript-harvest"); } catch (classError) { /* ignore */ }
@@ -2130,7 +2381,7 @@
           }
           var ccWasOn = Boolean(ccButton && ccButton.getAttribute("aria-pressed") === "true");
           if (ccButton) {
-            var mintDeadline = Date.now() + 2000;
+            var mintDeadline = Date.now() + 1200;
             try {
               document.documentElement.classList.add("doomfilter-cc-minting");
               var playerEl = document.getElementById("movie_player");
@@ -2379,12 +2630,12 @@
       var timedOut = new Promise(function (resolve) {
         setTimeout(function () {
           resolve(null);
-        }, 10000);
+        }, 6000);
       });
       var result = await Promise.race([injection, timedOut]);
       var elapsedMs = Date.now() - startedAt;
       if (!result) {
-        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-10s", elapsedMs: elapsedMs };
+        return { segments: [], source: "failed", debugReason: "tier1+2-timeout-6s", elapsedMs: elapsedMs };
       }
       var payload = result && result[0] ? result[0].result : null;
       if (!payload) {
@@ -2521,14 +2772,15 @@
   function attachToBackgroundScan(tab, existingState) {
     var seq = ++state.actionSeq;
     clearStatusTimers();
+    // Hydrate the scanning elapsed timer from the persisted scan start so
+    // reopening mid-scan shows true elapsed time, not 0:00.
+    var persistedStart = Number(existingState && existingState.startedAt || 0);
+    var scanStartedAt = persistedStart && persistedStart <= Date.now() ? persistedStart : Date.now();
+    state.scanStartedAt = scanStartedAt;
     setBusy(true, "scan");
     if (existingState) {
       applyScanState(existingState, seq);
     }
-    // Elapsed timer must survive popup close/reopen: anchor it to the scan's
-    // persisted start time, not to this (re)attach moment.
-    var persistedStart = Number(existingState && existingState.startedAt || 0);
-    var scanStartedAt = persistedStart && persistedStart <= Date.now() ? persistedStart : Date.now();
     state.elapsedTimer = setInterval(function () {
       if (seq !== state.actionSeq || !state.busy) {
         return;
@@ -2572,13 +2824,18 @@
     }
     stopScanPoll();
     clearStatusTimers();
-    setBusy(false, null);
     if (scanState.status === "complete") {
       // Fact-check pipeline only: never mix in deepfake state here.
+      // Render BEFORE setBusy(false): lastTimeline must exist when the
+      // phase is computed, or a reopened popup drops back to idle and the
+      // result (with its Redo pill) never shows.
       renderVerdictReport({
         triggers: Array.isArray(scanState.triggers) ? scanState.triggers : [],
         deepfake_analysis: null
-      });
+      }, { updatedAt: scanState.updatedAt });
+      setBusy(false, null);
+      setPopupPhase("result");
+      placeActionButtons("result");
       maybeFireLightning();
       var count = Number(scanState.totalTriggers || scanState.armed || 0);
       setStatus(
@@ -2590,7 +2847,9 @@
             : "")
       );
     } else {
+      setBusy(false, null);
       setStatus("error", "Scan failed", scanState.detail || "Background scan failed.");
+      showScanError(scanState.detail || "Background scan failed.");
     }
   }
 
@@ -2618,7 +2877,64 @@
     state.scanPollTimer = setInterval(tick, 700);
   }
 
+  function notifyTabScanSignal(tabId, type) {
+    try {
+      if (tabId && ext.tabs && typeof ext.tabs.sendMessage === "function") {
+        var pending = ext.tabs.sendMessage(tabId, { type: type });
+        if (pending && typeof pending.catch === "function") pending.catch(function () {});
+      }
+    } catch (error) { /* content script may not be injected yet; progress will mount the pill */ }
+  }
+
+  function notifyScanStarted(tab) {
+    try {
+      if (!tab || !tab.id || !ext.tabs || typeof ext.tabs.sendMessage !== "function") return;
+      var videoId = null;
+      try { videoId = extractYouTubeId(new URL(tab.url)); } catch (error) { videoId = null; }
+      var pending = ext.tabs.sendMessage(tab.id, {
+        type: "DOOMFILTER_SCAN_STARTED",
+        url: tab.url || "",
+        videoId: videoId
+      });
+      if (pending && typeof pending.catch === "function") pending.catch(function () {});
+    } catch (error) { /* ambient: background progress mounts the pill regardless */ }
+  }
+
+  function notifyScanEnded(tabId) {
+    notifyTabScanSignal(tabId, "DOOMFILTER_SCAN_ENDED");
+  }
+
+  function showScanError(message) {
+    if (els.scanErrorBanner) {
+      els.scanErrorBanner.textContent = String(message || "Scan failed.");
+      els.scanErrorBanner.hidden = false;
+    }
+  }
+
+  function clearScanError() {
+    if (els.scanErrorBanner) {
+      els.scanErrorBanner.textContent = "";
+      els.scanErrorBanner.hidden = true;
+    }
+  }
+
+  function revertScanLaunch(message) {
+    state.scanLaunchInFlight = false;
+    notifyScanEnded(state.activeTab && state.activeTab.id);
+    setBusy(false, null);
+    showScanError(message);
+    renderPipelineSteps([{
+      step_id: "scan",
+      status: "error",
+      message: String(message || "Scan could not start."),
+      elapsed_sec: 0
+    }]);
+    setStatus("error", "Scanning stopped", String(message || "Scan could not start."));
+  }
+
   function cancelActiveScan() {
+    state.scanLaunchInFlight = false;
+    notifyScanEnded(state.activeTab && state.activeTab.id);
     state.actionSeq += 1;
     clearStatusTimers();
     stopScanPoll();
@@ -2652,22 +2968,46 @@
 
   async function handleScanClick() {
     if (state.busy) {
-      // Click-while-scanning is the Cancel affordance (busy label reads
-      // "Cancel Scan"; progress label may overwrite it per-part).
-      if (state.activeAction === "scan") {
-        cancelActiveScan();
-      }
+      // Click-while-scanning is the Cancel affordance: the reparented
+      // #scanBtn reads "Cancel Scan" for both scan and deepfake runs, and
+      // cancelActiveScan stops either transport. This also covers a cancel
+      // during the pre-flight launch below (busy is set synchronously).
+      cancelActiveScan();
       return;
+    }
+    if (state.scanLaunchInFlight) {
+      return;
+    }
+    // Instant launch (0ms): flip to scanning synchronously BEFORE any
+    // await so the hero expands and the bloom/timer start within one
+    // frame. Transcript harvest + transport selection run behind it.
+    var launchSeq = ++state.actionSeq;
+    state.scanLaunchInFlight = true;
+    clearScanError();
+    setHeroTone("emerald");
+    setPopupPhase("scanning");
+    setBusy(true, "scan");
+    setStatus("loading", "Scanning video...", "Collecting transcript and starting the scan...");
+    function launchAborted() {
+      return launchSeq !== state.actionSeq || !state.scanLaunchInFlight;
     }
     var tab = state.activeTab;
     var info = state.tabInfo;
-    if (!tab || typeof tab.url !== "string" || !info.scanSupported) {
-      setStatus("error", "Open a video first", info.detail || "This tab can't be scanned.");
+    if (!tab || typeof tab.url !== "string") {
+      revertScanLaunch("Open a video first");
+      return;
+    }
+    // Non-blocking: mount the on-video scan badge immediately, in parallel
+    // with the transcript harvest below.
+    notifyScanStarted(tab);
+    if (!info.scanSupported) {
+      revertScanLaunch(info.detail || "This tab can't be scanned.");
       return;
     }
     var extensionTranscript;
     try {
       await ensureContentScript(tab.id);
+      if (launchAborted()) return;
       // Collect the rescue transcript once, before choosing a transport, so
       // the background worker and the popup-stream fallback send the same hint.
       try {
@@ -2675,15 +3015,18 @@
       } catch (hintError) {
         extensionTranscript = null;
       }
+      if (launchAborted()) return;
       // Reuse a live background scan for this tab/URL instead of aborting it
       // with a duplicate START_SCAN (the classic "Scan cancelled." loop when
       // the popup is reopened mid-scan).
       var existingScan = await fetchBackgroundScanState(tab.id);
+      if (launchAborted()) return;
       if (
         isLiveBackgroundScan(existingScan) &&
         existingScan.url === canonicalizeScanUrl(state.resolvedVideoUrl || tab.url)
       ) {
         console.log("[DoomFilter] scan transport: background (resuming)", existingScan.url);
+        state.scanLaunchInFlight = false;
         attachToBackgroundScan(tab, existingScan);
         return;
       }
@@ -2702,12 +3045,27 @@
         scanMessage.transcript_hint_debug = debugLabelForHint(extensionTranscript);
       }
       var resp = await ext.runtime.sendMessage(scanMessage);
+      if (launchAborted()) {
+        // Cancelled while START_SCAN was in flight: the background may
+        // already have started it, so explicitly cancel there too.
+        try {
+          var cancelPending = ext.runtime.sendMessage({
+            type: "DOOMFILTER_CANCEL_SCAN",
+            tabId: tab.id
+          });
+          if (cancelPending && typeof cancelPending.catch === "function") cancelPending.catch(function () {});
+        } catch (error) { /* background may be asleep; local cancel already applied */ }
+        return;
+      }
       if (!resp || !resp.ok) {
         throw new Error("background unavailable");
       }
+      state.scanLaunchInFlight = false;
       console.log("[DoomFilter] scan transport: background", scanMessage.url);
     } catch (bgErr) {
-      return handleScanClickDirect(false, extensionTranscript);
+      if (launchAborted()) return;
+      state.scanLaunchInFlight = false;
+      return handleScanClickDirect(true, extensionTranscript);
     }
     var seq = ++state.actionSeq;
     clearStatusTimers();
@@ -3020,6 +3378,7 @@
       }
       clearStatusTimers();
       setStatus("error", "Scan failed", friendlyError(error));
+      showScanError(friendlyError(error));
     } finally {
       clearStatusTimers();
       if (seq === state.actionSeq) {
@@ -3232,6 +3591,15 @@
       var analysis = saved.data.deepfake_analysis;
       state.lastDeepfakeAnalysis = analysis;
       renderForensics(analysis);
+      var restoredTriggers = Array.isArray(saved.data.triggers)
+        ? saved.data.triggers
+        : (saved.data.deepfake_trigger ? [saved.data.deepfake_trigger] : []);
+      renderVerdictReport({
+        pipeline: "deepfake",
+        deepfake_analysis: analysis,
+        triggers: restoredTriggers
+      }, { updatedAt: saved.updatedAt });
+      setBusy(false, null);
       setStatus(
         "success",
         "Deepfake check ready: " + String(analysis.verdict || "UNKNOWN").replace(/_/g, " "),
@@ -3536,6 +3904,9 @@
       setBusy(false, null);
       state.resolvedVideoUrl = null;
       state.lastTimeline = null;
+      state.resultIsDeepfake = null;
+      state.resultUpdatedAt = 0;
+      clearScanError();
       setPopupPhase("idle");
       if (els.verdictReportPanel) {
         els.verdictReportPanel.hidden = true;
@@ -3662,6 +4033,15 @@
     els.deepfakeBtn.addEventListener("click", function () {
       handleDeepfakeClick();
     });
+
+    if (els.videoPreviewImg) {
+      els.videoPreviewImg.addEventListener("error", function () {
+        els.videoPreviewImg.hidden = true;
+        if (els.previewFallback) {
+          els.previewFallback.hidden = false;
+        }
+      });
+    }
 
     if (els.floatBtn) {
       els.floatBtn.addEventListener("click", async function () {

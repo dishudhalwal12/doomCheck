@@ -76,6 +76,100 @@
     }
   }
 
+  // --- OpenCV live-tracking relay (content.js <-> backend, via long-lived
+  // port) ------------------------------------------------------------------
+  // The page CSP cannot fetch 127.0.0.1 directly, so the content HUD
+  // streams INIT/FRAME messages here and we POST them to the dedicated
+  // /track-opencv/* endpoints, posting INIT_OK/BOX/ERROR straight back.
+  // Disconnect (tab close, HUD teardown) always closes the server session.
+  var trackApiKeyPromise = null;
+  function trackApiKey() {
+    if (!trackApiKeyPromise) {
+      trackApiKeyPromise = (async function () {
+        try {
+          if (ext.storage && ext.storage.local) {
+            var stored = await ext.storage.local.get({ doomfilterApiKey: "" });
+            return String((stored && stored.doomfilterApiKey) || "");
+          }
+        } catch (error) { /* fall through to keyless */ }
+        return "";
+      })();
+    }
+    return trackApiKeyPromise;
+  }
+
+  async function callTrackEndpoint(path, body) {
+    var headers = { "Content-Type": "application/json" };
+    var apiKey = await trackApiKey();
+    if (apiKey) headers["X-API-Key"] = apiKey;
+    var response = await fetch(BACKEND_URL + path, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(body),
+      cache: "no-store"
+    });
+    var data = null;
+    try { data = await response.json(); } catch (error) { data = null; }
+    if (!response.ok) {
+      throw new Error((data && data.detail) || ("HTTP " + response.status));
+    }
+    return data || {};
+  }
+
+  if (ext.runtime && typeof ext.runtime.onConnect === "object" && ext.runtime.onConnect && typeof ext.runtime.onConnect.addListener === "function") {
+    ext.runtime.onConnect.addListener(function (port) {
+      if (!port || port.name !== "doomfilter-opencv-track") {
+        return;
+      }
+      var sessionId = null;
+      function safePost(message) {
+        try { port.postMessage(message); } catch (error) { /* port already gone */ }
+      }
+      function postError(error) {
+        safePost({ type: "ERROR", error: String((error && error.message) || error) });
+      }
+      if (port.onMessage && typeof port.onMessage.addListener === "function") {
+        port.onMessage.addListener(function (message) {
+          if (!message || typeof message !== "object") return;
+          if (message.type === "INIT") {
+            callTrackEndpoint("/track-opencv/init", {
+              frame_b64: String(message.frame_b64 || ""),
+              crop_box: message.crop_box || null
+            }).then(function (data) {
+              sessionId = data.session_id || sessionId;
+              safePost(Object.assign({ type: "INIT_OK" }, data));
+            }).catch(postError);
+          } else if (message.type === "FRAME") {
+            var frameSessionId = message.session_id || sessionId;
+            callTrackEndpoint("/track-opencv/update", {
+              session_id: frameSessionId || "",
+              frame_b64: String(message.frame_b64 || "")
+            }).then(function (data) {
+              safePost(Object.assign({ type: "BOX", session_id: frameSessionId || null }, data));
+            }).catch(postError);
+          } else if (message.type === "CLOSE") {
+            var closeSessionId = message.session_id || sessionId;
+            sessionId = null;
+            if (closeSessionId) {
+              callTrackEndpoint("/track-opencv/close", { session_id: closeSessionId })
+                .then(function () { safePost({ type: "CLOSED", session_id: closeSessionId }); })
+                .catch(function () {});
+            }
+          }
+        });
+      }
+      if (port.onDisconnect && typeof port.onDisconnect.addListener === "function") {
+        port.onDisconnect.addListener(function () {
+          if (sessionId) {
+            var orphanSessionId = sessionId;
+            sessionId = null;
+            callTrackEndpoint("/track-opencv/close", { session_id: orphanSessionId }).catch(function () {});
+          }
+        });
+      }
+    });
+  }
+
   function notifyTab(tabId, message) {
     if (!tabId || !ext.tabs || typeof ext.tabs.sendMessage !== "function") return;
     try {
@@ -94,6 +188,12 @@
     }
     var controller = new AbortController();
     activeScans.set(tabId, controller);
+    // Rescan hygiene: drop the previous timeline/markers/HUD cards on the
+    // tab before this scan arms anything new (no stale higher-id markers).
+    notifyTab(tabId, {
+      type: "DOOMFILTER_CLEAR_TIMELINE",
+      videoId: videoIdFromUrl(url || "")
+    });
     var heartbeatTimer = null;
 
     // MV3 keepalive: Chrome terminates idle service workers after ~30s even
@@ -402,12 +502,20 @@
       try { event = JSON.parse(line); } catch (error) { return null; }
       if (!event || typeof event !== "object") return null;
       if (event.type === "step") {
-        collectedSteps.push({
+        var step = {
           step_id: String(event.step_id || ""),
           status: String(event.status || "running"),
           message: String(event.message || ""),
           elapsed_sec: Number(event.elapsed_sec) || 0
-        });
+        };
+        // Structured fields (model/score/latency/face_boxes) ride along so
+        // the content HUD renders live telemetry without parsing prose.
+        if (event.model !== null && typeof event.model !== "undefined") step.model = String(event.model);
+        if (typeof event.score === "number") step.score = event.score;
+        if (event.model_status) step.model_status = String(event.model_status);
+        if (typeof event.latency_ms === "number") step.latency_ms = event.latency_ms;
+        if (Array.isArray(event.face_boxes)) step.face_boxes = event.face_boxes;
+        collectedSteps.push(step);
         if (collectedSteps.length > 40) collectedSteps.splice(0, collectedSteps.length - 40);
         state.updatedAt = Date.now();
         persistDeepfake(state, null).catch(function () {});
@@ -679,7 +787,7 @@
       var path = document.createElementNS(svgNS, "path");
       path.setAttribute("d", "M78 0 L68 28 L77 32 L62 68 L71 72 L55 100");
       path.setAttribute("fill", "none");
-      path.setAttribute("stroke", "#39ff14");
+      path.setAttribute("stroke", "#22c55e");
       path.setAttribute("stroke-width", "0.8");
       svg.appendChild(path);
       fx.appendChild(svg);
@@ -726,7 +834,7 @@
     titleEl.textContent = verdict ? title + " \u00b7 " + verdict : title;
     titleEl.style.fontSize = "13px";
     titleEl.style.letterSpacing = "0.04em";
-    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#39ff14" : "#F5F5F7";
+    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#22c55e" : "#F5F5F7";
 
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";

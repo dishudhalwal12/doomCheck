@@ -1916,7 +1916,10 @@ def verify_clip_authenticity_context(
             {"role": "system", "content": _SEMANTIC_SYSTEM},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ]
-        parsed = _chat_json(client, fast_config, messages, max_tokens=400, temperature=0.0, phase="phase2")
+        # 1600 (not 400): reasoning tokens share this cap and routinely
+        # burned the old 400 budget, truncating every semantic verdict to
+        # empty content + a wasted retry variant (finish_reason=length).
+        parsed = _chat_json(client, fast_config, messages, max_tokens=1600, temperature=0.0, phase="phase2")
         verdict = str(parsed.get("verdict") or "").strip().upper()
         if verdict not in SEMANTIC_VERDICT_RISKS:
             verdict = "UNVERIFIED_OR_NEUTRAL"

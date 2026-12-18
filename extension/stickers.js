@@ -114,10 +114,31 @@
     VERIFIED_SHIELD: "verified_shield.png"
   };
 
+  // Real custom artwork (normalized 512x512 RGBA in assets/stickers/),
+  // routed 1:1 by sticker key: verified -> VERIFIED/AUTHENTIC verdicts,
+  // no_cap -> FALSE/DEEPFAKE_DETECTED, misleading -> MISLEADING/
+  // SUSPICIOUS_MANIPULATION, doom_real -> OUT_OF_CONTEXT + scanning
+  // circle. If a custom PNG fails to load, content.js falls back to the
+  // bundled per-verdict PNG above, then to the inline SVG sticker.
+  var CUSTOM_PNG_BY_STICKER = {
+    VERIFIED_SHIELD: "verified_custom.png",
+    HULK_NO_CAP: "no_cap_custom.png",
+    TONY_DONT_LIE: "misleading_custom.png",
+    DOOM_CONTEXT: "doom_real.png"
+  };
+
+  var CONDITIONAL_PNG_FILES = {
+    VERIFIED: "verified_custom.png",
+    NOT_VERIFIED: "no_cap_custom.png",
+    SCANNING: "doom_real.png"
+  };
+
   global.DoomFilterStickers = Object.freeze({
     names: Object.freeze(Object.keys(STICKER_SVGS)),
     labels: Object.freeze(STICKER_LABELS),
     pngFiles: Object.freeze(STICKER_PNG_FILES),
+    conditionalFiles: Object.freeze(CONDITIONAL_PNG_FILES),
+    customFiles: Object.freeze(CUSTOM_PNG_BY_STICKER),
     has: function (name) {
       return Object.prototype.hasOwnProperty.call(STICKER_SVGS, name);
     },

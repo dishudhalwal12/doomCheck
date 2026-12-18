@@ -85,7 +85,9 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "assets/stickers/*.png"
+        "assets/stickers/*.png",
+        "assets/icon.svg",
+        "assets/icon-mark.svg"
       ],
       "matches": [
         "<all_urls>"
