@@ -36,16 +36,42 @@ Naive detectors fail on real TV footage for mundane reasons. Broadcast clips get
 
 So Doom Check keeps separate tracks for separate jobs and requires agreement before it convicts anything.
 
-- **Doom Check Visual Core**: the primary face-forensics backbone, running locally on Apple Silicon MPS or CPU at about 47 ms per face crop when warm. It crops generously around the face boundary, which catches blending artifacts along the jaw and cheeks where a swap usually leaves its edge.
-- **Doom Check Face-Swap Voter**: an independent face-swap voter calibrated so that compressed broadcast footage cannot convict on a single spike. A high score from this voter counts as one family's evidence, and the verdict rules below ask for a second family before calling a deepfake.
-- **Doom Check Synthetic Guard**: a dedicated AI-generation and diffusion detector on its own track. Its score is never averaged into the face-swap track, so AI-art signals cannot dilute a classic face-swap result, and a clean synthetic-guard score cannot wash out a swap either.
-- **Doom Check Voice & Lip-Sync**: an optional verifier for spoken clips and uploaded voice notes. On video it compares speech against mouth movement over time, since dubbed or cloned speech often drifts out of sync with the lips. On an uploaded `.wav` or `.mp3` it checks the voice itself for cloning artifacts.
-- **Doom Check Provenance Scanner**: a zero-dependency binary scan for C2PA, EXIF, and XMP markers in the media bytes, plus a reader for platform AI-disclosure labels. It separates a genuine camera C2PA credential from generative AI tags, so a photo from a real camera and an AI-generated image do not get lumped together just because both carry metadata.
-- **Doom Check Cross-Modal Verifier**: pulls the spoken transcript for the exact time window you selected and checks those claims against live news and reference search. A real, documented speech can calm down a borderline visual score. A known parody or a claim that contradicts the record can raise confidence in a fake verdict.
+### Flow chart
+
+```mermaid
+flowchart TD
+    A["Browser video page<br/>YouTube, X, Instagram"]
+    B{"Choose a mode"}
+    A --> B
+    B -->|"Fact Check + Checkpoints"| C["Browser transcript<br/>Sniffer / Native Panel / TextTracks"]
+    C --> E["Claim extraction"]
+    C -.->|"No captions found"| F["Fallback: backend audio / Whisper"]
+    F --> E
+    E --> G["Live search<br/>DDGS, Google News, Wikipedia"]
+    G --> H["Verdict + 10-tag checkpoints<br/>Fullscreen HUD"]
+    B -->|"ROI Box + Time Slider Deepfake"| I["ROI crop + range frames<br/>optional audio / lip-sync toggle"]
+    I --> J["FastAPI backend"]
+    J --> K["Doom Check dual-track scoring<br/>Visual Core + Face-Swap Voter<br/>Synthetic Guard + Provenance"]
+    J --> L["Cross-modal fact-check<br/>scoped transcript + live search"]
+    K --> M["Fuse visual and spoken evidence"]
+    L --> M
+    M --> N["Live model_trace[]<br/>On-video verdict card"]
+```
+
+### Doom Check models and modules
+
+| Module | What it does | Practical notes |
+| --- | --- | --- |
+| **Doom Check Visual Core** | Primary face-forensics backbone. It crops with 28% face padding around the facial boundary, which catches blending artifacts along the jaw and cheeks where a swap usually leaves its edge. | About 47 ms per crop warm on Apple Silicon MPS, 113 ms on CPU |
+| **Doom Check Face-Swap Voter** | Secondary corroborator and calibrated tiebreaker on the face-swap track. Compression damage on broadcast footage can spike a single score, so this voter has to agree before the track carries weight. | Prevents single-model broadcast spikes from becoming a verdict on their own |
+| **Doom Check Synthetic Guard** | Dedicated AI and diffusion detector kept on its own track. Its score stays out of the face-swap average, and a clean guard score stays out of the swap verdict. | No cross-family dilution in either direction |
+| **Doom Check Provenance** | Zero-dependency C2PA, EXIF, and XMP byte scanner plus a platform AI-disclosure reader. It separates a genuine camera C2PA credential from generative markers. | Works on the raw media bytes |
+| **Doom Check Voice & Lip-Sync** | Optional targeted check for spoken clips and uploaded voice notes. On video it compares speech against mouth movement over time. On an uploaded `.wav` or `.mp3` it checks the voice itself for cloning artifacts. | Fail-soft, and off by default for speed |
+| **Doom Check Fact-Check Engine** | Scoped transcript for the exact selected window plus live multi-source verification. It acts as the cross-modal dampener or booster for the visual score. | A documented real speech calms a borderline visual score. A known parody or a claim that contradicts the record raises confidence in a fake verdict |
 
 We built a calibrated local engine instead of calling a black-box API because the scans involve your browser frames and your viewing. Frames stay on your machine. Deepfake scans need no LLM key and carry no per-scan API bill. The Docker image ships pinned module revisions (`MODEL_REVISIONS` in `backend/deepfake_service.py`, baked in by `backend/scripts/prefetch_models.py`), so the weights you run today are the weights you run next month, offline. Every module writes what it did into `model_trace[]`, and a module that could not run shows up there as missing or errored. Nothing silently falls back to a guessed score.
 
-A scan runs in a few steps. You mark a face region, or skip the box and scan the full frame, and pick the seconds you doubt. The extension captures frames from the playing video in the page, with no download, and the backend scores those frames; a URL-only call instead samples short windows spread across the whole video. Faces are located first, the Visual Core and Face-Swap Voter score the crops, the Synthetic Guard scores generation signs, and the Provenance Scanner reads the frame bytes. For a YouTube claim, the transcript for your selected window comes from the browser's own caption data, typically in under 2 seconds, which sidesteps the server-side 429 and 400 walls that caption scrapers hit. The Cross-Modal Verifier then searches for what was said and done. When the fused evidence clears the bar, the video pauses at a checkpoint and the card shows the verdict, the score, the per-module trace, and clickable sources, with a voice readout you can mute.
+A scan runs in a few steps. You mark a face region, or skip the box and scan the full frame, and pick the seconds you doubt. The extension captures frames from the playing video in the page, with no download, and the backend scores those frames; a URL-only call instead samples short windows spread across the whole video. Faces are located first, the Visual Core and Face-Swap Voter score the crops, the Synthetic Guard scores generation signs, and the Provenance module reads the frame bytes. For a YouTube claim, the transcript for your selected window comes from the browser's own caption data, typically in under 2 seconds, which sidesteps the server-side 429 and 400 walls that caption scrapers hit. The Fact-Check Engine then searches what was said in that window and cross-checks it against live sources. When the fused evidence clears the bar, the video pauses at a checkpoint and the card shows the verdict, the score, the per-module trace, and clickable sources, with a voice readout you can mute.
 
 Video verdicts are deliberately hard to earn. `AUTHENTIC` means the checks that could run found nothing suspicious. Treat it as a probability judgement about the available evidence. `SUSPICIOUS_MANIPULATION` means some evidence of manipulation turned up below the conviction bar, so no deepfake checkpoint is armed on the visual score alone. `DEEPFAKE_DETECTED` requires a median score of at least 0.78 across frames plus agreement from at least two independent module families, with a stricter bar again for verified accounts. When no face or no usable frames are available, the answer is `NO_FACE_DETECTED`, `UNKNOWN`, `FAILED`, or `SKIPPED` depending on what went wrong.
 
@@ -59,6 +85,16 @@ Fact-check verdicts carry their own tags and stickers:
 | `OUT_OF_CONTEXT` | A real quote or claim stripped of material context, date, speaker, or qualifier | `DOOM_CONTEXT`, "OUT OF CONTEXT" |
 
 Claims with insufficient live-search evidence are skipped instead of labeled without support, so a scan can arm fewer checkpoints than claims spoken.
+
+## Approach: why this architecture works
+
+Face-swaps and AI-generated media are scored on separate tracks and are never averaged into one pool. The face-swap track combines the Visual Core with the Face-Swap Voter, the Synthetic Guard reports AI generation on its own, and the FFT grid score only breaks ties as a minor signal. Verified accounts face a stricter bar, and verified status never replaces the corroboration rule: at least two independent families still have to agree before a clip is called a deepfake.
+
+Every deepfake scan is paired with a fact-check of the spoken words in the same time window. That pairing keeps real news clips with borderline visual jitter at `AUTHENTIC` (15.3%, 23.4%, and 38.9% in our live logs) while a known face-swap stays at 91.0% to 93.1%. A documented speech gives the visual score less room to convict on compression artifacts alone, and a claim that contradicts the record pushes confidence the other way.
+
+Each result carries a `model_trace[]` entry per module with its status (`ran`, `skipped`, or `error`) and its latency, so a missing signal is visible in the response instead of being filled in with a guess. If a module cannot load or its toggle is off, the trace says so, and the verdict is built from the modules that ran.
+
+The weights are pinned by revision (`MODEL_REVISIONS` in `backend/deepfake_service.py`) and baked into the Docker image, so `docker compose up --build -d` produces the same offline setup on every machine. The test suite backs that up: 221 pytest checks pass in both full-ML and core-only CI modes, alongside the extension harness and lint results in the measured numbers below.
 
 ## Measured results
 
