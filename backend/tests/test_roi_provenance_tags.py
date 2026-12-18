@@ -903,6 +903,60 @@ def test_semantic_runs_on_no_face_path(monkeypatch):
     assert any(e["model"] == "Fact-Check Context" and e["status"] == "ran" for e in result["model_trace"])
 
 
+def test_badge_tag_allowlist_and_fallback():
+    import factcheck_service as fc
+
+    assert fc.BADGE_TAG_ALLOWLIST == (
+        "NO CAP", "STRAIGHT CAP", "MISLEADING FACTS", "FACT BUT MISLEADING",
+        "OUT OF CONTEXT", "CHERRY-PICKED", "HALF-TRUTH", "RECYCLED CLIP",
+        "UNVERIFIED HYPE", "DEEPFAKE / AI ALERT",
+    )
+    assert fc.normalize_badge_tag("HALF-TRUTH", "FALSE") == "HALF-TRUTH"
+    assert fc.normalize_badge_tag("no cap", "VERIFIED") == "NO CAP"
+    assert fc.normalize_badge_tag("MADE UP LABEL", "FALSE") == "STRAIGHT CAP"
+    assert fc.normalize_badge_tag(None, "MISLEADING") == "MISLEADING FACTS"
+    assert fc.normalize_badge_tag("", "OUT_OF_CONTEXT") == "OUT OF CONTEXT"
+    assert fc.normalize_badge_tag("bogus", "WHATEVER") == "UNVERIFIED HYPE"
+    demo = fc.get_demo_timeline()
+    for trigger in demo["triggers"]:
+        assert trigger.get("badge_tag") in fc.BADGE_TAG_ALLOWLIST
+
+
+def test_trigger_model_carries_badge_tag():
+    from main import Trigger
+
+    trigger = Trigger(
+        id="claim_1", trigger_sec=1.0, verdict="FALSE", sticker="HULK_NO_CAP",
+        headline="h", claim="c", explanation="e", voice_script="v", sources=[],
+        badge_tag="HALF-TRUTH",
+    )
+    assert trigger.badge_tag == "HALF-TRUTH"
+    default_trigger = Trigger(
+        id="claim_2", trigger_sec=2.0, verdict="VERIFIED", sticker="VERIFIED_SHIELD",
+        headline="h", claim="c", explanation="e", voice_script="v", sources=[],
+    )
+    assert default_trigger.badge_tag is None
+
+
+def test_deepfake_log_line_includes_gend_and_v2(monkeypatch, caplog):
+    import logging
+
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.9, 0.9],
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 2, fft=0.0,
+        v2=[0.73, 0.73], gend=[0.91, 0.91],
+    )
+    frames = [_jpeg_b64(cv2, np)] * 2
+    with caplog.at_level(logging.INFO, logger="deepfake_service"):
+        svc.analyze_video_frames_base64(frames, [0.0, 1.0], "canvas")
+    assert "gend=0.91" in caplog.text
+    assert "v2=0.73" in caplog.text
+
+
 def test_ip_block_short_circuits_caption_retries(monkeypatch):
     import transcript_service as ts
 

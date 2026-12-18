@@ -306,6 +306,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   video.currentTime = 10.1;
   video.dispatch("timeupdate");
   if (!video.paused) fail("first (deepfake) trigger did not pause playback");
+  await sleep(2600); // full-frame sticker takeover (1.8s hold) + FLIP (0.45s) -> card
   let text = collectText(body);
   if (!text.includes("Deepfake Detected")) fail("deepfake card not shown first; saw: " + text);
   if (text.includes("Fact Check Second")) fail("second trigger shown inline instead of deferred");
@@ -315,7 +316,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   resume.dispatch("click");
   if (video.paused) fail("Resume did not resume playback");
 
-  await sleep(2300);
+  await sleep(4600); // ~2s defer + 2.25s reveal sequence for the second trigger
   text = collectText(body);
   if (!text.includes("Fact Check Second")) {
     fail("deferred second trigger not shown ~2s after Resume; saw: " + text);
@@ -342,6 +343,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (Math.abs(Number(video.currentTime) - 9.7) > 0.001) {
     fail("marker click seek wrong: currentTime=" + video.currentTime);
   }
+  await sleep(2600); // marker click also plays the reveal sequence first
   text = collectText(body);
   if (!text.includes("Deepfake Detected")) fail("marker click did not open deepfake card; saw: " + text);
   if (video.paused !== true) fail("marker click did not pause");
@@ -395,6 +397,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const fsMarkers = findAllByClass(ytProgressContainer, "doomfilter-marker");
   if (fsMarkers.length !== 4) fail("expected 4 markers before fullscreen click, got " + fsMarkers.length);
   fsMarkers[3].dispatch("click");
+  await sleep(2600); // reveal sequence plays before the fullscreen card unfurls
   await sleep(30);
   const fsHost = findByClass(fsEl, "doomfilter-overlay-host");
   if (!fsHost) fail("overlay host was not mounted inside the fullscreen element");
@@ -454,14 +457,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (!pillHost) fail("scan pill host was not mounted");
   const pill = findByClass(body, "doomfilter-scan-pill");
   if (!pill) fail("scan pill element missing");
-  if (!String(pill.textContent).includes("DOOMFILTER")) fail("pill text missing brand: " + pill.textContent);
-  if (!String(pill.textContent).includes("Searching 2 claims")) fail("pill text missing step message: " + pill.textContent);
-  if (!String(pill.textContent).includes("1 armed")) fail("pill text missing armed count: " + pill.textContent);
+  const pillText = collectText(pill);
+  if (!pillText.includes("DOOMFILTER")) fail("pill text missing brand: " + pillText);
+  if (!pillText.includes("Searching 2 claims")) fail("pill text missing step message: " + pillText);
+  if (!pillText.includes("1 armed")) fail("pill text missing armed count: " + pillText);
 
   // --- Lightning: RED jagged SVG on the danger (FALSE) trigger ---
   const markersForPill = findAllByClass(ytProgressContainer, "doomfilter-marker");
   markersForPill[0].dispatch("click");
-  await sleep(30);
+  await sleep(30); // lightning fx lives only 1.5s — assert it before the reveal wait
   if (pillHost.style.display !== "none") fail("scan pill not hidden while HUD card open: " + pillHost.style.display);
   let fx = findByClass(body, "doomcheck-lightning-fx");
   if (!fx) fail("lightning fx layer missing on danger trigger");
@@ -471,6 +475,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   if (boltSvg.attrs.viewBox !== "0 0 1280 720") fail("lightning viewBox wrong: " + boltSvg.attrs.viewBox);
   if (findAllByClass(fx, "df-bolt-glow").length < 5) fail("jagged bolt glow paths missing");
   if (findAllByClass(fx, "df-bolt-core").length < 5) fail("bolt core paths missing");
+  await sleep(2600); // reveal sequence completes -> card (with Resume) unfurls
 
   const pillResume = findByClass(body, "doomfilter-btn-resume");
   if (!pillResume) fail("resume missing after pill-lightning scenario");

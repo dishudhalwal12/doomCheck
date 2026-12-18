@@ -207,6 +207,10 @@ class Trigger(BaseModel):
     sources: list[Source]
     # V2: "deepfake" for forensics-injected checkpoints, else "factcheck".
     kind: str = "factcheck"
+    # Engaging 10-parameter checkpoint label (additive; verdict/sticker
+    # enums unchanged). Validated against factcheck_service.BADGE_TAG_ALLOWLIST
+    # plus "DEEPFAKE / AI ALERT" for deepfake checkpoints.
+    badge_tag: str | None = None
     deepfake_score: float | None = Field(default=None, ge=0, le=1)
     lip_sync_status: str | None = None
     lip_sync_correlation: float | None = Field(default=None, ge=-1, le=1)

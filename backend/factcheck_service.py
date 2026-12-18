@@ -57,6 +57,37 @@ VERDICT_TO_STICKER = {
     "VERIFIED": "VERIFIED_SHIELD",
 }
 
+# Engaging checkpoint parameters (additive taxonomy on top of the 4-verdict
+# enum): deterministic allowlist + verdict-default fallback, rendered as
+# prominent badge pills on stickers/modals/chips. Deepfake checkpoints use
+# "DEEPFAKE / AI ALERT" (see deepfake_service.BADGE_TAG_DEEPFAKE).
+BADGE_TAG_ALLOWLIST: tuple[str, ...] = (
+    "NO CAP",
+    "STRAIGHT CAP",
+    "MISLEADING FACTS",
+    "FACT BUT MISLEADING",
+    "OUT OF CONTEXT",
+    "CHERRY-PICKED",
+    "HALF-TRUTH",
+    "RECYCLED CLIP",
+    "UNVERIFIED HYPE",
+    "DEEPFAKE / AI ALERT",
+)
+BADGE_TAG_BY_VERDICT: dict[str, str] = {
+    "VERIFIED": "NO CAP",
+    "FALSE": "STRAIGHT CAP",
+    "MISLEADING": "MISLEADING FACTS",
+    "OUT_OF_CONTEXT": "OUT OF CONTEXT",
+}
+
+
+def normalize_badge_tag(raw: Any, verdict: str) -> str:
+    """Validate an LLM badge_tag against the allowlist (else verdict default)."""
+    candidate = str(raw or "").strip().upper()
+    if candidate in BADGE_TAG_ALLOWLIST:
+        return candidate
+    return BADGE_TAG_BY_VERDICT.get(str(verdict or "").upper(), "UNVERIFIED HYPE")
+
 DEFAULT_HEADLINES = {
     "OUT_OF_CONTEXT": "Clip Missing Context",
     "FALSE": "No More Cap",
@@ -638,11 +669,12 @@ When evidence is sufficient, return:
 - "counterevidence_assessment": brief note on what counterevidence results showed, or "none found" if none were relevant.
 - "confidence": number 0.0-1.0 reflecting evidence strength for the chosen verdict.
 - "voice_script": 1-2 short spoken sentences for text-to-speech, at most 18 words, starting with the core finding. No markdown, URLs, or emoji.
+- "badge_tag": pick the SHARPEST matching engaging label from exactly: NO CAP (verified true) | STRAIGHT CAP (directly false) | MISLEADING FACTS (distorted numbers/framing) | FACT BUT MISLEADING (true stat, false conclusion) | OUT OF CONTEXT (missing timing/context) | CHERRY-PICKED (selective data) | HALF-TRUTH (one real detail + major false claim) | RECYCLED CLIP (old footage as current) | UNVERIFIED HYPE (sensational, no credible backing) | DEEPFAKE / AI ALERT (synthetic media). Plain uppercase text only.
 - "headline", "explanation", and "voice_script" must all be crisp plain English even when the claim was spoken in Hindi or Hinglish, so Chrome's default speechSynthesis voice reads them cleanly. Output "claim" in crisp English (or verbatim Latin/Devanagari from the transcript). NEVER output Arabic or Urdu (Perso-Arabic) script in ANY field, even if the transcript itself contains it; translate such content to crisp English instead.
 - "source_indexes": a list of 1-based indexes of the supplied results that directly support your verdict (choose the 1-2 best).
 
 Return ONLY a JSON object with these exact keys:
-{"evidence_sufficient": true, "verdict": "OUT_OF_CONTEXT|FALSE|MISLEADING|VERIFIED", "confidence": 0.8, "headline": "...", "explanation": "...", "counterevidence_assessment": "...", "voice_script": "...", "source_indexes": [1]}"""
+{"evidence_sufficient": true, "verdict": "OUT_OF_CONTEXT|FALSE|MISLEADING|VERIFIED", "confidence": 0.8, "headline": "...", "explanation": "...", "counterevidence_assessment": "...", "voice_script": "...", "badge_tag": "NO CAP", "source_indexes": [1]}"""
 
 
 def _extract_message_content(response: Any) -> Any:
@@ -2157,6 +2189,7 @@ def _trigger_from_verdict_data(
         "trigger_sec": round(claim.trigger_sec, 3),
         "verdict": verdict,
         "sticker": VERDICT_TO_STICKER[verdict],
+        "badge_tag": normalize_badge_tag(data.get("badge_tag"), verdict),
         "headline": headline,
         "claim": guarded_claim,
         "explanation": explanation,
@@ -3082,6 +3115,7 @@ _DEMO_TIMELINE: dict[str, Any] = {
             "trigger_sec": 10.0,
             "verdict": "OUT_OF_CONTEXT",
             "sticker": "DOOM_CONTEXT",
+            "badge_tag": "OUT OF CONTEXT",
             "headline": "Clip Missing Context",
             "claim": "The WHO ruled out the lab-leak theory for good.",
             "explanation": (
@@ -3108,6 +3142,7 @@ _DEMO_TIMELINE: dict[str, Any] = {
             "trigger_sec": 25.0,
             "verdict": "FALSE",
             "sticker": "HULK_NO_CAP",
+            "badge_tag": "STRAIGHT CAP",
             "headline": "No More Cap",
             "claim": "COVID vaccines rewrite your DNA.",
             "explanation": (
@@ -3134,6 +3169,7 @@ _DEMO_TIMELINE: dict[str, Any] = {
             "trigger_sec": 42.0,
             "verdict": "VERIFIED",
             "sticker": "VERIFIED_SHIELD",
+            "badge_tag": "NO CAP",
             "headline": "Facts Checked",
             "claim": "The James Webb Space Telescope launched on Christmas Day 2021.",
             "explanation": (

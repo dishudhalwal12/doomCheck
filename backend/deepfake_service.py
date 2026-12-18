@@ -1072,6 +1072,7 @@ def build_deepfake_trigger(
         "voice_script": voice_script,
         "sources": [],
         "kind": "deepfake",
+        "badge_tag": "DEEPFAKE / AI ALERT",
         "deepfake_score": score,
         "lip_sync_status": lip_status,
         "lip_sync_correlation": corr,
@@ -3047,9 +3048,10 @@ def analyze_video_frames_base64(
     median_ai = max(ai_candidates) if ai_candidates else None
     logger.info(
         "Browser-frame deepfake: frames=%d faces=%d sharp_ffpp=%d wvolf=%s ffpp=%s "
-        "siglip_fake=%s fft=%s raiw=%s raiw_hits=%d score=%s verdict=%s source=%s",
+        "gend=%s v2=%s siglip_fake=%s fft=%s raiw=%s raiw_hits=%d score=%s verdict=%s source=%s",
         len(decoded_frames), len(face_entries), len(sharp_indexes),
-        median_wvolf, median_ffpp, median_siglip_fake, median_fft, raiw_med, raiw_hits,
+        median_wvolf, median_ffpp, median_gend, median_v2,
+        median_siglip_fake, median_fft, raiw_med, raiw_hits,
         round(median_score, 4), verdict, capture_source,
     )
     models_used: list[str] = []
@@ -4658,9 +4660,9 @@ def _analyze_windows(
                 # RAIW corroborates the face-swap family (third-family rule).
                 verdict = "DEEPFAKE_DETECTED"
             logger.info(
-                "Window deepfake: url=%s crops=%d sharp_ffpp=%d visual=%s ffpp=%s fft=%s "
+                "Window deepfake: url=%s crops=%d sharp_ffpp=%d visual=%s ffpp=%s gend=%s v2=%s fft=%s "
                 "lip=%s score=%s verdict=%s",
-                url, len(all_crops), len(sharp_crops), visual_mean, ffpp_mean, fft_mean,
+                url, len(all_crops), len(sharp_crops), visual_mean, ffpp_mean, median_gend, median_v2, fft_mean,
                 lip_status, round(score, 4) if score is not None else None, verdict,
             )
             result = _base_analysis(
