@@ -2,16 +2,19 @@
 .env
 .env.*
 !.env.example
+backend/.env
 *.pem
 *.key
 
-# Python & caches
-venv/
+# Python & ML caches
 .venv/
-__pycache__/
+backend/.venv/
+venv/
+**/__pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 *.egg-info/
 
 # Local databases & media temps
@@ -42,15 +45,21 @@ backend/model_cache/
 backend/benchmark_results/
 backend/eval_data/
 
-# Local-only extension harness (kept on disk, untracked; CI skips if absent)
+# Local-only extension harness (anchored: backend/tests stays tracked)
 /tests/
 
-# Node/OS/Build artifacts
-node_modules/
+# Extension & build artifacts
 dist/
 build/
-web-ext-artifacts/
-*.zip
 *.xpi
+*.zip
+node_modules/
+web-ext-artifacts/
+
+# Logs, scratch & editor/OS files
+*.log
+*.tmp
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/
