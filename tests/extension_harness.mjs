@@ -448,10 +448,16 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
     contentSrc.includes("DoomFilterOpenCvHud") && contentSrc.includes("startOpenCvHud(video, cropBox)") &&
     contentSrc.includes("openCvHudUpdateFromSteps") && contentSrc.includes("openCvHudSetResult") &&
     contentSrc.includes("toggleOpenCvHud"));
-  check("OpenCvHud zero-fallback: no FaceDetector/browser-box tracking, explicit errors",
+  check("OpenCvHud zero-fallback: explicit errors, no fake-box tracking",
     !contentSrc.includes("FaceDetector") && contentSrc.includes("OPENCV_HUD_CROSS_ORIGIN_ERROR") &&
-    contentSrc.includes("OPENCV TRACKER ERROR") && contentSrc.includes("function opencvPanelPlacement") &&
-    contentSrc.includes("OPENCV_HUD_LERP_ALPHA = 0.28"));
+    contentSrc.includes("OPENCV TRACKER ERROR") && contentSrc.includes("OPENCV_HUD_LERP_ALPHA = 0.28"));
+  check("OpenCvHud minimal: numbers strip only, no REC/telemetry card/glow/crosshair",
+    contentSrc.includes("doomfilter-opencv-strip") && contentSrc.includes("openCvHudUpdateStrip") &&
+    !contentSrc.includes("LIVE OPENCV TRACKING") && !contentSrc.includes("DOOM CHECK // FACE TRACK") &&
+    !contentSrc.includes("shadowBlur") && !contentSrc.includes("cxTick") &&
+    readExt("overlay.css").includes(".doomfilter-opencv-strip") && readExt("overlay.css").includes("bottom: 54px"));
+  check("verbose result card suppressed while tracking (pending reveal on stop)",
+    contentSrc.includes("pendingResultCard"));
   check("OpenCvHud port pump is single-in-flight and paused-aware",
     contentSrc.includes('"doomfilter-opencv-track"') && contentSrc.includes("openCvHudSendFrame") &&
     contentSrc.includes("!video.paused"));

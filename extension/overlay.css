@@ -1198,6 +1198,81 @@ html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
   pointer-events: none !important;
 }
 
+/* Bottom-right live numbers strip (DOM, above canvas; numbers only). */
+.doomfilter-opencv-strip {
+  position: absolute !important;
+  right: 14px !important;
+  bottom: 54px !important;
+  z-index: 6 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  max-width: calc(100% - 28px) !important;
+  padding: 6px 10px !important;
+  border-radius: 8px !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: rgba(7, 9, 11, 0.80) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
+  backdrop-filter: blur(8px) !important;
+  color: #F5F5F7 !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 11px !important;
+  font-variant-numeric: tabular-nums !important;
+  white-space: nowrap !important;
+  pointer-events: auto !important;
+}
+
+.doomfilter-opencv-strip.is-error {
+  border-color: rgba(225, 29, 72, 0.55) !important;
+}
+
+.doomfilter-opencv-strip-status {
+  flex: none !important;
+  font-weight: 700 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+
+.doomfilter-opencv-strip-status.is-scanning { color: #34D399 !important; }
+.doomfilter-opencv-strip-status.is-real { color: #34D399 !important; }
+.doomfilter-opencv-strip-status.is-fake { color: #FB7185 !important; }
+.doomfilter-opencv-strip-status.is-lost { color: #FB7185 !important; }
+.doomfilter-opencv-strip-status.is-error { color: #FB7185 !important; }
+
+.doomfilter-opencv-strip-num { flex: none !important; color: rgba(245, 245, 247, 0.85) !important; }
+
+.doomfilter-opencv-strip-divider {
+  width: 1px !important;
+  height: 12px !important;
+  background: rgba(255, 255, 255, 0.18) !important;
+  flex: none !important;
+}
+
+.doomfilter-opencv-strip-close {
+  -webkit-appearance: none !important;
+  appearance: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 18px !important;
+  height: 18px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 5px !important;
+  background: transparent !important;
+  color: rgba(245, 245, 247, 0.65) !important;
+  font-family: inherit !important;
+  font-size: 13px !important;
+  line-height: 1 !important;
+  cursor: pointer !important;
+  box-shadow: none !important;
+  flex: none !important;
+}
+
+.doomfilter-opencv-strip-close:hover { color: #FFFFFF !important; background: rgba(255, 255, 255, 0.10) !important; }
+
 .doomfilter-roi-result-hud-toggle {
   -webkit-appearance: none !important;
   appearance: none !important;

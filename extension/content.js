@@ -4331,6 +4331,10 @@
   }
 
   function showRoiResultCard(analysis, triggers) {
+    if (state.opencvHud && !state.opencvHud.error) {
+      state.opencvHud.pendingResultCard = { analysis: analysis, triggers: triggers };
+      return;
+    }
     if (state.roiResultCard) {
       state.roiResultCard.dispose();
     }
@@ -4483,32 +4487,6 @@
     }
   }
 
-  // Panel placement: beside the box, flipping left near the right edge and
-  // clamped inside the rendered rect so the tag can never clip.
-  function opencvPanelPlacement(boxPx, panelW, panelH, rectW, rectH) {
-    var side = "right";
-    var x = boxPx.x + boxPx.w + 14;
-    if (x + panelW > rectW - 8) {
-      side = "left";
-      x = boxPx.x - panelW - 14;
-    }
-    var maxX = Math.max(8, rectW - panelW - 8);
-    var maxY = Math.max(8, rectH - panelH - 8);
-    x = Math.min(maxX, Math.max(8, x));
-    var y = Math.min(maxY, Math.max(8, boxPx.y - 10));
-    return { x: x, y: y, side: side };
-  }
-
-  function opencvRoundRectPath(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
-  }
-
   function captureVideoFrameB64(video) {
     var scratchW = Math.min(480, video.videoWidth || 480);
     var scratchH = Math.max(2, Math.round(scratchW * (video.videoHeight || 270) / (video.videoWidth || 480)));
@@ -4588,6 +4566,58 @@
       reducedMotion: opencvHudReducedMotion(),
       startedAt: Date.now()
     };
+    hud.pendingResultCard = null;
+    var stripEl = document.createElement("div");
+    stripEl.className = "doomfilter-opencv-strip";
+    stripEl.setAttribute("role", "status");
+    function makeStripSpan(cls) {
+      var spanEl = document.createElement("span");
+      spanEl.className = cls;
+      return spanEl;
+    }
+    var stripStatus = makeStripSpan("doomfilter-opencv-strip-status");
+    stripStatus.textContent = "SCANNING";
+    var stripCore = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripSwap = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripAi = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripFps = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripLatency = makeStripSpan("doomfilter-opencv-strip-num");
+    var stripDividers = [];
+    [stripStatus, stripCore, stripSwap, stripAi, stripFps, stripLatency].forEach(function (part, idx, arr) {
+      stripEl.appendChild(part);
+      if (idx < arr.length - 1) {
+        var divider = makeStripSpan("doomfilter-opencv-strip-divider");
+        divider.setAttribute("aria-hidden", "true");
+        stripDividers.push(divider);
+        stripEl.appendChild(divider);
+      }
+    });
+    var stripClose = document.createElement("button");
+    stripClose.type = "button";
+    stripClose.className = "doomfilter-opencv-strip-close";
+    stripClose.textContent = "\u00d7";
+    stripClose.setAttribute("aria-label", "Stop tracking");
+    stripClose.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var pending = hud.pendingResultCard || null;
+      stopOpenCvHud();
+      if (pending) {
+        showRoiResultCard(pending.analysis, pending.triggers);
+      }
+    });
+    stripEl.appendChild(stripClose);
+    hud.stripEl = stripEl;
+    hud.stripEls = {
+      status: stripStatus,
+      core: stripCore,
+      swap: stripSwap,
+      ai: stripAi,
+      fps: stripFps,
+      latency: stripLatency,
+      dividers: stripDividers,
+      close: stripClose
+    };
+    host.appendChild(stripEl);
     state.opencvHud = hud;
     var firstFrame = null;
     try {
@@ -4816,91 +4846,63 @@
     var rectW = geom.rendered.width;
     var rectH = geom.rendered.height;
     ctx.clearRect(0, 0, geom.cssW, geom.cssH);
-    if (!hud.visible) {
+    if (!hud.visible || hud.error) {
+      return;
+    }
+    if (!hud.hasTarget || !hud.box) {
       return;
     }
     var ox = geom.originX;
     var oy = geom.originY;
-    if (hud.error) {
-      var bannerW = Math.min(Math.max(260, rectW - 24), 580);
-      var bannerH = 52;
-      var bannerX = ox + Math.max(8, (rectW - bannerW) / 2);
-      var bannerY = oy + 12;
-      ctx.save();
-      opencvRoundRectPath(ctx, bannerX, bannerY, bannerW, bannerH, 10);
-      ctx.fillStyle = "rgba(7, 9, 11, 0.94)";
-      ctx.fill();
-      ctx.strokeStyle = "#E11D48";
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-      ctx.fillStyle = "#FB7185";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      var fontSize = 12;
-      ctx.font = "700 " + fontSize + "px ui-monospace, SFMono-Regular, Menlo, monospace";
-      while (fontSize > 8 && ctx.measureText(hud.error).width > bannerW - 20) {
-        fontSize -= 1;
-        ctx.font = "700 " + fontSize + "px ui-monospace, SFMono-Regular, Menlo, monospace";
-      }
-      ctx.fillText(hud.error, bannerX + bannerW / 2, bannerY + bannerH / 2);
-      ctx.restore();
-      return;
-    }
-    var locked = hud.mode === "locked";
-    var accent = hud.lost
-      ? "#FB7185"
-      : locked
-        ? (hud.danger ? "#E11D48" : "#10B981")
-        : "#34D399";
-    // Top-left terminal stamp.
-    ctx.save();
-    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    var stampText = "\u25cf LIVE OPENCV TRACKING";
-    var stampW = ctx.measureText(stampText).width + 22;
-    opencvRoundRectPath(ctx, ox + 10, oy + 10, stampW, 22, 6);
-    ctx.fillStyle = "rgba(7, 9, 11, 0.62)";
-    ctx.fill();
-    ctx.fillStyle = "#FFFFFF";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(stampText, ox + 20, oy + 21.5);
-    ctx.fillStyle = "#E11D48";
-    ctx.beginPath();
-    ctx.arc(ox + 16, oy + 21, 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    if (!hud.hasTarget || !hud.box) {
-      ctx.save();
-      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-      ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("OPENCV LOCKING...", ox + rectW / 2, oy + rectH / 2);
-      ctx.restore();
-      return;
-    }
     var boxPx = {
       x: ox + hud.box.x * rectW,
       y: oy + hud.box.y * rectH,
       w: hud.box.w * rectW,
       h: hud.box.h * rectH
     };
-    var now = Date.now();
+    var locked = hud.mode === "locked";
+    var result = hud.result || {};
+    var scorePct = typeof result.deepfake_score === "number"
+      ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+      : "--%";
+    var tagText;
+    var tagFill;
+    var tagColor;
+    if (hud.lost) {
+      tagText = "RE-ACQUIRING";
+      tagFill = "#18181B";
+      tagColor = "#FB7185";
+    } else if (locked && hud.danger) {
+      tagText = "FAKE " + scorePct;
+      tagFill = "#E11D48";
+      tagColor = "#FFFFFF";
+    } else if (locked) {
+      tagText = "REAL " + scorePct;
+      tagFill = "#10B981";
+      tagColor = "#07090B";
+    } else {
+      tagText = "SCANNING";
+      tagFill = "#10B981";
+      tagColor = "#07090B";
+    }
+    var frameStroke = hud.lost
+      ? "rgba(251, 113, 133, 0.75)"
+      : (locked && hud.danger ? "rgba(225, 29, 72, 0.55)" : "rgba(16, 185, 129, 0.55)");
+    var cornerColor = hud.lost
+      ? "#FB7185"
+      : (locked && hud.danger ? "#E11D48" : "#10B981");
     ctx.save();
-    ctx.strokeStyle = accent;
+    ctx.strokeStyle = frameStroke;
     if (hud.lost) {
       ctx.setLineDash([6, 4]);
     }
-    ctx.globalAlpha = 0.9;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.5;
     ctx.strokeRect(boxPx.x, boxPx.y, boxPx.w, boxPx.h);
     ctx.setLineDash([]);
-    ctx.globalAlpha = 1;
-    ctx.lineWidth = 2.5;
-    ctx.lineCap = "round";
-    ctx.shadowColor = accent;
-    ctx.shadowBlur = hud.reducedMotion ? 0 : 8;
-    var arm = 20;
+    ctx.strokeStyle = cornerColor;
+    ctx.lineWidth = 2;
+    ctx.lineCap = "square";
+    var arm = 14;
     var corners = [
       [boxPx.x, boxPx.y, 1, 1],
       [boxPx.x + boxPx.w, boxPx.y, -1, 1],
@@ -4914,121 +4916,120 @@
       ctx.lineTo(c[0], c[1] + c[3] * arm);
     });
     ctx.stroke();
-    ctx.shadowBlur = 0;
-    ctx.lineWidth = 1.4;
-    var cxTick = boxPx.x + boxPx.w / 2;
-    var cyTick = boxPx.y + boxPx.h / 2;
-    ctx.beginPath();
-    ctx.moveTo(cxTick - 6, cyTick); ctx.lineTo(cxTick - 2, cyTick);
-    ctx.moveTo(cxTick + 2, cyTick); ctx.lineTo(cxTick + 6, cyTick);
-    ctx.moveTo(cxTick, cyTick - 6); ctx.lineTo(cxTick, cyTick - 2);
-    ctx.moveTo(cxTick, cyTick + 2); ctx.lineTo(cxTick, cyTick + 6);
-    ctx.stroke();
     ctx.restore();
-    // Laser scan beam while analysis is running.
-    if (!locked && !hud.reducedMotion && boxPx.h > 4) {
-      var sweep = ((now - hud.startedAt) % 2200) / 2200;
-      var beamY = boxPx.y + sweep * boxPx.h;
-      var beamGrad = ctx.createLinearGradient(0, beamY - 24, 0, beamY);
-      beamGrad.addColorStop(0, "rgba(52, 211, 153, 0)");
-      beamGrad.addColorStop(1, "rgba(52, 211, 153, 0.18)");
-      ctx.save();
-      ctx.fillStyle = beamGrad;
-      ctx.fillRect(boxPx.x, beamY - 24, boxPx.w, 24);
-      ctx.strokeStyle = accent;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(boxPx.x, beamY);
-      ctx.lineTo(boxPx.x + boxPx.w, beamY);
-      ctx.stroke();
-      ctx.restore();
-    }
-    // Floating live telemetry tag (leader line, flips, never clips).
-    var panelW = Math.min(250, Math.max(205, rectW - 16));
-    var panelH = 104;
-    var relBox = { x: boxPx.x - ox, y: boxPx.y - oy, w: boxPx.w, h: boxPx.h };
-    var place = opencvPanelPlacement(relBox, panelW, panelH, rectW, rectH);
-    var px = ox + place.x;
-    var py = oy + place.y;
+    // Single-line corner tag flush on the box's top-left edge.
     ctx.save();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 1;
-    ctx.globalAlpha = 0.85;
-    ctx.beginPath();
-    if (place.side === "right") {
-      ctx.moveTo(boxPx.x + boxPx.w, boxPx.y + boxPx.h * 0.18);
-      ctx.lineTo(px, py + 16);
-    } else {
-      ctx.moveTo(boxPx.x, boxPx.y + boxPx.h * 0.18);
-      ctx.lineTo(px + panelW, py + 16);
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    var tagW = Math.ceil(ctx.measureText(tagText).width) + 12;
+    var tagH = 18;
+    var tagX = boxPx.x;
+    var tagY = boxPx.y - tagH;
+    if (tagY < oy + 2) {
+      tagY = boxPx.y;
     }
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-    opencvRoundRectPath(ctx, px, py, panelW, panelH, 8);
-    ctx.fillStyle = "rgba(7, 9, 11, 0.88)";
-    ctx.fill();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.textBaseline = "middle";
+    if (tagX + tagW > ox + rectW - 2) {
+      tagX = Math.max(ox + 2, ox + rectW - 2 - tagW);
+    }
+    ctx.fillStyle = tagFill;
+    ctx.fillRect(tagX, tagY, tagW, tagH);
+    ctx.fillStyle = tagColor;
     ctx.textAlign = "left";
-    ctx.font = "700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    hud.boxTimes = hud.boxTimes.filter(function (t) { return now - t < 1000; });
-    var fps = hud.boxTimes.length;
-    var trackerLabel = hud.trackerName ? String(hud.trackerName).toUpperCase() : "OPENCV";
-    var latencyText = typeof hud.latencyMs === "number" ? hud.latencyMs + "ms" : "--ms";
-    ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
-    ctx.fillText(trackerLabel + " \u00b7 " + fps + " FPS \u00b7 " + latencyText, px + 10, py + 13);
+    ctx.textBaseline = "middle";
+    ctx.fillText(tagText, tagX + 6, tagY + tagH / 2 + 0.5);
+    ctx.restore();
+  }
+
+  function openCvHudUpdateStrip(hud, geom) {
+    var stripEl = hud.stripEl;
+    var els = hud.stripEls;
+    if (!stripEl || !els) {
+      return;
+    }
+    if (!hud.visible) {
+      stripEl.hidden = true;
+      return;
+    }
+    stripEl.hidden = false;
     var result = hud.result || {};
     var scores = hud.scores || {};
     function scoreOf(key) {
       var entry = scores[key];
       return entry && typeof entry.score === "number" ? entry.score : null;
     }
+    var statusText;
+    var statusClass = "doomfilter-opencv-strip-status";
+    var showNumbers = true;
+    if (hud.error) {
+      var reason = hud.error === OPENCV_HUD_CROSS_ORIGIN_ERROR
+        ? "CROSS-ORIGIN VIDEO BLOCKED LIVE FRAME ACCESS"
+        : String(hud.error).replace(/^OPENCV TRACKER ERROR:\s*/, "");
+      statusText = "OPENCV ERR: " + reason;
+      statusClass += " is-error";
+      showNumbers = false;
+    } else if (hud.mode === "locked" && hud.danger) {
+      var fakePct = typeof result.deepfake_score === "number"
+        ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+        : "--%";
+      statusText = "FAKE " + fakePct;
+      statusClass += " is-fake";
+    } else if (hud.mode === "locked") {
+      var realPct = typeof result.deepfake_score === "number"
+        ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
+        : "--%";
+      statusText = "REAL " + realPct;
+      statusClass += " is-real";
+    } else if (hud.lost) {
+      statusText = "RE-ACQUIRING";
+      statusClass += " is-lost";
+    } else {
+      statusText = "SCANNING";
+      statusClass += " is-scanning";
+    }
     var visualCore = scoreOf("gend") !== null ? scoreOf("gend") : scoreOf("wvolf");
     var faceSwap = typeof result.face_swap_score === "number" ? result.face_swap_score : (scoreOf("ffpp") !== null ? scoreOf("ffpp") : scoreOf("wvolf"));
     var aiSynth = typeof result.ai_generated_score === "number" ? result.ai_generated_score : (scoreOf("siglip") !== null ? scoreOf("siglip") : scoreOf("raiw_fft"));
-    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    if (locked) {
-      var pct = typeof result.deepfake_score === "number"
-        ? (Math.max(0, Math.min(1, result.deepfake_score)) * 100).toFixed(1) + "%"
-        : "--%";
-      ctx.fillStyle = accent;
-      ctx.fillText(
-        hud.danger
-          ? "\u2716 FAKE \u2014 DEEPFAKE (" + pct + ")"
-          : "\u2714 REAL \u2014 AUTHENTIC (" + pct + ")",
-        px + 10,
-        py + 36
-      );
-    } else if (hud.lost) {
-      ctx.fillStyle = "#FB7185";
-      ctx.fillText("RE-ACQUIRING TARGET...", px + 10, py + 36);
-    } else {
-      ctx.fillStyle = accent;
-      ctx.fillText("\u25cf SCANNING " + (hud.targetType === "face" ? "FACE" : "ITEM") + "...", px + 10, py + 36);
+    var now = Date.now();
+    hud.boxTimes = hud.boxTimes.filter(function (t) { return now - t < 1000; });
+    var next = {
+      status: statusText,
+      style: statusClass,
+      core: showNumbers ? "CORE " + openCvHudScoreText(visualCore) : "",
+      swap: showNumbers ? "SWAP " + openCvHudScoreText(faceSwap) : "",
+      ai: showNumbers ? "AI " + openCvHudScoreText(aiSynth) : "",
+      fps: showNumbers ? hud.boxTimes.length + " FPS" : "",
+      latency: showNumbers ? (typeof hud.latencyMs === "number" ? hud.latencyMs + "ms" : "--ms") : "",
+      error: hud.error ? "1" : ""
+    };
+    var cacheKey = [next.status, next.style, next.core, next.swap, next.ai, next.fps, next.latency, next.error].join("|");
+    if (hud._stripCacheKey !== cacheKey) {
+      hud._stripCacheKey = cacheKey;
+      els.status.textContent = next.status;
+      els.status.className = next.style;
+      els.core.textContent = next.core;
+      els.swap.textContent = next.swap;
+      els.ai.textContent = next.ai;
+      els.fps.textContent = next.fps;
+      els.latency.textContent = next.latency;
+      var numericEls = [els.core, els.swap, els.ai, els.fps, els.latency];
+      numericEls.forEach(function (el) { el.hidden = !showNumbers; });
+      els.dividers.forEach(function (el) { el.hidden = !showNumbers; });
+      stripEl.classList.toggle("is-error", Boolean(hud.error));
     }
-    ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "rgba(229, 231, 235, 0.92)";
-    ctx.fillText(
-      "VISUAL CORE " + openCvHudScoreText(visualCore) +
-      " \u00b7 FACE-SWAP " + openCvHudScoreText(faceSwap) +
-      " \u00b7 AI-SYNTH " + openCvHudScoreText(aiSynth),
-      px + 10,
-      py + 58
-    );
-    if (locked) {
-      ctx.fillStyle = accent;
-      ctx.fillText(
-        hud.danger ? "FAKE \u00b7 DEEPFAKE DETECTED" : "REAL \u00b7 AUTHENTIC",
-        px + 10,
-        py + 80
-      );
-    } else {
-      ctx.fillStyle = "rgba(229, 231, 235, 0.75)";
-      ctx.fillText(hud.lost ? "OPENCV LOST \u00b7 RE-ACQUIRING" : "ANALYZING \u00b7 OPENCV LOCK", px + 10, py + 80);
+    if (geom) {
+      var stripW = stripEl.offsetWidth || 0;
+      var stripH = stripEl.offsetHeight || 0;
+      if (stripW > 0 && stripH > 0) {
+        var maxLeft = geom.originX + Math.max(8, geom.rendered.width - stripW - 8);
+        var left = geom.originX + geom.rendered.width - stripW - 14;
+        left = Math.min(maxLeft, Math.max(geom.originX + 8, left));
+        var top = geom.originY + geom.rendered.height - 54 - stripH;
+        top = Math.max(geom.originY + 8, top);
+        stripEl.style.left = left + "px";
+        stripEl.style.top = top + "px";
+        stripEl.style.right = "auto";
+        stripEl.style.bottom = "auto";
+      }
     }
-    ctx.restore();
   }
 
   function openCvHudTick() {
@@ -5079,13 +5080,15 @@
         hud.box.w += (hud.targetBox.w - hud.box.w) * alpha;
         hud.box.h += (hud.targetBox.h - hud.box.h) * alpha;
       }
-      drawOpenCvHud(hud, {
+      var hudGeom = {
         cssW: cssW,
         cssH: cssH,
         originX: videoRect.left - hostRect.left + rendered.x,
         originY: videoRect.top - hostRect.top + rendered.y,
         rendered: rendered
-      });
+      };
+      drawOpenCvHud(hud, hudGeom);
+      openCvHudUpdateStrip(hud, hudGeom);
     }
     if (state.opencvHud === hud) {
       hud.rafId = window.requestAnimationFrame(openCvHudTick);
@@ -5114,8 +5117,7 @@
     updateStep: openCvHudUpdateStep,
     updateFromSteps: openCvHudUpdateFromSteps,
     setResult: openCvHudSetResult,
-    toggle: toggleOpenCvHud,
-    panelPlacement: opencvPanelPlacement
+    toggle: toggleOpenCvHud
   });
 
   async function analyzeRoiSelection() {
