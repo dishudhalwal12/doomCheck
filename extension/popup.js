@@ -1625,19 +1625,79 @@
         if (!node || typeof node !== "object" || depth > 24) {
           return;
         }
+        function captionTextOf(obj) {
+          if (!obj || typeof obj !== "object") {
+            return "";
+          }
+          var candidates = [obj.snippet, obj.text, obj.runs, obj.content];
+          for (var c = 0; c < candidates.length; c += 1) {
+            var cand = candidates[c];
+            if (typeof cand === "string" && cand.trim()) {
+              return cand.replace(/\s+/g, " ").trim();
+            }
+            if (Array.isArray(cand)) {
+              var joined = cand.map(function (run) { return (run && (run.text || run.content)) || ""; }).join("");
+              if (joined.trim()) {
+                return joined.replace(/\s+/g, " ").trim();
+              }
+            } else if (cand && typeof cand === "object") {
+              if (Array.isArray(cand.runs)) {
+                var joinedRuns = cand.runs.map(function (run) { return (run && (run.text || run.content)) || ""; }).join("");
+                if (joinedRuns.trim()) {
+                  return joinedRuns.replace(/\s+/g, " ").trim();
+                }
+              }
+              if (typeof cand.content === "string" && cand.content.trim()) {
+                return cand.content.replace(/\s+/g, " ").trim();
+              }
+            }
+          }
+          return "";
+        }
+        function pushSegment(startValue, endValue, text) {
+          if (!text || startValue === null || startValue === undefined || !Number.isFinite(Number(startValue))) {
+            return;
+          }
+          var startSec = Number(startValue);
+          var endSec = Number(endValue);
+          // Recursion revisits payload children (renderer/vm objects match
+          // the generic branch) — never emit the same segment twice.
+          for (var d = 0; d < out.length; d += 1) {
+            if (out[d].start === startSec && out[d].text === text) {
+              return;
+            }
+          }
+          out.push({
+            start: startSec,
+            end: Number.isFinite(endSec) && endSec > startSec ? endSec : startSec + 2,
+            text: text
+          });
+        }
         if (node.transcriptSegmentRenderer) {
           var renderer = node.transcriptSegmentRenderer;
-          var runs = ((renderer.snippet || {}).runs || []);
-          var text = runs.map(function (run) { return (run && run.text) || ""; }).join("");
-          text = text.replace(/\s+/g, " ").trim();
+          var rendererText = captionTextOf(renderer);
           var startMs = Number(renderer.startMs);
           var endMs = Number(renderer.endMs);
-          if (text && Number.isFinite(startMs)) {
-            out.push({
-              start: startMs / 1000,
-              end: Number.isFinite(endMs) && endMs > startMs ? endMs / 1000 : startMs / 1000 + 2,
-              text: text
-            });
+          if (rendererText && Number.isFinite(startMs)) {
+            pushSegment(startMs / 1000, Number.isFinite(endMs) ? endMs / 1000 : null, rendererText);
+          }
+        } else if (node.transcriptSegmentViewModel) {
+          var viewModel = node.transcriptSegmentViewModel;
+          var viewModelText = captionTextOf(viewModel);
+          var viewModelStartMs = Number(viewModel.startMs);
+          var viewModelStart = Number.isFinite(viewModelStartMs)
+            ? viewModelStartMs / 1000
+            : parseTranscriptPanelTimestamp(viewModel.timestampText || viewModel.startTimeText || viewModel.timestamp || "");
+          var viewModelEndMs = Number(viewModel.endMs);
+          if (viewModelText && viewModelStart !== null && viewModelStart !== undefined && Number.isFinite(Number(viewModelStart))) {
+            pushSegment(Number(viewModelStart), Number.isFinite(viewModelEndMs) ? viewModelEndMs / 1000 : null, viewModelText);
+          }
+        } else if (Number.isFinite(Number(node.startMs)) && (node.snippet || node.text || node.runs)) {
+          var genericText = captionTextOf(node);
+          var genericStartMs = Number(node.startMs);
+          var genericEndMs = Number(node.endMs);
+          if (genericText) {
+            pushSegment(genericStartMs / 1000, Number.isFinite(genericEndMs) ? genericEndMs / 1000 : null, genericText);
           }
         }
         var keys = Object.keys(node);
@@ -1656,25 +1716,126 @@
         }
         return Number(m[1]) * 60 + Number(m[2]);
       }
-      function parseTranscriptPanelDom() {
-        var rows = document.querySelectorAll("ytd-transcript-segment-renderer");
+      function finishPanelSegments(segments, fallbackGap) {
+        var sorted = segments.slice().sort(function (a, b) { return a.start - b.start; });
+        var gap = Number(fallbackGap) || 4;
+        for (var i = 0; i < sorted.length; i += 1) {
+          var next = sorted[i + 1];
+          if (!Number.isFinite(Number(sorted[i].end)) || sorted[i].end === null || sorted[i].end <= sorted[i].start) {
+            sorted[i].end = next && next.start > sorted[i].start ? next.start : sorted[i].start + gap;
+          }
+        }
+        return sorted;
+      }
+      function pairPanelLines(lines) {
         var out = [];
-        for (var r = 0; r < rows.length; r += 1) {
-          var row = rows[r];
+        var current = null;
+        function flush(endAt) {
+          if (current && current.text) {
+            current.end = endAt === null || endAt === undefined ? null : endAt;
+            out.push(current);
+          }
+          current = null;
+        }
+        (lines || []).forEach(function (line) {
+          var raw = String(line || "").replace(/\s+/g, " ").trim();
+          if (!raw) {
+            return;
+          }
+          if (/^\d{1,2}:\d{2}(?::\d{2})?$/.test(raw)) {
+            var onlyStart = parseTranscriptPanelTimestamp(raw);
+            if (onlyStart !== null) {
+              flush(onlyStart);
+              current = { start: onlyStart, end: null, text: "" };
+            }
+            return;
+          }
+          var inline = /^(\d{1,2}:\d{2}(?::\d{2})?)\s+(.+)$/.exec(raw);
+          if (inline) {
+            var inlineStart = parseTranscriptPanelTimestamp(inline[1]);
+            if (inlineStart !== null) {
+              flush(inlineStart);
+              current = { start: inlineStart, end: null, text: inline[2].trim() };
+            }
+            return;
+          }
+          if (current) {
+            current.text = current.text ? current.text + " " + raw : raw;
+          }
+        });
+        flush(null);
+        return finishPanelSegments(out.filter(function (seg) { return seg.text; }), 4);
+      }
+      function findTranscriptPanel() {
+        var selectors = [
+          'ytd-engagement-panel-section-list-renderer[target-id*="transcript" i]',
+          '[target-id="engagement-panel-searchable-transcript"]',
+          "ytd-transcript-renderer",
+          "macro-markers-panel-renderer"
+        ];
+        for (var i = 0; i < selectors.length; i += 1) {
+          var el = null;
+          try { el = document.querySelector(selectors[i]); } catch (error) { el = null; }
+          if (el) {
+            return el;
+          }
+        }
+        return null;
+      }
+      function parseTranscriptPanelDom() {
+        var panel = findTranscriptPanel();
+        var rootNode = panel || document;
+        // Strategy A (legacy rows)
+        var legacyRows = rootNode.querySelectorAll("ytd-transcript-segment-renderer");
+        var legacy = [];
+        for (var r = 0; r < legacyRows.length; r += 1) {
+          var row = legacyRows[r];
           var tsEl = row.querySelector(".segment-timestamp");
           var textEl = row.querySelector(".segment-text");
           var start = parseTranscriptPanelTimestamp(tsEl ? tsEl.textContent : "");
           var text = textEl ? String(textEl.textContent || "").replace(/\s+/g, " ").trim() : "";
           if (start !== null && text) {
-            out.push({ start: start, end: null, text: text });
+            legacy.push({ start: start, end: null, text: text });
           }
         }
-        out.sort(function (a, b) { return a.start - b.start; });
-        for (var i = 0; i < out.length; i += 1) {
-          var next = out[i + 1];
-          out[i].end = next && next.start > out[i].start ? next.start : out[i].start + 2;
+        if (legacy.length >= 3) {
+          return finishPanelSegments(legacy, 2);
         }
-        return out;
+        // Strategy B (2026 view-model rows)
+        var vmRows = rootNode.querySelectorAll("transcript-segment-view-model");
+        var viewModelSegments = [];
+        for (var v = 0; v < vmRows.length; v += 1) {
+          var vmRow = vmRows[v];
+          var tsElB = null;
+          var textElB = null;
+          try { tsElB = vmRow.querySelector('[class*="timestamp" i], [aria-label*="seconds" i], .ytwTranscriptSegmentViewModelTimestamp'); } catch (error) { tsElB = null; }
+          try { textElB = vmRow.querySelector('span[role="text"], .yt-core-attributed-string, yt-formatted-string'); } catch (error) { textElB = null; }
+          var startB = parseTranscriptPanelTimestamp(tsElB ? tsElB.textContent : "");
+          var textB = textElB ? String(textElB.textContent || "").replace(/\s+/g, " ").trim() : "";
+          if (startB !== null && textB) {
+            viewModelSegments.push({ start: startB, end: null, text: textB });
+          } else {
+            var rowInner = String(vmRow.innerText || vmRow.textContent || "");
+            var pairedRow = pairPanelLines(rowInner.split(/\n+/));
+            for (var p = 0; p < pairedRow.length; p += 1) {
+              viewModelSegments.push(pairedRow[p]);
+            }
+          }
+        }
+        if (viewModelSegments.length >= 3) {
+          return finishPanelSegments(viewModelSegments, 4);
+        }
+        // Strategy C (universal panel line pairing — survives YT renames)
+        if (panel) {
+          var paired = pairPanelLines(String(panel.innerText || "").split(/\n+/));
+          if (paired.length >= 3) {
+            return paired;
+          }
+          if (paired.length > viewModelSegments.length) {
+            viewModelSegments = paired;
+          }
+        }
+        return finishPanelSegments(viewModelSegments.length ? viewModelSegments : legacy, 4);
       }
       async function harvestTranscriptPanel(panelVideoId) {
         var existing = parseTranscriptPanelDom();
@@ -1713,7 +1874,7 @@
           } catch (clickError) {
             return [];
           }
-          var harvestDeadline = Date.now() + 2500;
+          var harvestDeadline = Date.now() + 4000;
           while (Date.now() < harvestDeadline) {
             var domSegments = parseTranscriptPanelDom();
             if (domSegments.length >= 3) {
@@ -1730,13 +1891,17 @@
                 }
               } catch (sniffError) { /* keep polling DOM */ }
             }
-            await new Promise(function (resolve) { setTimeout(resolve, 80); });
+            await new Promise(function (resolve) { setTimeout(resolve, 100); });
           }
           return parseTranscriptPanelDom();
         } finally {
           if (openedByUs) {
-            var closeBtn = document.querySelector('button[aria-label*="Close transcript" i]')
-              || document.querySelector('ytd-engagement-panel-section-list-renderer button[aria-label*="Close" i]');
+            var panelNow = findTranscriptPanel();
+            var closeBtn = panelNow ? panelNow.querySelector('#visibility-button button, button[aria-label*="Close" i]') : null;
+            if (!closeBtn) {
+              closeBtn = document.querySelector('button[aria-label*="Close transcript" i]')
+                || document.querySelector('ytd-engagement-panel-section-list-renderer button[aria-label*="Close" i]');
+            }
             if (closeBtn) {
               try { closeBtn.click(); } catch (closeError) { /* ignore */ }
             }

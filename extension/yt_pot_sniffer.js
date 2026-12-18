@@ -204,7 +204,7 @@
             url = input.url;
           }
           var videoId = videoIdFromTimedtextUrl(url);
-          var isGetTranscript = url.indexOf("/youtubei/v1/get_transcript") !== -1;
+          var isGetTranscript = url.indexOf("/youtubei/v1/get_transcript") !== -1 || url.indexOf("/youtubei/v1/get_panel") !== -1;
           if ((videoId || isGetTranscript) && result && typeof result.then === "function") {
             result.then(function (response) {
               try {
@@ -243,7 +243,7 @@
         try {
           this.__doomfilterUrl = String(url || "");
           var videoId = videoIdFromTimedtextUrl(this.__doomfilterUrl);
-          var isGetTranscriptXhr = this.__doomfilterUrl.indexOf("/youtubei/v1/get_transcript") !== -1;
+          var isGetTranscriptXhr = this.__doomfilterUrl.indexOf("/youtubei/v1/get_transcript") !== -1 || this.__doomfilterUrl.indexOf("/youtubei/v1/get_panel") !== -1;
           if ((videoId || isGetTranscriptXhr) && typeof this.addEventListener === "function") {
             var self = this;
             this.addEventListener("load", function () {

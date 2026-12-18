@@ -197,6 +197,13 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   xhr2.response = { actions: [{ updateEngagementPanelAction: {} }], marker: "x".repeat(60) };
   xhr2.__fire("load");
   check("sniffer caches get_transcript body", Boolean(sandbox2.__doomfilterTranscriptBodies && sandbox2.__doomfilterTranscriptBodies.dQw4w9WgXcQ));
+  const xhr3 = new FakeXHR();
+  xhr3.open("POST", "https://www.youtube.com/youtubei/v1/get_panel?key=xyz");
+  xhr3.responseType = "json";
+  xhr3.response = { response: { engagementPanelSectionListRenderer: { marker: "y".repeat(60) } } };
+  xhr3.__fire("load");
+  check("sniffer caches get_panel body", Boolean(sandbox2.__doomfilterTranscriptBodies && sandbox2.__doomfilterTranscriptBodies.dQw4w9WgXcQ &&
+    String(sandbox2.__doomfilterTranscriptBodies.dQw4w9WgXcQ.text).includes("engagementPanelSectionListRenderer")));
 }
 
 // Native transcript panel timestamp parsing (extracted pure helper).
@@ -204,15 +211,82 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   const startIdx = popupSrc.indexOf("function parseTranscriptPanelTimestamp");
   check("popup defines panel timestamp parser", startIdx !== -1);
   if (startIdx !== -1) {
-    const endIdx = popupSrc.indexOf("function parseTranscriptPanelDom", startIdx);
+    const endIdx = popupSrc.indexOf("async function harvestTranscriptPanel", startIdx);
     const fnText = popupSrc.slice(startIdx, endIdx);
     const sandbox3 = {};
     vm.createContext(sandbox3);
-    vm.runInContext(fnText + "\nthis.__parseTs = parseTranscriptPanelTimestamp;", sandbox3);
+    vm.runInContext(fnText + "\nthis.__parseTs = parseTranscriptPanelTimestamp; this.__pair = pairPanelLines; this.__parseDom = parseTranscriptPanelDom;", sandbox3);
     check("panel timestamp 1:02", sandbox3.__parseTs("1:02") === 62);
     check("panel timestamp 1:02:05", sandbox3.__parseTs("1:02:05") === 3725);
     check("panel timestamp 12:34:56", sandbox3.__parseTs("12:34:56") === 45296);
     check("panel timestamp garbage is null", sandbox3.__parseTs("soon") === null);
+    const paired = sandbox3.__pair(["0:20", "Earlier this week, the car stopped.", "0:26 At one point the car stopped.", "0:31", "Final line here"]);
+    check("pairPanelLines pairs timestamp + following caption", paired.length === 3 && paired[0].start === 20 && paired[0].end === 26 && paired[0].text.includes("Earlier this week"), JSON.stringify(paired));
+    check("pairPanelLines handles inline timestamp format", paired[1].start === 26 && paired[1].text === "At one point the car stopped.", JSON.stringify(paired));
+    check("pairPanelLines last segment gets +4 end", paired[2].start === 31 && paired[2].end === 35, JSON.stringify(paired));
+    // Strategy A (legacy rows) + B (view-model rows) + C (panel innerText)
+    // against a stubbed document with switchable row sets.
+    let domMode = "legacy";
+    let panelStub = null;
+    function fakeRow(tsText, bodyText) {
+      return {
+        querySelector(sel) {
+          if (sel.includes("segment-timestamp") || sel.includes("timestamp")) return { textContent: tsText };
+          if (sel.includes("segment-text") || sel.includes("role")) return { textContent: bodyText };
+          return null;
+        },
+        innerText: tsText + "\n" + bodyText,
+        textContent: tsText + bodyText
+      };
+    }
+    const legacyRows = [fakeRow("0:20", "Earlier this week, the car stopped."), fakeRow("0:26", "At one point the car stopped."), fakeRow("0:31", "Third legacy line")];
+    const vmRows = [fakeRow("0:26", "At one point the car stopped."), fakeRow("0:31", "Third view model line"), fakeRow("0:40", "Fourth view model line")];
+    sandbox3.document = {
+      querySelector(sel) { return panelStub; },
+      querySelectorAll(sel) {
+        if (sel.includes("ytd-transcript-segment-renderer")) return domMode === "legacy" ? legacyRows : [];
+        if (sel.includes("transcript-segment-view-model")) return domMode === "viewmodel" ? vmRows : [];
+        return [];
+      }
+    };
+    const domLegacy = sandbox3.__parseDom();
+    check("Strategy A parses legacy segment rows", domLegacy.length === 3 && domLegacy[0].start === 20 && domLegacy[0].text.includes("Earlier"), JSON.stringify(domLegacy));
+    domMode = "viewmodel";
+    const domVm = sandbox3.__parseDom();
+    check("Strategy B parses view-model rows", domVm.length === 3 && domVm[0].text === "At one point the car stopped.", JSON.stringify(domVm));
+    domMode = "universal";
+    panelStub = {
+      querySelectorAll() { return []; },
+      innerText: "0:20\nEarlier this week, the car stopped.\n0:26 At one point the car stopped.\n0:31\nThird universal line"
+    };
+    const domUniversal = sandbox3.__parseDom();
+    check("Strategy C pairs universal panel innerText lines", domUniversal.length === 3 && domUniversal[1].text === "At one point the car stopped.", JSON.stringify(domUniversal));
+  }
+  // get_transcript JSON: legacy renderer + 2026 view-model + generic nodes.
+  {
+    const collectStart = popupSrc.indexOf("function collectTranscriptSegments");
+    const collectEnd = popupSrc.indexOf("function parseTranscriptPanelTimestamp", collectStart);
+    check("popup defines collectTranscriptSegments", collectStart !== -1 && collectEnd > collectStart);
+    if (collectStart !== -1 && collectEnd > collectStart) {
+      const tsStart = popupSrc.indexOf("function parseTranscriptPanelTimestamp");
+      const tsEnd = popupSrc.indexOf("function finishPanelSegments", tsStart);
+      const collectText = popupSrc.slice(tsStart, tsEnd) + "\n" + popupSrc.slice(collectStart, collectEnd) + "\nthis.__collect = collectTranscriptSegments;";
+      const sandbox4 = {};
+      vm.createContext(sandbox4);
+      vm.runInContext(collectText, sandbox4);
+      const legacyOut = [];
+      sandbox4.__collect({ transcriptSegmentRenderer: { startMs: "1000", endMs: "3000", snippet: { runs: [{ text: "Hello legacy" }] } } }, legacyOut, 0);
+      check("get_transcript legacy renderer fixture", legacyOut.length === 1 && legacyOut[0].start === 1 && legacyOut[0].end === 3 && legacyOut[0].text === "Hello legacy", JSON.stringify(legacyOut));
+      const vmOut = [];
+      sandbox4.__collect({ transcriptSegmentViewModel: { startMs: "5000", endMs: "8000", snippet: { runs: [{ text: "New model text" }] } } }, vmOut, 0);
+      check("get_transcript view-model fixture (startMs)", vmOut.length === 1 && vmOut[0].start === 5 && vmOut[0].end === 8 && vmOut[0].text === "New model text", JSON.stringify(vmOut));
+      const vmTextOut = [];
+      sandbox4.__collect({ transcriptSegmentViewModel: { timestampText: "0:07", text: { content: "Seven seconds in" } } }, vmTextOut, 0);
+      check("get_transcript view-model fixture (timestampText)", vmTextOut.length === 1 && vmTextOut[0].start === 7 && vmTextOut[0].text === "Seven seconds in", JSON.stringify(vmTextOut));
+      const genericOut = [];
+      sandbox4.__collect({ startMs: "9000", snippet: { runs: [{ text: "Generic node caption" }] } }, genericOut, 0);
+      check("get_transcript generic timestamp node fixture", genericOut.length === 1 && genericOut[0].start === 9 && genericOut[0].text === "Generic node caption", JSON.stringify(genericOut));
+    }
   }
   check("popup wires transcript-panel tier", popupSrc.includes("transcript-panel") && popupSrc.includes("harvestTranscriptPanel"));
   check("popup tier2 sends visitor-id headers", popupSrc.includes("X-Goog-Visitor-Id") && popupSrc.includes("X-YouTube-Client-Name"));
