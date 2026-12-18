@@ -2559,7 +2559,10 @@
     tab.appendChild(img);
     var tip = document.createElement("span");
     tip.className = "doomfilter-edge-tip";
-    tip.textContent = "\u2318J DoomFilter";
+    var navPlatform = typeof navigator !== "undefined" && navigator ? String(navigator.platform || "") : "";
+    var navUserAgent = typeof navigator !== "undefined" && navigator ? String(navigator.userAgent || "") : "";
+    var isMacPlatform = /Mac|iPhone|iPad|iPod/.test(navPlatform + " " + navUserAgent);
+    tip.textContent = isMacPlatform ? "\u2318 J" : "Ctrl J";
     tab.appendChild(tip);
     tab.addEventListener("click", function (event) {
       event.preventDefault();
@@ -4625,6 +4628,17 @@
   function bindGlobalEvents() {
     window.addEventListener("keydown", function (event) {
       if ((event.metaKey || event.ctrlKey) && String(event.key || "").toLowerCase() === "j") {
+        if (event.repeat) {
+          return;
+        }
+        var target = event.target;
+        var inEditable = Boolean(target) && (
+          target.isContentEditable === true ||
+          (typeof target.closest === "function" && target.closest("input, textarea, select, [contenteditable]"))
+        );
+        if (inEditable) {
+          return;
+        }
         event.preventDefault();
         edgeDockActivate();
       }

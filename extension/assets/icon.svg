@@ -1,18 +1,20 @@
-<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <radialGradient id="doomGlow" cx="50%" cy="40%" r="60%">
-      <stop offset="0%" stop-color="#39ff14" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#030504" stop-opacity="1"/>
-    </radialGradient>
+    <linearGradient id="dfSheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <path id="dfPetal" d="M64 66 C57 52 51 42 51 31 C51 19 56 11 64 11 C72 11 77 19 77 31 C77 42 71 52 64 66 Z"/>
   </defs>
-  <rect width="64" height="64" rx="14" fill="url(#doomGlow)"/>
-  <!-- Dr. Doom Hood -->
-  <path d="M32 6L54 16V33C54 46.5 44.5 55.5 32 59C19.5 55.5 10 46.5 10 33V16L32 6Z" fill="#0a2a07" stroke="#39ff14" stroke-width="2.5"/>
-  <!-- Iron Mask -->
-  <path d="M32 14C23 14 18 20.5 18 29.5L19.5 39C20.5 45.5 25.5 50 32 52C38.5 50 43.5 45.5 44.5 39L46 29.5C46 20.5 41 14 32 14Z" fill="#141c14" stroke="#39ff14" stroke-width="1.6"/>
-  <!-- Glowing Green Eyes -->
-  <path d="M21.5 29L29.5 31.2L28.5 34.4L22.2 32.8Z" fill="#39ff14"/>
-  <path d="M42.5 29L34.5 31.2L35.5 34.4L41.8 32.8Z" fill="#39ff14"/>
-  <!-- Mask Grille -->
-  <path d="M25.5 40.5H38.5M27 44H37" stroke="#39ff14" stroke-width="1.8" stroke-linecap="round"/>
+  <rect width="128" height="128" rx="32" fill="#111111"/>
+  <rect width="128" height="128" rx="32" fill="url(#dfSheen)"/>
+  <g fill="#FFFFFF">
+    <use href="#dfPetal"/>
+    <use href="#dfPetal" transform="rotate(60 64 64)"/>
+    <use href="#dfPetal" transform="rotate(120 64 64)"/>
+    <use href="#dfPetal" transform="rotate(180 64 64)"/>
+    <use href="#dfPetal" transform="rotate(240 64 64)"/>
+    <use href="#dfPetal" transform="rotate(300 64 64)"/>
+  </g>
+  <circle cx="64" cy="64" r="6" fill="#111111"/>
 </svg>

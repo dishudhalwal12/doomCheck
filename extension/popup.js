@@ -18,6 +18,8 @@
     abortController: null,
     statusTimers: [],
     elapsedTimer: 0,
+    scanPhaseTimer: 0,
+    scanStartedAt: 0,
     scanPollTimer: 0,
     streamStatusText: "",
     lastTimeline: null,
@@ -259,6 +261,18 @@
     els.heroVerdictTitle = document.getElementById("heroVerdictTitle");
     els.heroVerdictSummary = document.getElementById("heroVerdictSummary");
     els.haloImg = document.getElementById("haloImg");
+    els.scanSlot = document.getElementById("scanSlot");
+    els.deepfakeSlot = document.getElementById("deepfakeSlot");
+    els.scanCancelSlot = document.getElementById("scanCancelSlot");
+    els.resultActionSlot = document.getElementById("resultActionSlot");
+    els.scanElapsed = document.getElementById("scanElapsed");
+    els.videoPreviewImg = document.getElementById("videoPreviewImg");
+    els.previewFallback = document.getElementById("previewFallback");
+    els.previewFallbackLabel = document.getElementById("previewFallbackLabel");
+    els.badgeCheckIcon = document.getElementById("badgeCheckIcon");
+    els.badgeAlertIcon = document.getElementById("badgeAlertIcon");
+    els.resultSummaryText = document.getElementById("resultSummaryText");
+    els.resultFooterTitle = document.getElementById("resultFooterTitle");
     els.resultChips = document.getElementById("resultChips");
     els.verdictReportList = document.getElementById("verdictReportList");
     els.floatBtn = document.getElementById("floatBtn");
@@ -288,6 +302,11 @@
       clearInterval(state.elapsedTimer);
       state.elapsedTimer = 0;
     }
+    if (state.scanPhaseTimer) {
+      clearInterval(state.scanPhaseTimer);
+      state.scanPhaseTimer = 0;
+    }
+    state.scanStartedAt = 0;
     if (state.scanPollTimer) {
       clearInterval(state.scanPollTimer);
       state.scanPollTimer = 0;
@@ -397,16 +416,98 @@
     }
   }
 
+  function currentResultIsDeepfake() {
+    var timeline = state.lastTimeline || {};
+    var analysis = state.lastDeepfakeAnalysis || timeline.deepfake_analysis || {};
+    var status = String(analysis.status || "").toUpperCase();
+    var verdict = String(analysis.verdict || "").toUpperCase();
+    var triggers = Array.isArray(timeline.triggers) ? timeline.triggers : [];
+    var hasDeepfakeTrigger = triggers.some(function (t) {
+      return t && t.kind === "deepfake" &&
+        (t.verdict === "FALSE" || t.verdict === "MISLEADING" || t.verdict === "OUT_OF_CONTEXT");
+    });
+    if (hasDeepfakeTrigger) {
+      return true;
+    }
+    if (timeline.pipeline === "deepfake") {
+      return true;
+    }
+    return status !== "SKIPPED" &&
+      verdict !== "DISABLED_FOR_FACTCHECK_MODE" &&
+      (verdict === "DEEPFAKE_DETECTED" || verdict === "SUSPICIOUS_MANIPULATION" ||
+        verdict === "AUTHENTIC" || verdict === "NO_FACE_DETECTED");
+  }
+
+  function appendButtonToSlot(button, slot) {
+    if (button && slot && button.parentNode !== slot) {
+      slot.appendChild(button);
+    }
+  }
+
+  // The 4 static buttons are reparented (listeners/IDs preserved) into the
+  // idle stack, the scanning Cancel slot, or the result status-bar slot.
+  function placeActionButtons(phase) {
+    if (!els.scanBtn || !els.deepfakeBtn) {
+      return;
+    }
+    if (phase === "scanning") {
+      appendButtonToSlot(els.scanBtn, els.scanCancelSlot);
+    } else if (phase === "result") {
+      if (currentResultIsDeepfake()) {
+        appendButtonToSlot(els.deepfakeBtn, els.resultActionSlot);
+      } else {
+        appendButtonToSlot(els.scanBtn, els.resultActionSlot);
+      }
+    } else {
+      appendButtonToSlot(els.scanBtn, els.scanSlot);
+      appendButtonToSlot(els.deepfakeBtn, els.deepfakeSlot);
+    }
+  }
+
+  function setForensicsVisible(visible) {
+    if (els.forensicsPanel) {
+      els.forensicsPanel.hidden = !visible;
+    }
+  }
+
   function setPopupPhase(phase) {
     var app = document.getElementById("app");
     if (app) {
       app.dataset.phase = phase;
     }
+    if (phase === "idle") {
+      setHeroTone("safe");
+    }
+    placeActionButtons(phase);
+    if (phase === "scanning") {
+      if (!state.scanPhaseTimer) {
+        state.scanStartedAt = Date.now();
+        if (els.scanElapsed) {
+          els.scanElapsed.textContent = "0:00";
+        }
+        state.scanPhaseTimer = setInterval(function () {
+          if (els.scanElapsed && state.scanStartedAt) {
+            els.scanElapsed.textContent = formatTime(Math.floor((Date.now() - state.scanStartedAt) / 1000));
+          }
+        }, 250);
+      }
+    } else if (state.scanPhaseTimer) {
+      clearInterval(state.scanPhaseTimer);
+      state.scanPhaseTimer = 0;
+      state.scanStartedAt = 0;
+    }
   }
 
-  function setHeroTheme(theme) {
+  function setHeroTone(theme) {
+    var danger = theme === "danger";
     if (els.heroCard) {
-      els.heroCard.dataset.theme = theme === "danger" ? "danger" : "safe";
+      els.heroCard.dataset.tone = danger ? "crimson" : "emerald";
+    }
+    if (els.badgeCheckIcon) {
+      els.badgeCheckIcon.hidden = danger;
+    }
+    if (els.badgeAlertIcon) {
+      els.badgeAlertIcon.hidden = !danger;
     }
   }
 
@@ -456,13 +557,19 @@
     chips.slice(0, 8).forEach(function (chip, index) {
       var el = document.createElement("div");
       el.className = "df-chip is-" + chip.kind;
-      el.style.animationDelay = String(index * 60) + "ms";
-      el.textContent = chip.text;
+      el.style.animationDelay = String(index * 55) + "ms";
+      var icon = document.createElement("span");
+      icon.className = "df-chip-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.textContent = chip.kind === "risk" ? "!" : chip.kind === "safe" ? "\u2713" : "\u2022";
+      el.appendChild(icon);
+      el.appendChild(document.createTextNode(chip.text));
       container.appendChild(el);
     });
   }
 
   function resetForensics() {
+    setForensicsVisible(false);
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "idle";
     }
@@ -576,6 +683,7 @@
   }
 
   function setForensicsAnalyzing() {
+    setForensicsVisible(true);
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "loading";
     }
@@ -673,21 +781,37 @@
       pill.dataset.kind = "safe";
     }
 
-    setHeroTheme(pill.dataset.kind === "danger" ? "danger" : "safe");
-    if (els.haloImg) {
-      var haloFile = "assets/icon.svg";
-      if (isDeepfake) haloFile = "assets/stickers/doom_context.png";
-      else if (hasFalse) haloFile = "assets/stickers/hulk_no_cap.png";
-      else if (hasMisleading) haloFile = "assets/stickers/tony_dont_lie.png";
-      else if (hasVerified) haloFile = "assets/stickers/verified_shield.png";
-      els.haloImg.src = haloFile;
-    }
+    setHeroTone(pill.dataset.kind === "danger" ? "danger" : "safe");
+    var hasDeepfakeResult = isDeepfakePipeline || isDeepfake ||
+      (dfStatus !== "" && dfStatus !== "SKIPPED" && dfVerdict !== "DISABLED_FOR_FACTCHECK_MODE");
+    setForensicsVisible(hasDeepfakeResult);
     if (els.heroVerdictTitle) {
-      els.heroVerdictTitle.textContent = String(pill.textContent || "");
+      els.heroVerdictTitle.textContent = isDeepfake
+        ? "Heads up! Deepfake detected!"
+        : (hasFalse || hasMisleading)
+          ? "Hold on! Misleading claims found!"
+          : "Woohoo! This video checks out!";
     }
     if (els.heroVerdictSummary) {
-      var heroSummary = df.plain_reason || df.reason || (triggers[0] && triggers[0].explanation) || "";
-      els.heroVerdictSummary.textContent = heroSummary ? String(heroSummary) : "";
+      if (triggers.length) {
+        els.heroVerdictSummary.textContent =
+          "We checked " + triggers.length + " claim" + (triggers.length === 1 ? "" : "s") + " across this video";
+      } else {
+        var heroSummary = df.plain_reason || df.reason || "No claims flagged in this video.";
+        els.heroVerdictSummary.textContent = String(heroSummary);
+      }
+    }
+    // Timeline just changed: make sure the result-bar pill holds the right
+    // button even if setBusy(false) ran before this render (background scans).
+    var resultPhaseApp = document.getElementById("app");
+    placeActionButtons(resultPhaseApp ? resultPhaseApp.dataset.phase : "result");
+    if (!state.busy) {
+      if (els.scanBtnLabel) {
+        els.scanBtnLabel.textContent = currentResultIsDeepfake() ? "Scan the facts" : "Scan again \u2192";
+      }
+      if (els.deepfakeBtnLabel) {
+        els.deepfakeBtnLabel.textContent = currentResultIsDeepfake() ? "Check Face \u2192" : "Deepfake Detection";
+      }
     }
     renderResultChips();
 
@@ -875,7 +999,7 @@
 
     var title = document.createElement("strong");
     title.textContent = "DOOMFILTER \u00b7 PORTABLE SHIELD (DRAG ME)";
-    title.style.color = "#39ff14";
+    title.style.color = "#22c55e";
     title.style.fontSize = "11px";
     title.style.letterSpacing = "0.08em";
 
@@ -923,7 +1047,7 @@
     if (hasDeepfakeResult) {
       var dfRow = document.createElement("div");
       dfRow.textContent = "Deepfake Forensics: " + dfVerdict.replace(/_/g, " ") + " (" + scoreStr + ")";
-      dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#39ff14";
+      dfRow.style.color = dfVerdict === "DEEPFAKE_DETECTED" || dfVerdict === "SUSPICIOUS_MANIPULATION" ? "#FB7185" : "#22c55e";
       dfRow.style.fontWeight = "600";
       body.appendChild(dfRow);
       if (df.plain_reason) {
@@ -962,7 +1086,7 @@
         var tag = document.createElement("div");
         tag.textContent = "[" + String(t.verdict || "INFO") + "] " + (t.headline || "");
         tag.style.fontWeight = "700";
-        tag.style.color = (t.verdict === "VERIFIED") ? "#39ff14" : "#FB7185";
+        tag.style.color = (t.verdict === "VERIFIED") ? "#22c55e" : "#FB7185";
         card.appendChild(tag);
 
         if (t.explanation) {
@@ -992,7 +1116,7 @@
               borderRadius: "6px",
               background: "rgba(34, 197, 94, 0.12)",
               border: "1px solid rgba(34, 197, 94, 0.45)",
-              color: "#39ff14",
+              color: "#22c55e",
               fontSize: "12.5px",
               fontWeight: "700",
               textDecoration: "none"
@@ -1058,6 +1182,12 @@
       verdict === "SUSPICIOUS_MANIPULATION";
     els.forensicsPanel.dataset.state = status ? status.toLowerCase() : "unknown";
     els.forensicsPanel.dataset.risk = risk ? "true" : "false";
+    // Fact-check placeholders (SKIPPED / DISABLED_FOR_FACTCHECK_MODE) and
+    // empty analysis are not deepfake results: keep the panel hidden.
+    setForensicsVisible(
+      status === "COMPLETED" || status === "RUNNING" || status === "FAILED" ||
+      (verdict !== "" && verdict !== "UNKNOWN" && verdict !== "DISABLED_FOR_FACTCHECK_MODE")
+    );
 
     var stateText = verdict && verdict !== "UNKNOWN" ? verdict.replace(/_/g, " ") : status || "NOT RUN";
     els.forensicsState.textContent = stateText;
@@ -1093,7 +1223,7 @@
       els.lipSyncValue.dataset.kind = "unknown";
     }
     renderForensicTags(analysis);
-    setHeroTheme(risk ? "danger" : "safe");
+    setHeroTone(risk ? "danger" : "safe");
     renderResultChips();
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
@@ -1114,9 +1244,10 @@
   function syncControls() {
     var info = state.tabInfo;
     var scanning = state.busy && state.activeAction === "scan";
-    // While a scan is running the Scan button becomes Cancel Scan, so it must
-    // stay enabled; the deepfake action still waits for the scan to finish.
-    els.scanBtn.disabled = !info.scanSupported || (state.busy && !scanning);
+    // While any run is active the Scan button becomes Cancel Scan (in the
+    // scanning hero), so it must stay enabled for both scan and deepfake;
+    // the deepfake action still waits for the run to finish.
+    els.scanBtn.disabled = !state.busy && !info.scanSupported;
     els.deepfakeBtn.disabled = state.busy || !(info.deepfakeSupported || info.scanSupported);
     if (els.floatBtn) {
       els.floatBtn.disabled = !state.lastTimeline;
@@ -1198,14 +1329,27 @@
     } else if (!state.busy) {
       resetDeepfakeProgress();
     }
-    els.scanBtnLabel.textContent = scanning ? "Cancel Scan \u2715" : "Scan the facts";
-    setPopupPhase(state.busy ? "scanning" : (state.lastTimeline || state.lastDeepfakeAnalysis ? "result" : "idle"));
-    if (scanning) {
+    var phase = state.busy ? "scanning" : (state.lastTimeline || state.lastDeepfakeAnalysis ? "result" : "idle");
+    var busyDeepfake = phase === "result" && currentResultIsDeepfake();
+    if (scanning || detecting) {
+      els.scanBtnLabel.textContent = "Cancel Scan";
+    } else if (busyDeepfake) {
+      els.scanBtnLabel.textContent = "Scan the facts";
+    } else if (phase === "result") {
+      els.scanBtnLabel.textContent = "Scan again \u2192";
+    } else {
+      els.scanBtnLabel.textContent = "Scan the facts";
+    }
+    if (state.busy && action === "scan") {
+      setForensicsVisible(false);
+    }
+    setPopupPhase(phase);
+    if (scanning || detecting) {
       if (typeof els.scanBtn.setAttribute === "function") els.scanBtn.setAttribute("aria-label", "Cancel active scan");
     } else if (typeof els.scanBtn.removeAttribute === "function") {
       els.scanBtn.removeAttribute("aria-label");
     }
-    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Deepfake Detection";
+    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : (busyDeepfake ? "Check Face \u2192" : "Deepfake Detection");
     syncControls();
   }
 
@@ -1292,14 +1436,53 @@
     els.pipelineLog.scrollTop = els.pipelineLog.scrollHeight;
   }
 
+  function updatePreviewThumbnail(rawUrl) {
+    if (!els.videoPreviewImg) {
+      return;
+    }
+    var videoId = null;
+    try {
+      videoId = extractYouTubeId(new URL(rawUrl));
+    } catch (error) {
+      videoId = null;
+    }
+    if (videoId) {
+      els.videoPreviewImg.src = "https://i.ytimg.com/vi/" + encodeURIComponent(videoId) + "/hqdefault.jpg";
+      els.videoPreviewImg.hidden = false;
+      if (els.previewFallback) {
+        els.previewFallback.hidden = true;
+      }
+    } else {
+      els.videoPreviewImg.hidden = true;
+      els.videoPreviewImg.removeAttribute("src");
+      if (els.previewFallback) {
+        els.previewFallback.hidden = false;
+      }
+      if (els.previewFallbackLabel) {
+        els.previewFallbackLabel.textContent =
+          state.tabInfo && state.tabInfo.platformLabel ? state.tabInfo.platformLabel + " preview unavailable" : "Video preview";
+      }
+    }
+  }
+
   function renderTab() {
     var tab = state.activeTab;
     var rawUrl = tab && typeof tab.url === "string" ? tab.url : "";
-    els.tabUrl.textContent = cleanTabTitle(tab, rawUrl);
+    var cleanTitle = cleanTabTitle(tab, rawUrl);
+    els.tabUrl.textContent = cleanTitle;
     els.tabUrl.title = rawUrl || "";
+    if (els.resultFooterTitle) {
+      els.resultFooterTitle.textContent = cleanTitle;
+      els.resultFooterTitle.title = rawUrl || "";
+    }
+    if (els.resultSummaryText) {
+      els.resultSummaryText.textContent = cleanTitle;
+      els.resultSummaryText.title = rawUrl || "";
+    }
     els.platformPill.textContent = state.tabInfo.platformLabel;
     els.platformPill.dataset.kind = state.tabInfo.platform;
     els.platformPill.dataset.ready = state.tabInfo.scanSupported ? "true" : "false";
+    updatePreviewThumbnail(rawUrl);
   }
 
   function friendlyError(error) {
@@ -1977,14 +2160,28 @@
         return finishPanelSegments(viewModelSegments.length ? viewModelSegments : legacy, 4);
       }
       async function harvestTranscriptPanel(panelVideoId) {
-        var existing = parseTranscriptPanelDom();
-        if (existing.length >= 3) {
-          return existing;
-        }
         var savedY = window.scrollY || 0;
         var openedByUs = false;
         var harvestClassAdded = false;
+        // Hide every transcript engagement panel BEFORE touching the DOM so
+        // the user never sees the native panel flash open (or stay open).
+        var hideStyle = null;
         try {
+          hideStyle = document.createElement("style");
+          hideStyle.id = "doomfilter-hide-transcript-style";
+          hideStyle.textContent =
+            'ytd-engagement-panel-section-list-renderer[target-id*="transcript"], ' +
+            '#panels ytd-engagement-panel-section-list-renderer[visibility="ENGAGEMENT_PANEL_VISIBILITY_EXPANDED"] ' +
+            '{ opacity: 0 !important; pointer-events: none !important; position: fixed !important; ' +
+            'top: 0 !important; right: 0 !important; width: 1px !important; height: 1px !important; ' +
+            'overflow: hidden !important; z-index: -9999 !important; }';
+          (document.head || document.documentElement).appendChild(hideStyle);
+        } catch (styleError) { /* class-based park below still applies */ }
+        try {
+          var existing = parseTranscriptPanelDom();
+          if (existing.length >= 3) {
+            return existing;
+          }
           document.documentElement.classList.add("doomfilter-transcript-harvest");
           harvestClassAdded = true;
           function findTranscriptButton() {
@@ -2036,15 +2233,34 @@
           return parseTranscriptPanelDom();
         } finally {
           if (openedByUs) {
-            var panelNow = findTranscriptPanel();
-            var closeBtn = panelNow ? panelNow.querySelector('#visibility-button button, button[aria-label*="Close" i]') : null;
-            if (!closeBtn) {
-              closeBtn = document.querySelector('button[aria-label*="Close transcript" i]')
-                || document.querySelector('ytd-engagement-panel-section-list-renderer button[aria-label*="Close" i]');
-            }
-            if (closeBtn) {
-              try { closeBtn.click(); } catch (closeError) { /* ignore */ }
-            }
+            // Close EVERY matching close affordance, then force-hide as a
+            // backup — a single missed button used to leave the panel open.
+            var closeSelectors = [
+              'button[aria-label*="Close transcript" i]',
+              '#visibility-button button',
+              'ytd-engagement-panel-title-header-renderer #visibility-button button'
+            ];
+            var clickedClose = {};
+            closeSelectors.forEach(function (sel) {
+              var buttons = [];
+              try { buttons = Array.prototype.slice.call(document.querySelectorAll(sel)); } catch (selError) { buttons = []; }
+              buttons.forEach(function (btn) {
+                if (clickedClose[btn.__doomfilterCloseKey || (btn.__doomfilterCloseKey = String(Math.random()))]) {
+                  return;
+                }
+                clickedClose[btn.__doomfilterCloseKey] = true;
+                try { btn.click(); } catch (closeError) { /* ignore */ }
+              });
+            });
+            try {
+              document.querySelectorAll('ytd-engagement-panel-section-list-renderer[target-id*="transcript"]').forEach(function (panel) {
+                panel.setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_HIDDEN");
+              });
+            } catch (hideError) { /* ignore */ }
+            await new Promise(function (resolve) { setTimeout(resolve, 120); });
+          }
+          if (hideStyle) {
+            try { hideStyle.remove(); } catch (styleRemoveError) { /* ignore */ }
           }
           if (harvestClassAdded) {
             try { document.documentElement.classList.remove("doomfilter-transcript-harvest"); } catch (classError) { /* ignore */ }
@@ -2652,11 +2868,10 @@
 
   async function handleScanClick() {
     if (state.busy) {
-      // Click-while-scanning is the Cancel affordance (busy label reads
-      // "Cancel Scan"; progress label may overwrite it per-part).
-      if (state.activeAction === "scan") {
-        cancelActiveScan();
-      }
+      // Click-while-scanning is the Cancel affordance: the reparented
+      // #scanBtn reads "Cancel Scan" for both scan and deepfake runs, and
+      // cancelActiveScan stops either transport.
+      cancelActiveScan();
       return;
     }
     var tab = state.activeTab;
@@ -3232,6 +3447,15 @@
       var analysis = saved.data.deepfake_analysis;
       state.lastDeepfakeAnalysis = analysis;
       renderForensics(analysis);
+      var restoredTriggers = Array.isArray(saved.data.triggers)
+        ? saved.data.triggers
+        : (saved.data.deepfake_trigger ? [saved.data.deepfake_trigger] : []);
+      renderVerdictReport({
+        pipeline: "deepfake",
+        deepfake_analysis: analysis,
+        triggers: restoredTriggers
+      });
+      setBusy(false, null);
       setStatus(
         "success",
         "Deepfake check ready: " + String(analysis.verdict || "UNKNOWN").replace(/_/g, " "),
@@ -3662,6 +3886,15 @@
     els.deepfakeBtn.addEventListener("click", function () {
       handleDeepfakeClick();
     });
+
+    if (els.videoPreviewImg) {
+      els.videoPreviewImg.addEventListener("error", function () {
+        els.videoPreviewImg.hidden = true;
+        if (els.previewFallback) {
+          els.previewFallback.hidden = false;
+        }
+      });
+    }
 
     if (els.floatBtn) {
       els.floatBtn.addEventListener("click", async function () {

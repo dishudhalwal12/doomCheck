@@ -679,7 +679,7 @@
       var path = document.createElementNS(svgNS, "path");
       path.setAttribute("d", "M78 0 L68 28 L77 32 L62 68 L71 72 L55 100");
       path.setAttribute("fill", "none");
-      path.setAttribute("stroke", "#39ff14");
+      path.setAttribute("stroke", "#22c55e");
       path.setAttribute("stroke-width", "0.8");
       svg.appendChild(path);
       fx.appendChild(svg);
@@ -726,7 +726,7 @@
     titleEl.textContent = verdict ? title + " \u00b7 " + verdict : title;
     titleEl.style.fontSize = "13px";
     titleEl.style.letterSpacing = "0.04em";
-    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#39ff14" : "#F5F5F7";
+    titleEl.style.color = isDanger ? "#FB7185" : isSafe ? "#22c55e" : "#F5F5F7";
 
     var closeBtn = document.createElement("button");
     closeBtn.type = "button";

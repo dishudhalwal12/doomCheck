@@ -105,11 +105,11 @@ for (const file of extFiles) {
   const text = readFileSync(file, "utf8");
   const lines = text.split("\n");
   lines.forEach((line, index) => {
-    if (/\.innerHTML\b/.test(line)) innerHTMLHits.push(`${rel}:${index + 1}`);
+    if (/\.(innerHTML|outerHTML)\b|insertAdjacentHTML|\beval\s*\(/.test(line)) innerHTMLHits.push(`${rel}:${index + 1}`);
     if (ORANGE_RE.test(line)) orangeHits.push(`${rel}:${index + 1}`);
   });
 }
-check("zero .innerHTML property usage", innerHTMLHits.length === 0, innerHTMLHits.slice(0, 5).join(", "));
+check("zero innerHTML/outerHTML/insertAdjacentHTML/eval usage", innerHTMLHits.length === 0, innerHTMLHits.slice(0, 5).join(", "));
 check("zero orange/amber/yellow hexes", orangeHits.length === 0, orangeHits.slice(0, 5).join(", "));
 
 const popupHtml = readFileSync(join(extDir, "popup.html"), "utf8");
@@ -332,6 +332,78 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   check("checkpoint FLIP reveal hooks present", contentSrc.includes("playCheckpointReveal") && contentSrc.includes("doomfilter-checkpoint-takeover") && contentSrc.includes("translate3d("));
   check("edge dock pill wired", contentSrc.includes("doomfilter-edge-tab") && contentSrc.includes("edgeDockActivate"));
   check("badge_tag rendered in popup + marker tooltip", popupSrc.includes("badge_tag") && contentSrc.includes("badge_tag"));
+}
+
+// SafeLink rebuild: unified bloom, spotless bar, drawer, dock, card, transcript.
+{
+  const popupCss = readExt("popup.css");
+  const overlayCss = readExt("overlay.css");
+  const iconSvg = readExt("assets/icon.svg");
+  const iconMark = readExt("assets/icon-mark.svg");
+  const requiredIds = [
+    "doomLightningOverlay", "app", "heroCard", "healthPill", "healthLabel", "floatBtn", "advancedToggle",
+    "activeTabLabel", "platformPill", "tabUrl", "scanBtn", "scanProgress", "deepfakeBtn", "deepfakeProgress",
+    "statusPanel", "statusTitle", "statusDetail", "haloImg", "heroVerdictTitle", "heroVerdictSummary",
+    "toggleRow", "toggleTitle", "autoPauseToggle", "toggleState", "readyHint", "pipelineFeed", "pipelineLog",
+    "resultChips", "forensicsPanel", "faceDot", "faceIntegrityValue", "lipDot", "lipSyncValue", "forensicsState",
+    "forensicPlain", "forensicTags", "modelBreakdown", "forensicSemantic", "verdictReportPanel",
+    "verdictSummaryPill", "verdictReportList", "advancedPanel", "apiKeyInput", "audioFileInput", "audioCheckResult"
+  ];
+  const missingIds = requiredIds.filter((id) => !popupHtml.includes(`id="${id}"`));
+  check("all legacy popup IDs preserved", missingIds.length === 0, missingIds.join(","));
+  check("hero initial tone is data-tone emerald", popupHtml.includes('data-tone="emerald"'));
+  check("health label sr-only, pill is bare dot", /id="healthLabel" class="sr-only"/.test(popupHtml) && popupCss.includes(".health-dot {\n  width: 7px;"));
+  check("unified bloom SVG (single group opacity, spin keyframes)",
+    popupHtml.includes("df-bloom-svg") && popupHtml.includes('<g opacity="0.42"') && popupCss.includes("doomBloomSpin"));
+  check("hero heights 248/524/284", popupCss.includes('[data-phase="idle"] .df-hero { height: 248px; }') &&
+    popupCss.includes('[data-phase="scanning"] .df-hero { height: 524px; }') &&
+    popupCss.includes('[data-phase="result"] .df-hero { height: 284px; }'));
+  check("emerald + crimson gradients exact (F43F5E bottom)",
+    popupCss.includes("linear-gradient(180deg, #A7F3D0 0%, #6EE7B7 42%, #34D399 78%, #10B981 100%)") &&
+    popupCss.includes("linear-gradient(180deg, #FECDD3 0%, #FDA4AF 42%, #FB7185 76%, #F43F5E 100%)"));
+  check("verdict lines nowrap ellipsis", popupCss.includes("#heroVerdictTitle") && popupCss.includes("#heroVerdictSummary") && popupCss.includes("text-overflow: ellipsis"));
+  check("button reparent slots wired", popupHtml.includes('id="scanSlot"') && popupHtml.includes('id="scanCancelSlot"') &&
+    popupHtml.includes('id="resultActionSlot"') && popupSrc.includes("scanCancelSlot") && popupSrc.includes("resultActionSlot"));
+  check("youtube preview thumbnail wired", popupSrc.includes("i.ytimg.com/vi/") && popupHtml.includes('id="videoPreviewImg"'));
+  check("chips stagger 55ms", popupSrc.includes("index * 55"));
+  check("setHeroTone replaces data-theme", popupSrc.includes("setHeroTone") && popupSrc.includes('dataset.tone') && !popupSrc.includes("dataset.theme"));
+  const drawerIdx = popupHtml.indexOf('id="advancedPanel"');
+  const drawerSlice = drawerIdx === -1 ? "" : popupHtml.slice(drawerIdx, popupHtml.indexOf("</main>"));
+  check("drawer houses toggle/pipeline/breakdown/semantic/api/audio",
+    ["autoPauseToggle", "pipelineLog", "modelBreakdown", "forensicSemantic", "apiKeyInput", "audioFileInput"]
+      .every((id) => drawerSlice.includes(`id="${id}"`)));
+  const forensicsIdx = popupHtml.indexOf('id="forensicsPanel"');
+  const forensicsSlice = forensicsIdx === -1 ? "" : popupHtml.slice(forensicsIdx, drawerIdx === -1 ? undefined : drawerIdx);
+  check("forensics body keeps metrics/tags, breakdown moved out",
+    ["faceDot", "lipSyncValue", "forensicTags"].every((id) => forensicsSlice.includes(`id="${id}"`)) &&
+    !forensicsSlice.includes('id="modelBreakdown"'));
+  check("forensics panel hidden until deepfake runs",
+    /id="forensicsPanel"[^>]*\bhidden\b/.test(popupHtml) && popupSrc.includes("setForensicsVisible"));
+  check("icon.svg squircle bloom + icon-mark present",
+    iconSvg.includes('viewBox="0 0 128 128"') && iconSvg.includes('rx="32"') && iconSvg.includes("#111111") &&
+    iconMark.includes("dfPetalMark"));
+  const warResources = ((manifest.web_accessible_resources || [])[0] || {}).resources || [];
+  check("icon svgs web-accessible for dock img", warResources.includes("assets/icon.svg") && warResources.includes("assets/icon-mark.svg"));
+  check("dock tip text is platform shortcut only", contentSrc.includes("Ctrl J") && contentSrc.includes("\\u2318 J") && !contentSrc.includes("\\u2318J DoomFilter"));
+  check("keydown shortcut guarded in editables", contentSrc.includes("isContentEditable") && contentSrc.includes("event.repeat"));
+  const dockTabSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tab {"), overlayCss.indexOf(".doomfilter-edge-tip {"));
+  check("edge dock 54px white tab with 32px img", dockTabSlice.includes("width: 54px") && dockTabSlice.includes("background: #FFFFFF") && overlayCss.includes(".doomfilter-edge-tab-img {\n  width: 32px"));
+  const tipSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-edge-tip {"), overlayCss.indexOf(".doomfilter-edge-tab:hover"));
+  check("edge tip #4B4E53 pill with caret", tipSlice.includes("background: #4B4E53") && tipSlice.includes(".doomfilter-edge-tip::after"));
+  const cardSlice = overlayCss.slice(overlayCss.indexOf(".doomfilter-card {"), overlayCss.indexOf("@keyframes doomfilter-card-in"));
+  check("overlay card anchored 14px, capped width, wraps anywhere",
+    cardSlice.includes("top: 14px") && cardSlice.includes("right: 14px") &&
+    cardSlice.includes("min(348px, calc(100% - 28px))") && cardSlice.includes("overflow-wrap: anywhere"));
+  check("overlay sticker-wrap inside card bounds", !overlayCss.includes("top: -22px") && overlayCss.includes("top: 10px"));
+  const harvestIdx = popupSrc.indexOf("async function harvestTranscriptPanel");
+  const harvestSlice = harvestIdx === -1 ? "" : popupSrc.slice(harvestIdx, harvestIdx + 7000);
+  const closeIdx = harvestSlice.indexOf('querySelectorAll(');
+  const settleIdx = harvestSlice.indexOf("setTimeout(resolve, 120)");
+  const removeIdx = harvestSlice.indexOf("hideStyle.remove()");
+  check("transcript harvest hides style, closes all, settles, then unhides",
+    harvestSlice.includes("doomfilter-hide-transcript-style") &&
+    harvestSlice.includes('setAttribute("visibility", "ENGAGEMENT_PANEL_VISIBILITY_HIDDEN")') &&
+    closeIdx !== -1 && settleIdx > closeIdx && removeIdx > settleIdx);
 }
 
 console.log(`extension_harness: ${passes} passed, ${failures} failed`);

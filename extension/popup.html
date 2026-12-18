@@ -8,104 +8,126 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <div class="doom-lightning-overlay" id="doomLightningOverlay" aria-hidden="true">
-    <svg class="doom-lightning-svg" viewBox="0 0 384 480" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
-      <path class="doom-bolt doom-bolt-main" d="M210 0 L155 125 L220 140 L130 290 L195 305 L95 480" fill="none" stroke="#22c55e" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-      <path class="doom-bolt doom-bolt-branch" d="M175 130 L95 205 L125 220" fill="none" stroke="#39ff14" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-      <path class="doom-bolt doom-bolt-branch" d="M165 295 L275 355 L245 385" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-    <div class="doom-lightning-badge">DOOMFILTER · VERDICT LOCKED</div>
-  </div>
+  <div class="doom-lightning-overlay" id="doomLightningOverlay" aria-hidden="true"></div>
   <main class="popup df-popup" id="app" data-phase="idle">
-    <section class="df-hero" id="heroCard" data-theme="safe" aria-label="DoomFilter hero">
-      <div class="df-topbar">
+    <section class="df-hero" id="heroCard" data-tone="emerald" aria-label="DoomFilter hero">
+      <div class="df-hero-bar df-topbar">
         <div class="df-brand">
           <span class="df-squircle" aria-hidden="true"><img class="df-squircle-img" src="assets/icon.svg" alt=""></span>
           <span class="df-wordmark">DoomFilter</span>
           <span class="health-pill df-health" id="healthPill" data-state="unknown" title="Live backend / forensics status">
             <span class="health-dot" aria-hidden="true"></span>
-            <span id="healthLabel">…</span>
+            <span id="healthLabel" class="sr-only">…</span>
           </span>
         </div>
         <div class="df-top-actions">
-          <button type="button" class="df-icon-btn" id="floatBtn" title="Float widget" aria-label="Float widget">↗</button>
-          <button type="button" class="df-icon-btn" id="advancedToggle" title="Settings &amp; Audio" aria-label="Settings and audio" aria-expanded="false" aria-controls="advancedPanel">=</button>
+          <button type="button" class="df-icon-btn" id="advancedToggle" title="Settings &amp; Audio" aria-label="Settings and audio" aria-expanded="false" aria-controls="advancedPanel"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 11.5h11"/></svg></button>
+          <button type="button" class="df-icon-btn" id="floatBtn" title="Float widget" aria-label="Float widget"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h7v7M13 3L8.5 7.5M3 9.5V13h3.5"/></svg></button>
         </div>
       </div>
 
       <div class="df-hero-idle">
-        <section class="target-pill df-target" aria-labelledby="activeTabLabel">
-          <span class="eyebrow-hidden" id="activeTabLabel">Active target</span>
-          <span class="platform-pill" id="platformPill" data-kind="other" data-ready="false">DETECTING…</span>
-          <span class="tab-title" id="tabUrl" dir="ltr">Reading active tab…</span>
-        </section>
-        <p class="df-hero-prompt">What should we verify?</p>
+        <p class="df-hero-prompt">Verify claims &amp; deepfakes on<br>this video in one click</p>
         <div class="df-action-dock" aria-label="Investigation actions">
-          <button type="button" class="df-primary-btn" id="scanBtn" title="Fact-check claims with live web search" disabled>
-            <span class="btn-progress" id="scanProgress" aria-hidden="true"></span>
-            <span class="btn-label">Scan the facts</span>
-          </button>
-          <button type="button" class="df-primary-btn df-primary-btn--ghost" id="deepfakeBtn" title="Detect deepfake faces and lip-sync mismatch" disabled>
-            <span class="btn-progress" id="deepfakeProgress" aria-hidden="true"></span>
-            <span class="btn-label">Deepfake Detection</span>
-          </button>
+          <span class="df-btn-slot" id="scanSlot">
+            <button type="button" class="df-primary-btn" id="scanBtn" title="Fact-check claims with live web search" disabled>
+              <span class="btn-progress" id="scanProgress" aria-hidden="true"></span>
+              <span class="btn-label">Scan the facts</span>
+              <span class="btn-arrow" aria-hidden="true"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8h10M9 3.5L13.5 8 9 12.5"/></svg></span>
+            </button>
+          </span>
+          <span class="df-btn-slot" id="deepfakeSlot">
+            <button type="button" class="df-primary-btn" id="deepfakeBtn" title="Detect deepfake faces and lip-sync mismatch" disabled>
+              <span class="btn-progress" id="deepfakeProgress" aria-hidden="true"></span>
+              <span class="btn-label">Deepfake Detection</span>
+              <span class="btn-arrow" aria-hidden="true"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 8h10M9 3.5L13.5 8 9 12.5"/></svg></span>
+            </button>
+          </span>
         </div>
       </div>
 
       <div class="df-hero-scanning">
-        <div class="df-orbit" aria-hidden="true">
-          <span class="df-orbit-ring"></span>
-          <span class="df-orbit-ring is-delay"></span>
-          <svg class="df-orbit-bolts" viewBox="0 0 120 120" fill="none" stroke="#39ff14" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M62 6 L50 34 L64 38 L46 66 L60 70 L42 104" opacity="0.85"/>
-            <path d="M34 44 L16 60 L26 66" opacity="0.6"/>
-            <path d="M86 52 L102 64 L94 74" opacity="0.6"/>
-          </svg>
-          <img class="df-orbit-emblem" src="assets/icon.svg" alt="">
-        </div>
-        <section class="status-panel df-status" id="statusPanel" data-state="idle" role="status" aria-live="polite" aria-atomic="true">
-          <span class="status-dot" aria-hidden="true"></span>
-          <div class="status-copy">
-            <span class="status-title" id="statusTitle">Checking this tab…</span>
-            <span class="status-detail" id="statusDetail">DoomFilter is looking for the active video URL.</span>
+        <div class="df-scan-stage">
+          <div class="df-bloom-wrap" aria-hidden="true">
+            <svg class="df-bloom-svg" viewBox="0 0 210 210" width="210" height="210">
+              <defs>
+                <linearGradient id="dfBloomGrad" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="210">
+                  <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+                  <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+                </linearGradient>
+              </defs>
+              <g opacity="0.42" fill="url(#dfBloomGrad)">
+                <circle cx="105" cy="60" r="44"/>
+                <circle cx="150" cy="105" r="44"/>
+                <circle cx="105" cy="150" r="44"/>
+                <circle cx="60" cy="105" r="44"/>
+              </g>
+            </svg>
+            <img class="df-bloom-mark" src="assets/icon-mark.svg" alt="">
           </div>
-        </section>
+          <section class="status-panel df-status" id="statusPanel" data-state="idle" role="status" aria-live="polite" aria-atomic="true">
+            <span class="status-dot" aria-hidden="true"></span>
+            <div class="status-copy">
+              <span class="status-title" id="statusTitle">Checking this tab…</span>
+              <span class="status-detail" id="statusDetail">DoomFilter is looking for the active video URL.</span>
+              <span class="df-scan-elapsed" id="scanElapsed">0:00</span>
+            </div>
+          </section>
+          <div class="df-scan-cancel" id="scanCancelSlot"></div>
+        </div>
       </div>
 
       <div class="df-hero-result">
-        <div class="df-halo" aria-hidden="true">
-          <img id="haloImg" class="df-halo-img" src="assets/icon.svg" alt="">
+        <div class="df-badge" aria-hidden="true">
+          <div class="df-badge-ring">
+            <div class="df-badge-core">
+              <svg id="badgeCheckIcon" class="df-badge-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#10B981" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12.5 L9.5 18 L20 6.5"/></svg>
+              <svg id="badgeAlertIcon" class="df-badge-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#E11D48" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" hidden><path d="M12 3.5 L21 19.5 H3 Z"/><path d="M12 10v4.2"/><path d="M12 17.2v.1"/></svg>
+            </div>
+          </div>
         </div>
+        <img id="haloImg" class="df-halo-img" src="assets/icon.svg" alt="" hidden>
         <div class="df-hero-verdict" id="heroVerdictTitle">Ready to verify</div>
         <p class="df-hero-verdict-sub" id="heroVerdictSummary">Pick a scan to interrogate this video.</p>
+        <div class="df-result-bar">
+          <span class="df-result-dot" aria-hidden="true"></span>
+          <span class="df-result-summary" id="resultSummaryText">Reading active tab…</span>
+          <span class="df-result-action" id="resultActionSlot"></span>
+        </div>
+        <div class="df-result-footer">Analyzed video <strong id="resultFooterTitle">Reading active tab…</strong></div>
       </div>
     </section>
 
     <section class="df-body">
-      <section class="toggle-row" id="toggleRow" aria-label="Playback and voice settings">
-        <div class="toggle-copy">
-          <span class="toggle-title" id="toggleTitle">Auto-Pause &amp; Voice</span>
-          <span class="toggle-sub">Pause at checkpoints, read verdicts aloud</span>
+      <section class="df-preview-section" aria-labelledby="previewLabel">
+        <span class="eyebrow-hidden" id="activeTabLabel">Active target</span>
+        <p class="df-body-label" id="previewLabel">Video preview</p>
+        <div class="df-preview-card">
+          <img class="df-preview-img" id="videoPreviewImg" alt="" hidden>
+          <div class="df-preview-fallback" id="previewFallback" hidden>
+            <img class="df-preview-fallback-icon" src="assets/icon.svg" alt="">
+            <span class="df-preview-fallback-label" id="previewFallbackLabel">Video preview</span>
+          </div>
+          <div class="df-preview-meta">
+            <span class="df-preview-micro">Title</span>
+            <span class="tab-title" id="tabUrl" dir="ltr">Reading active tab…</span>
+            <span class="platform-pill" id="platformPill" data-kind="other" data-ready="false">DETECTING…</span>
+          </div>
         </div>
-        <label class="switch" for="autoPauseToggle">
-          <input type="checkbox" id="autoPauseToggle" role="switch" aria-checked="true" aria-labelledby="toggleTitle" checked>
-          <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-          <span class="switch-state" id="toggleState" data-on="true">ON</span>
-        </label>
-      </section>
-      <p class="df-ready-hint" id="readyHint">Ready to verify — checkpoints arm on the timeline as claims clear.</p>
-
-      <section class="pipeline-feed" id="pipelineFeed" aria-label="Live pipeline progress" hidden>
-        <div class="pipeline-head">
-          <span class="pipeline-title">LIVE PIPELINE</span>
-          <span class="pipeline-dot" aria-hidden="true"></span>
-        </div>
-        <div class="pipeline-log" id="pipelineLog" role="log" aria-live="polite"></div>
       </section>
 
-      <div class="df-chip-grid" id="resultChips" aria-label="Scan result parameters"></div>
+      <p class="df-body-label result-only">Scan result</p>
+      <div class="df-chip-grid result-only" id="resultChips" aria-label="Scan result parameters"></div>
 
-      <section class="forensics-panel" id="forensicsPanel" data-state="idle" aria-label="Deepfake forensics telemetry">
+      <section class="verdict-report-panel result-only" id="verdictReportPanel" hidden aria-label="Final fact-check conclusion">
+        <div class="verdict-report-head">
+          <span class="eyebrow">Checkpoints</span>
+          <span class="verdict-summary-pill" id="verdictSummaryPill">—</span>
+        </div>
+        <div class="verdict-report-list" id="verdictReportList"></div>
+      </section>
+
+      <section class="forensics-panel result-only" id="forensicsPanel" data-state="idle" hidden aria-label="Deepfake forensics telemetry">
         <div class="forensics-grid">
           <div class="forensics-metric">
             <span class="forensics-label"><span class="metric-dot" data-kind="unknown" id="faceDot" aria-hidden="true"></span>Face Integrity</span>
@@ -119,19 +141,35 @@
         <span class="forensics-state" id="forensicsState">NOT RUN</span>
         <p class="forensic-plain" id="forensicPlain" hidden></p>
         <div class="forensic-tags" id="forensicTags"></div>
-        <div class="model-breakdown" id="modelBreakdown" aria-label="Per-model forensic breakdown"></div>
-        <div class="forensic-semantic" id="forensicSemantic"></div>
-      </section>
-
-      <section class="verdict-report-panel" id="verdictReportPanel" hidden aria-label="Final fact-check conclusion">
-        <div class="verdict-report-head">
-          <span class="eyebrow">FINAL CONCLUSION</span>
-          <span class="verdict-summary-pill" id="verdictSummaryPill">—</span>
-        </div>
-        <div class="verdict-report-list" id="verdictReportList"></div>
       </section>
 
       <div class="advanced-panel" id="advancedPanel" hidden>
+        <section class="toggle-row" id="toggleRow" aria-label="Playback and voice settings">
+          <div class="toggle-copy">
+            <span class="toggle-title" id="toggleTitle">Auto-Pause &amp; Voice</span>
+            <span class="toggle-sub">Pause at checkpoints, read verdicts aloud</span>
+          </div>
+          <label class="switch" for="autoPauseToggle">
+            <input type="checkbox" id="autoPauseToggle" role="switch" aria-checked="true" aria-labelledby="toggleTitle" checked>
+            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+            <span class="switch-state" id="toggleState" data-on="true">ON</span>
+          </label>
+        </section>
+
+        <section class="pipeline-feed" id="pipelineFeed" aria-label="Live pipeline progress" hidden>
+          <div class="pipeline-head">
+            <span class="pipeline-title">LIVE PIPELINE</span>
+            <span class="pipeline-dot" aria-hidden="true"></span>
+          </div>
+          <div class="pipeline-log" id="pipelineLog" role="log" aria-live="polite"></div>
+        </section>
+
+        <section class="df-drawer-section" aria-label="Model breakdown">
+          <p class="df-body-label">Model breakdown</p>
+          <div class="model-breakdown" id="modelBreakdown" aria-label="Per-model forensic breakdown"></div>
+          <div class="forensic-semantic" id="forensicSemantic"></div>
+        </section>
+
         <label class="api-key-row" for="apiKeyInput">
           <span class="api-key-label">Backend API key <span class="api-key-optional">(optional)</span></span>
           <input type="password" id="apiKeyInput" class="api-key-input" placeholder="Only if DOOMFILTER_API_KEY is set on the backend" autocomplete="off" spellcheck="false">
@@ -141,10 +179,11 @@
           <input type="file" id="audioFileInput" class="audio-file-input" accept="audio/*,.wav,.mp3">
           <span class="audio-check-result" id="audioCheckResult" role="status">Voice-clone check runs locally on the backend (max 15 MB, first 10s).</span>
         </div>
-      </div>
 
-      <div class="df-footer">
-        <span class="footer-backend">Backend: 127.0.0.1:8000</span>
+        <p class="df-ready-hint" id="readyHint">Ready to verify — checkpoints arm on the timeline as claims clear.</p>
+        <div class="df-footer">
+          <span class="footer-backend">Backend: 127.0.0.1:8000</span>
+        </div>
       </div>
     </section>
   </main>
