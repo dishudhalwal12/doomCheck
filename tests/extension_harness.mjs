@@ -1,0 +1,162 @@
+// DoomFilter extension harness: ROI geometry unit tests + static audits.
+// Node built-ins only (no deps). Run: node tests/extension_harness.mjs
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+const extDir = join(repoRoot, "extension");
+
+let failures = 0;
+let passes = 0;
+function check(name, condition, detail) {
+  if (condition) {
+    passes += 1;
+  } else {
+    failures += 1;
+    console.error(`FAIL: ${name}${detail ? " — " + detail : ""}`);
+  }
+}
+function approx(a, b, eps = 0.6) {
+  return Math.abs(Number(a) - Number(b)) <= eps;
+}
+
+// ---------------------------------------------------------------------------
+// Load roi_utils.js in a vm sandbox (classic script, no DOM).
+// ---------------------------------------------------------------------------
+const roiSource = readFileSync(join(extDir, "roi_utils.js"), "utf8");
+const sandbox = { console };
+sandbox.globalThis = sandbox;
+sandbox.module = { exports: {} };
+vm.createContext(sandbox);
+vm.runInContext(roiSource, sandbox, { filename: "roi_utils.js" });
+const ROI = sandbox.module.exports.DoomFilterROI || sandbox.DoomFilterROI;
+check("roi_utils loads and exports API", Boolean(ROI && ROI.computeRenderedVideoRect));
+
+// Rendered-picture rect math (letterbox / vertical support).
+{
+  const contain = ROI.computeRenderedVideoRect({ width: 1000, height: 500 }, 1920, 1080, "contain");
+  check("contain letterboxes 16:9 in wide box", approx(contain.height, 500) && approx(contain.width, 888.9, 1) && approx(contain.x, 55.6, 1) && approx(contain.y, 0), JSON.stringify(contain));
+  const cover = ROI.computeRenderedVideoRect({ width: 1000, height: 500 }, 1920, 1080, "cover");
+  check("cover fills and crops", approx(cover.width, 1000) && approx(cover.height, 562.5, 1) && cover.y < 0, JSON.stringify(cover));
+  const fill = ROI.computeRenderedVideoRect({ width: 640, height: 360 }, 1920, 1080, "fill");
+  check("fill stretches to box", approx(fill.width, 640) && approx(fill.height, 360) && approx(fill.x, 0) && approx(fill.y, 0));
+  const reel = ROI.computeRenderedVideoRect({ width: 400, height: 700 }, 1080, 1920, "contain");
+  check("vertical reel contain", approx(reel.height, 700) && approx(reel.width, 393.75, 1) && approx(reel.x, 3.1, 1), JSON.stringify(reel));
+  check("unknown fit defaults to contain", approx(ROI.computeRenderedVideoRect({ width: 1000, height: 500 }, 1920, 1080, undefined).width, contain.width, 0.01));
+}
+
+// Crop box clamping.
+{
+  const def = ROI.defaultCropBox();
+  check("default crop skips tickers/chyrons", def.x === 0.16 && def.y === 0.1 && def.w === 0.68 && def.h === 0.74);
+  const clamped = ROI.clampCropBox({ x: 0.95, y: 0.95, w: 0.5, h: 0.5 });
+  check("clampCropBox keeps min 15% inside frame", clamped.w >= 0.15 && clamped.h >= 0.15 && clamped.x + clamped.w <= 1.0001 && clamped.y + clamped.h <= 1.0001, JSON.stringify(clamped));
+  const tiny = ROI.clampCropBox({ x: 0.2, y: 0.2, w: 0.01, h: 0.01 });
+  check("clampCropBox expands tiny boxes to min", approx(tiny.w, 0.15) && approx(tiny.h, 0.15));
+  check("isFullFrameBox", ROI.isFullFrameBox({ x: 0, y: 0, w: 1, h: 1 }) && !ROI.isFullFrameBox(def));
+  check("normalizeCropBox rejects junk", ROI.normalizeCropBox({ x: "a" }) === null && ROI.normalizeCropBox(null) === null);
+}
+
+// Range defaults + clamps + live lockout.
+{
+  check("defaultRange near start", (() => { const r = ROI.defaultRange(0.5, 100); return r.startSec === 0 && approx(r.endSec, 15); })());
+  check("defaultRange mid-video", (() => { const r = ROI.defaultRange(50, 100); return approx(r.startSec, 48) && approx(r.endSec, 60); })());
+  check("defaultRange live is null", ROI.defaultRange(10, Infinity) === null && ROI.defaultRange(10, 0) === null && ROI.defaultRange(10, NaN) === null);
+  const short = ROI.clampRange(1.9, 2.1, 3);
+  check("clampRange enforces 2s min span", short.endSec - short.startSec >= 2 - 1e-9, JSON.stringify(short));
+  const reelShort = ROI.clampRange(0.2, 0.4, 1.5);
+  check("clampRange short-reel min span 1s", reelShort.endSec - reelShort.startSec >= 1 - 1e-9, JSON.stringify(reelShort));
+  const wide = ROI.clampRange(0, 100, 100);
+  check("clampRange soft max 60s", approx(wide.endSec - wide.startSec, 60, 0.01));
+  const stamps = ROI.evenlySpacedTimestamps(10, 20, 4);
+  check("evenlySpacedTimestamps endpoints", stamps.length === 4 && approx(stamps[0], 10) && approx(stamps[3], 20) && approx(stamps[1], 13.333, 0.01), JSON.stringify(stamps));
+  check("range badge format", ROI.formatRangeBadge(62, 110) === "1:02 — 1:50 (48s)", ROI.formatRangeBadge(62, 110));
+}
+
+// Screenshot crop math (device pixels).
+{
+  const crop = ROI.computeScreenshotCrop({
+    rect: { left: 100, top: 50, width: 400, height: 300 },
+    viewportWidth: 1000, viewportHeight: 800, shotWidth: 2000, shotHeight: 1600
+  });
+  check("screenshot crop scales by shot/viewport", crop.x === 200 && crop.y === 100 && crop.width === 800 && crop.height === 600, JSON.stringify(crop));
+}
+
+// ---------------------------------------------------------------------------
+// Static audits across extension/.
+// ---------------------------------------------------------------------------
+function walk(dir) {
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) out.push(...walk(path));
+    else out.push(path);
+  }
+  return out;
+}
+const extFiles = walk(extDir).filter((p) => /\.(js|css|html|json)$/.test(p));
+let innerHTMLHits = [];
+let orangeHits = [];
+const ORANGE_RE = /#(?:f97316|fb923c|f59e0b|fbbf24|ea580c|fdba74|ffedd5|fff7ed|fef3c7|fef9c3|facc15|eab308|fde047|ff8c00|ffa500|ffd700|ffdf00)\b/i;
+for (const file of extFiles) {
+  const rel = relative(repoRoot, file);
+  const text = readFileSync(file, "utf8");
+  const lines = text.split("\n");
+  lines.forEach((line, index) => {
+    if (/\.innerHTML\b/.test(line)) innerHTMLHits.push(`${rel}:${index + 1}`);
+    if (ORANGE_RE.test(line)) orangeHits.push(`${rel}:${index + 1}`);
+  });
+}
+check("zero .innerHTML property usage", innerHTMLHits.length === 0, innerHTMLHits.slice(0, 5).join(", "));
+check("zero orange/amber/yellow hexes", orangeHits.length === 0, orangeHits.slice(0, 5).join(", "));
+
+const popupHtml = readFileSync(join(extDir, "popup.html"), "utf8");
+const buttonCount = (popupHtml.match(/<button\b/g) || []).length;
+check("exactly 4 static <button> in popup.html", buttonCount === 4, String(buttonCount));
+check("popup.html loads roi_utils.js before popup.js",
+  popupHtml.indexOf("roi_utils.js") !== -1 && popupHtml.indexOf("roi_utils.js") < popupHtml.indexOf("popup.js"));
+
+const manifest = JSON.parse(readFileSync(join(extDir, "manifest.json"), "utf8"));
+check("MV3 dual-background manifest intact",
+  Boolean(manifest.background && manifest.background.service_worker && Array.isArray(manifest.background.scripts)));
+const firstScripts = manifest.content_scripts && manifest.content_scripts[0] && manifest.content_scripts[0].js;
+check("manifest content scripts order stickers < roi_utils < content",
+  Array.isArray(firstScripts) && firstScripts.indexOf("roi_utils.js") > firstScripts.indexOf("stickers.js") &&
+  firstScripts.indexOf("roi_utils.js") < firstScripts.indexOf("content.js"), JSON.stringify(firstScripts));
+check("yt_pot_sniffer MAIN-world entry intact",
+  (manifest.content_scripts || []).some((cs) => cs.world === "MAIN" && (cs.js || []).includes("yt_pot_sniffer.js")));
+
+// Wiring spot-checks (source-level; behavior is covered by backend tests).
+function readExt(name) {
+  return readFileSync(join(extDir, name), "utf8");
+}
+const contentSrc = readExt("content.js");
+const popupSrc = readExt("popup.js");
+const backgroundSrc = readExt("background.js");
+for (const needle of [
+  "DOOMFILTER_OPEN_ROI_PICKER",
+  "DOOMFILTER_CAPTURE_TAB_SHOT",
+  "nextTwoFrames",
+  "browser_text_tracks",
+  "platform_ai_disclosure",
+  "computeRenderedVideoRect",
+  "resolveActiveVideoPermalink",
+  "textTracks",
+  "DOOMFILTER_DEEPFAKE_RESULT"
+]) {
+  check(`content.js wires ${needle}`, contentSrc.includes(needle));
+}
+for (const needle of ["DOOMFILTER_OPEN_ROI_PICKER", "probeFeedVideo", "roi_utils.js", '"stickers.js", "roi_utils.js", "content.js"']) {
+  check(`popup.js wires ${needle}`, popupSrc.includes(needle));
+}
+for (const needle of ["DOOMFILTER_CAPTURE_TAB_SHOT", "captureVisibleTab", "senderTabId", "doomfilterApiKey", "DOOMFILTER_DEEPFAKE_RESULT"]) {
+  check(`background.js wires ${needle}`, backgroundSrc.includes(needle));
+}
+check("content waits two rAFs before tab shots (nextTwoFrames pre-shot)",
+  /await nextTwoFrames\(\);\s*\n\s*var targets/.test(contentSrc) || contentSrc.includes("await nextTwoFrames()"));
+check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
+
+console.log(`extension_harness: ${passes} passed, ${failures} failed`);
+process.exit(failures ? 1 : 0);
