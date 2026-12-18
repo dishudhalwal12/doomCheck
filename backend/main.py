@@ -237,6 +237,7 @@ class DeepfakeAnalysis(BaseModel):
     roi_applied: bool = False
     selected_window_sec: list[float] | None = None
     audio_clone_score: float | None = Field(default=None, ge=0, le=1)
+    semantic_check: dict[str, Any] | None = None
     model_trace: list[dict[str, Any]] = Field(default_factory=list)
     face_detector_used: str | None = None
 
@@ -598,6 +599,11 @@ class AnalyzeDeepfakeRequest(BaseModel):
     # Opt-in targeted audio/lip-sync pass on [start_sec, end_sec]; default
     # OFF so ROI scans stay fast (~2-3s) with zero yt-dlp dependency.
     include_audio_lipsync: bool = False
+    # Cross-modal transcript fact-check (bounded, fail-soft; browser
+    # segments only — the backend never downloads captions for this).
+    include_factcheck: bool = True
+    transcript_segments: list[dict[str, Any]] | None = Field(default=None, max_length=120)
+    transcript_source: str | None = Field(default=None, max_length=40)
 
     @field_validator("crop_box", mode="after")
     @classmethod
@@ -714,6 +720,14 @@ def _execute_deepfake_scan(
             if payload.include_audio_lipsync:
                 extra_kwargs["include_audio_lipsync"] = True
                 extra_kwargs["url"] = url
+            if payload.transcript_segments is not None or payload.video_title:
+                extra_kwargs["include_factcheck"] = payload.include_factcheck
+                if payload.video_title:
+                    extra_kwargs["video_title"] = payload.video_title
+                if payload.transcript_segments is not None:
+                    extra_kwargs["transcript_segments"] = payload.transcript_segments
+                if payload.transcript_source:
+                    extra_kwargs["transcript_source"] = payload.transcript_source
             if step_callback is not None:
                 extra_kwargs["step_callback"] = step_callback
             if payload.page_metadata is not None:
@@ -737,6 +751,14 @@ def _execute_deepfake_scan(
                 _full_kwargs["windows"] = [[payload.start_sec, payload.end_sec]]
             if payload.crop_box is not None:
                 _full_kwargs["crop_box"] = payload.crop_box
+            if payload.transcript_segments is not None or payload.video_title:
+                _full_kwargs["include_factcheck"] = payload.include_factcheck
+                if payload.video_title:
+                    _full_kwargs["video_title"] = payload.video_title
+                if payload.transcript_segments is not None:
+                    _full_kwargs["transcript_segments"] = payload.transcript_segments
+                if payload.transcript_source:
+                    _full_kwargs["transcript_source"] = payload.transcript_source
             if step_callback is not None:
                 _full_kwargs["step_callback"] = step_callback
             analysis = analyze_deepfake_video_full(url, **_full_kwargs)

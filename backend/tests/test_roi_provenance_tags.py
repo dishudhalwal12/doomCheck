@@ -637,24 +637,40 @@ def test_deepfake_stream_ndjson_steps_then_result(monkeypatch):
         monkeypatch, svc, vit=[0.9, 0.9],
         siglip=[{"real": 0.95, "deepfake": 0.05, "ai_generated": 0.0}] * 2, fft=0.1,
     )
+    import factcheck_service as fc
+
+    monkeypatch.setattr(
+        fc, "verify_clip_authenticity_context",
+        lambda **kw: {
+            "status": "completed", "verdict": "UNVERIFIED_OR_NEUTRAL",
+            "credibility_risk": 0.5, "summary": "Inconclusive.", "spoken_excerpt": "",
+            "sources": [], "latency_ms": 7,
+        },
+    )
     client = TestClient(api_main.app)
     frame = _jpeg_b64(cv2, np)
     events = []
     with client.stream(
         "POST", "/analyze-deepfake/stream",
         json={"url": "https://x.com/home", "video_frames": [frame, frame],
-              "frame_timestamps_sec": [1.0, 2.0], "capture_source": "canvas"},
+              "frame_timestamps_sec": [1.0, 2.0], "capture_source": "canvas",
+              "video_title": "A sufficiently long spoken title",
+              "transcript_segments": [{"start": 0.0, "end": 2.0, "text": "hello world spoken words here"}],
+              "transcript_source": "browser_text_tracks"},
     ) as resp:
         assert resp.status_code == 200
         for line in resp.iter_lines():
             if line.strip():
                 events.append(json_mod.loads(line))
     step_ids = [e.get("step_id") for e in events if e.get("type") == "step"]
-    assert {"decode", "faces", "wvolf", "siglip"} <= set(step_ids)
+    assert {"decode", "faces", "wvolf", "siglip", "transcript", "factcheck"} <= set(step_ids)
+    assert step_ids.index("transcript") < len(step_ids) - 1
+    assert step_ids.index("factcheck") < len(step_ids)
     assert events[-1]["type"] == "result"
     payload = events[-1]["payload"]
     analysis = payload["deepfake_analysis"]
     assert analysis["model_trace"]
+    assert analysis.get("semantic_check", {}).get("verdict") == "UNVERIFIED_OR_NEUTRAL"
     assert payload["url"] == "https://x.com/home"
 
 
@@ -882,3 +898,124 @@ def test_ip_block_short_circuits_caption_retries(monkeypatch):
     )
     assert source == "whisper"
     assert segments and segments[0]["text"] == "hello"
+
+
+# ---------------------------------------------------------------------------
+# Cross-modal semantic fusion
+# ---------------------------------------------------------------------------
+
+def test_semantic_dampens_borderline_broadcast():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.99, None, 0.0, 0.02, 0, 0.0,
+        gend_prob=0.68, semantic_verdict="VERIFIED_REAL_EVENT",
+        faces_detected=5, frames_analyzed=5,
+    )
+    assert dual["verdict"] == "AUTHENTIC"
+    assert dual["score"] == pytest.approx(0.50)
+    assert "VERIFIED NEWS CONTEXT" in dual["tags"]
+
+
+def test_semantic_known_deepfake_boosts_compressed_clip():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.90, None, 0.40, 0.30, 1, 0.0,
+        gend_prob=0.64, semantic_verdict="KNOWN_DEEPFAKE_OR_PARODY",
+        faces_detected=6, frames_analyzed=6,
+    )
+    assert dual["verdict"] == "DEEPFAKE_DETECTED"
+    assert dual["score"] >= 0.88
+    assert "KNOWN DEEPFAKE / PARODY" in dual["tags"]
+    assert "FACT-CHECK CORROBORATED" in dual["tags"]
+
+
+def test_semantic_fabricated_speech_on_real_visuals():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.20, None, 0.10, 0.05, 0, 0.0,
+        gend_prob=0.22, semantic_verdict="FABRICATED_OR_FALSE",
+        faces_detected=6, frames_analyzed=6,
+    )
+    assert dual["verdict"] == "SUSPICIOUS_MANIPULATION"
+    assert dual["plain_verdict"] == "REAL VISUALS \u00b7 FALSE CLAIM"
+    assert "FALSE SPEECH" in dual["tags"]
+    assert "AUTHENTIC VISUALS" in dual["tags"]
+
+
+def test_semantic_strong_obama_stays_deepfake():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.999, None, 0.0, 0.026, 0, 0.0,
+        is_verified=True, v2_prob=0.73, gend_prob=0.931,
+        semantic_verdict="UNVERIFIED_OR_NEUTRAL",
+        faces_detected=6, frames_analyzed=6,
+    )
+    assert dual["verdict"] == "DEEPFAKE_DETECTED"
+    assert dual["score"] >= 0.90
+
+
+def test_semantic_jitter_floor_kills_borderline_suspicious():
+    import deepfake_service as svc
+
+    dual = svc.fuse_dual_track_scores(
+        0.99, None, 0.0, 0.05, 0, 0.0,
+        gend_prob=0.5377, faces_detected=6, frames_analyzed=6,
+    )
+    assert dual["verdict"] == "AUTHENTIC"
+
+
+def test_semantic_path_a_dampens_with_trace(monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    import deepfake_service as svc
+    import factcheck_service as fc
+
+    _patch_signals(
+        monkeypatch, svc, vit=[0.99, 0.99],
+        siglip=[{"real": 1.0, "deepfake": 0.0, "ai_generated": 0.0}] * 2, fft=0.0,
+        v2=[0.20, 0.20], gend=[0.68, 0.68],
+    )
+    monkeypatch.setattr(
+        fc, "verify_clip_authenticity_context",
+        lambda **kw: {
+            "status": "completed", "verdict": "VERIFIED_REAL_EVENT",
+            "credibility_risk": 0.10, "summary": "Reuters confirms the speech happened.",
+            "spoken_excerpt": "hello world",
+            "sources": [{"title": "Reuters", "url": "https://example.com/a"}],
+            "latency_ms": 42,
+        },
+    )
+    frames = [_jpeg_b64(cv2, np)] * 2
+    result = svc.analyze_video_frames_base64(
+        frames, [10.0, 11.0], "canvas",
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        video_title="Minister address clip",
+        transcript_segments=[{"start": 9.0, "end": 12.0, "text": "hello world this is the speech"}],
+        transcript_source="browser_text_tracks",
+        include_factcheck=True,
+        start_sec=10.0, end_sec=14.0,
+    )
+    assert result["verdict"] == "AUTHENTIC"
+    assert "VERIFIED NEWS CONTEXT" in result["forensic_tags"]
+    assert result["semantic_check"]["verdict"] == "VERIFIED_REAL_EVENT"
+    factcheck_entry = next(e for e in result["model_trace"] if e["model"] == "Fact-Check Context")
+    assert factcheck_entry["status"] == "ran"
+
+
+def test_semantic_verify_skips_without_context_and_errors_softly(monkeypatch):
+    import factcheck_service as fc
+
+    skipped = fc.verify_clip_authenticity_context(video_title="tiny", spoken_text="short")
+    assert skipped["status"] == "skipped"
+    monkeypatch.setenv("LLM_API_KEY", "test-key-semantic")
+    monkeypatch.setenv("LLM_MODEL", "test-model")
+    monkeypatch.setattr(fc, "_semantic_search_evidence", lambda queries: (_ for _ in ()).throw(RuntimeError("search down")))
+    errored = fc.verify_clip_authenticity_context(
+        video_title="A sufficiently long video title here", spoken_text="x" * 40,
+    )
+    assert errored["status"] == "error"
+    assert "search down" in errored["detail"]

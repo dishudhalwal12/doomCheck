@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1859,6 +1860,7 @@ def fuse_dual_track_scores(
     is_verified: bool = False,
     v2_prob: float | None = None,
     gend_prob: float | None = None,
+    semantic_verdict: str | None = None,
     faces_detected: int = 0,
     frames_analyzed: int = 0,
     sharp_ffpp: int = 0,
@@ -2041,6 +2043,46 @@ def fuse_dual_track_scores(
                 tags.append("SINGLE MODEL SIGNAL")
         else:
             verdict = "AUTHENTIC"
+    # Cross-modal visual x fact-check fusion (semantic verdict may dampen
+    # borderline visuals for verified real events, or boost corroborated
+    # deepfakes/false speech — strong visuals are never downgraded).
+    _semantic = str(semantic_verdict or "").upper()
+    _visual_score = score
+    if _semantic == "VERIFIED_REAL_EVENT" and _visual_score < 0.82:
+        score = round(max(0.0, _visual_score - 0.18), 4)
+        verdict = "AUTHENTIC"
+        tags.append("VERIFIED NEWS CONTEXT")
+    elif _semantic == "KNOWN_DEEPFAKE_OR_PARODY" and (
+        (gend is not None and gend >= 0.50) or (ai_track is not None and ai_track >= 0.50)
+    ):
+        score = max(score, 0.88)
+        verdict = "DEEPFAKE_DETECTED"
+        tags.append("FACT-CHECK CORROBORATED")
+        tags.append("KNOWN DEEPFAKE / PARODY")
+    elif _semantic == "FABRICATED_OR_FALSE" and _visual_score < 0.45:
+        verdict = "SUSPICIOUS_MANIPULATION"
+        plain_verdict = "REAL VISUALS \u00b7 FALSE CLAIM"
+        tags.append("FALSE SPEECH")
+        tags.append("AUTHENTIC VISUALS")
+    elif _semantic == "FABRICATED_OR_FALSE" and (
+        (gend is not None and gend >= 0.55) or (ai_track is not None and ai_track >= 0.55)
+    ):
+        score = min(0.95, round(score + 0.18, 4))
+        if score >= 0.78:
+            verdict = "DEEPFAKE_DETECTED"
+            tags.append("FACT-CHECK FLAGGED")
+        else:
+            verdict = "SUSPICIOUS_MANIPULATION"
+    if (
+        verdict == "SUSPICIOUS_MANIPULATION"
+        and ai_all_low
+        and _semantic not in {"FABRICATED_OR_FALSE", "KNOWN_DEEPFAKE_OR_PARODY"}
+        and gend is not None
+        and gend < 0.62
+    ):
+        # Jitter floor: borderline GenD scores with silent AI-gen models
+        # and no semantic red flag do not earn SUSPICIOUS.
+        verdict = "AUTHENTIC"
     if verdict == "DEEPFAKE_DETECTED" and frames_analyzed >= 3 and faces_detected < 3:
         # Too few clear front-facing frames (profile/mic/glasses) — never
         # convict on a multi-frame scan with <3 detected faces.
@@ -2414,6 +2456,137 @@ def _decode_base64_frame(frame_b64: str) -> bytes | None:
     return decoded
 
 
+def _resolve_semantic_check(
+    *,
+    include_factcheck: bool,
+    transcript_segments: Any,
+    transcript_source: str | None,
+    video_title: str | None,
+    page_metadata: dict[str, Any] | None,
+    url: str | None,
+    start_sec: float | None,
+    end_sec: float | None,
+    fallback_times: Sequence[float] | None,
+    trace: list[dict[str, Any]],
+    emit: Any,
+) -> dict[str, Any] | None:
+    """Bounded (8s) transcript fact-check cross-check for one scan window.
+
+    Slices browser-supplied transcript segments to the selected window
+    (+10s cushion, or ±15s around captured-frame timestamps), emits the
+    transcript/factcheck stream steps, appends the Fact-Check Context
+    trace entry, and returns the semantic_check dict (or None when the
+    caller did not opt in). Fail-soft: timeouts/errors never fail the scan.
+    """
+    started = time.monotonic()
+
+    def _emit_safe(step_id: str, status: str, message: str) -> None:
+        if callable(emit):
+            try:
+                emit(step_id, status, message)
+            except Exception:
+                pass
+
+    # --- slice transcript to the selected window (+ cushion) --------------
+    if start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec):
+        lo = max(0.0, float(start_sec) - 10.0)
+        hi = float(end_sec) + 10.0
+    elif fallback_times:
+        finite_times = [float(t) for t in fallback_times if t is not None and math.isfinite(float(t))]
+        if finite_times:
+            lo = max(0.0, min(finite_times) - 15.0)
+            hi = max(finite_times) + 15.0
+        else:
+            lo, hi = 0.0, float("inf")
+    else:
+        lo, hi = 0.0, float("inf")
+    sliced: list[dict[str, Any]] = []
+    total_chars = 0
+    for segment in transcript_segments or []:
+        if not isinstance(segment, dict):
+            continue
+        try:
+            seg_start = float(segment.get("start"))
+            seg_end = float(segment.get("end")) if segment.get("end") is not None else seg_start + 2.0
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(seg_start) and math.isfinite(seg_end)):
+            continue
+        if seg_end < lo or seg_start > hi:
+            continue
+        text = re.sub(r"\s+", " ", str(segment.get("text") or "")).strip()
+        if not text:
+            continue
+        if len(sliced) >= 60 or total_chars + len(text) > 3500:
+            continue
+        total_chars += len(text)
+        sliced.append({"start": seg_start, "end": seg_end, "text": text[:500]})
+    source_label = (transcript_source or "browser").strip() or "browser"
+    if sliced:
+        _emit_safe("transcript", "done", f"Transcript Context: {len(sliced)} lines in window ({source_label})")
+    else:
+        _emit_safe("transcript", "warn", "Transcript Context: none available \u2014 checking title & visuals")
+    if not include_factcheck:
+        trace.append({
+            "model": "Fact-Check Context", "status": "skipped", "score": None,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "detail": "not enabled by caller",
+        })
+        _emit_safe("factcheck", "warn", "Fact-Check Cross-Check: skipped (not enabled)")
+        return None
+    spoken_text = " ".join(seg["text"] for seg in sliced)[:1200]
+    author = ""
+    if isinstance(page_metadata, dict):
+        author = str(page_metadata.get("author_name") or page_metadata.get("author") or "")
+
+    def _call() -> dict[str, Any]:
+        import factcheck_service as fc  # lazy: avoids import cycle at module load
+
+        return fc.verify_clip_authenticity_context(
+            video_title=video_title,
+            channel_author=author or None,
+            spoken_text=spoken_text,
+            url=url,
+        )
+
+    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(_call)
+    try:
+        semantic = future.result(timeout=8.0)
+        if not isinstance(semantic, dict):
+            semantic = {"status": "error", "detail": "semantic verifier returned no result"}
+    except FuturesTimeoutError:
+        semantic = {"status": "error", "detail": "timed out after 8s"}
+        logger.debug("Semantic fact-check exceeded 8s budget; discarded")
+    except Exception as exc:  # noqa: BLE001 - fail-soft by contract
+        semantic = {"status": "error", "detail": str(exc)[:200]}
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    status = str(semantic.get("status") or "error")
+    trace_status = {"completed": "ran", "skipped": "skipped", "error": "error"}.get(status, "error")
+    detail_text = str(semantic.get("summary") or semantic.get("reason") or semantic.get("detail") or "")
+    trace.append({
+        "model": "Fact-Check Context",
+        "status": trace_status,
+        "score": semantic.get("credibility_risk") if isinstance(semantic.get("credibility_risk"), (int, float)) else None,
+        "latency_ms": int(semantic.get("latency_ms") or 0) if status != "error" else int((time.monotonic() - started) * 1000),
+        "detail": f"{semantic.get('verdict') or status}" + (f" \u2014 {detail_text}" if detail_text else ""),
+    })
+    if status == "completed":
+        _emit_safe(
+            "factcheck", "done",
+            f"Fact-Check Cross-Check: {semantic.get('verdict')} \u2014 {detail_text} ({int(semantic.get('latency_ms') or 0)}ms)",
+        )
+    elif status == "skipped":
+        _emit_safe("factcheck", "warn", f"Fact-Check Cross-Check: skipped ({detail_text or semantic.get('reason') or 'no context'})")
+    else:
+        _emit_safe("factcheck", "warn", f"Fact-Check Cross-Check: error ({detail_text or 'failed'})")
+    return semantic
+
+
 def analyze_video_frames_base64(
     video_frames: Sequence[str],
     frame_timestamps_sec: Sequence[float] | None = None,
@@ -2425,6 +2598,10 @@ def analyze_video_frames_base64(
     include_audio_lipsync: bool = False,
     url: str | None = None,
     step_callback: Any = None,
+    video_title: str | None = None,
+    transcript_segments: Any = None,
+    transcript_source: str | None = None,
+    include_factcheck: bool = False,
 ) -> dict[str, Any]:
     """Analyze browser-captured JPEG frames in memory (zero yt-dlp/ffmpeg).
 
@@ -2807,6 +2984,19 @@ def analyze_video_frames_base64(
             selected_window_sec=selected_window,
             model_trace=trace, face_detector_used=face_detector_used,
         )
+    semantic_check = _resolve_semantic_check(
+        include_factcheck=include_factcheck,
+        transcript_segments=transcript_segments,
+        transcript_source=transcript_source,
+        video_title=video_title,
+        page_metadata=page_metadata,
+        url=url,
+        start_sec=explicit_window[0] if explicit_window else None,
+        end_sec=explicit_window[1] if explicit_window else None,
+        fallback_times=decoded_timestamps,
+        trace=trace,
+        emit=_emit,
+    )
     dual = fuse_dual_track_scores(
         median_wvolf,
         median_ffpp,
@@ -2818,6 +3008,11 @@ def analyze_video_frames_base64(
         is_verified=_is_verified_account(page_metadata),
         v2_prob=median_v2,
         gend_prob=median_gend,
+        semantic_verdict=(
+            str(semantic_check.get("verdict"))
+            if isinstance(semantic_check, dict) and semantic_check.get("status") == "completed"
+            else None
+        ),
         faces_detected=len(face_entries),
         frames_analyzed=len(decoded_frames),
         sharp_ffpp=len(sharp_indexes),
@@ -2877,6 +3072,8 @@ def analyze_video_frames_base64(
         result["_plain_verdict_override"] = dual["plain_verdict"]
     result["face_swap_track"] = dual["face_swap_track"]
     result["ai_track"] = dual["ai_track"]
+    if semantic_check is not None:
+        result["semantic_check"] = semantic_check
     if median_ffpp is not None:
         result["ffpp_score"] = round(_clamp01(float(median_ffpp)), 4)
     if raiw_med is not None:
@@ -4028,6 +4225,10 @@ def _analyze_windows(
     page_metadata: dict[str, Any] | None = None,
     crop_box: Any = None,
     step_callback: Any = None,
+    video_title: str | None = None,
+    transcript_segments: Any = None,
+    transcript_source: str | None = None,
+    include_factcheck: bool = False,
 ) -> dict[str, Any]:
     """Run face/FFT/lip-sync forensics over one or more sampled windows."""
     windows = [list(window) for window in windows] or [choose_sampling_window()]
@@ -4378,6 +4579,21 @@ def _analyze_windows(
             )
             guardrail_note: str | None = None
             verified_account = _is_verified_account(page_metadata)
+            _win_start = min(float(w[0]) for w in windows) if windows else None
+            _win_end = max(float(w[1]) for w in windows) if windows else None
+            semantic_check = _resolve_semantic_check(
+                include_factcheck=include_factcheck,
+                transcript_segments=transcript_segments,
+                transcript_source=transcript_source,
+                video_title=video_title,
+                page_metadata=page_metadata,
+                url=url,
+                start_sec=_win_start,
+                end_sec=_win_end,
+                fallback_times=None,
+                trace=trace,
+                emit=_emit,
+            )
             dual = fuse_dual_track_scores(
                 visual_mean,
                 ffpp_mean,
@@ -4389,6 +4605,11 @@ def _analyze_windows(
                 is_verified=verified_account,
                 v2_prob=median_v2,
                 gend_prob=median_gend,
+                semantic_verdict=(
+                    str(semantic_check.get("verdict"))
+                    if isinstance(semantic_check, dict) and semantic_check.get("status") == "completed"
+                    else None
+                ),
                 faces_detected=len(all_crops),
                 frames_analyzed=len(all_frames),
                 sharp_ffpp=len(sharp_indexes),
@@ -4448,6 +4669,8 @@ def _analyze_windows(
                 result["_plain_verdict_override"] = dual["plain_verdict"]
             result["face_swap_track"] = dual["face_swap_track"]
             result["ai_track"] = dual["ai_track"]
+            if semantic_check is not None:
+                result["semantic_check"] = semantic_check
             if ffpp_mean is not None:
                 result["ffpp_score"] = round(_clamp01(float(ffpp_mean)), 4)
                 result["face_swap_score"] = round(_clamp01(float(visual_family)), 4)
@@ -4517,6 +4740,10 @@ def analyze_video_full(
     windows: Sequence[Sequence[float]] | None = None,
     crop_box: Any = None,
     step_callback: Any = None,
+    video_title: str | None = None,
+    transcript_segments: Any = None,
+    transcript_source: str | None = None,
+    include_factcheck: bool = False,
 ) -> dict[str, Any]:
     """Standalone deepfake pipeline: sample several windows across the whole video.
 
@@ -4532,7 +4759,16 @@ def analyze_video_full(
         "Deepfake full scan for %s: duration=%s windows=%s",
         url, duration, windows,
     )
-    return _analyze_windows(url, windows, resolved_info=info, page_metadata=page_metadata, crop_box=crop_box, step_callback=step_callback)
+    _semantic_kwargs: dict[str, Any] = {}
+    if video_title is not None:
+        _semantic_kwargs["video_title"] = video_title
+    if transcript_segments is not None:
+        _semantic_kwargs["transcript_segments"] = transcript_segments
+    if transcript_source is not None:
+        _semantic_kwargs["transcript_source"] = transcript_source
+    if include_factcheck:
+        _semantic_kwargs["include_factcheck"] = True
+    return _analyze_windows(url, windows, resolved_info=info, page_metadata=page_metadata, crop_box=crop_box, step_callback=step_callback, **_semantic_kwargs)
 
 
 def analyze_image_bytes(image_bytes: bytes) -> dict[str, Any]:
