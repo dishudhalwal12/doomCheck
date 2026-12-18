@@ -789,10 +789,12 @@ def test_phase1_prompt_density_targets():
 
 
 def test_verdict_prompt_sufficiency_and_copy_caps():
-    assert 'set "evidence_sufficient": true and issue the best-supported verdict' in fs.VERDICT_SYSTEM
+    assert "Tier 1 DIRECT" in fs.VERDICT_SYSTEM
+    assert "confidence 0.70-1.00" in fs.VERDICT_SYSTEM
     assert 'Reserve "evidence_sufficient": false strictly' in fs.VERDICT_SYSTEM
     assert "at most 5 words" in fs.VERDICT_SYSTEM
-    assert "at most 22 words" in fs.VERDICT_SYSTEM
+    assert "at most 35 words" in fs.VERDICT_SYSTEM
+    assert "at most 22 words" not in fs.VERDICT_SYSTEM
     assert "at most 18 words" in fs.VERDICT_SYSTEM
     assert "crisp plain English even when the claim was spoken in Hindi" in fs.VERDICT_SYSTEM
 
