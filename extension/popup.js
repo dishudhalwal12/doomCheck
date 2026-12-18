@@ -255,6 +255,11 @@
     els.forensicSemantic = document.getElementById("forensicSemantic");
     els.verdictReportPanel = document.getElementById("verdictReportPanel");
     els.verdictSummaryPill = document.getElementById("verdictSummaryPill");
+    els.heroCard = document.getElementById("heroCard");
+    els.heroVerdictTitle = document.getElementById("heroVerdictTitle");
+    els.heroVerdictSummary = document.getElementById("heroVerdictSummary");
+    els.haloImg = document.getElementById("haloImg");
+    els.resultChips = document.getElementById("resultChips");
     els.verdictReportList = document.getElementById("verdictReportList");
     els.floatBtn = document.getElementById("floatBtn");
     els.audioFileInput = document.getElementById("audioFileInput");
@@ -392,6 +397,71 @@
     }
   }
 
+  function setPopupPhase(phase) {
+    var app = document.getElementById("app");
+    if (app) {
+      app.dataset.phase = phase;
+    }
+  }
+
+  function setHeroTheme(theme) {
+    if (els.heroCard) {
+      els.heroCard.dataset.theme = theme === "danger" ? "danger" : "safe";
+    }
+  }
+
+  function renderResultChips() {
+    if (!els.resultChips) {
+      return;
+    }
+    els.resultChips.textContent = "";
+    var container = els.resultChips;
+    var seen = {};
+    var chips = [];
+    function addChip(label, kind) {
+      var text = String(label || "").trim();
+      if (!text || seen[text]) return;
+      seen[text] = true;
+      chips.push({ text: text, kind: kind || "neutral" });
+    }
+    var timeline = state.lastTimeline || {};
+    var triggers = Array.isArray(timeline.triggers) ? timeline.triggers : [];
+    triggers.forEach(function (trigger) {
+      if (trigger && trigger.badge_tag) {
+        addChip(String(trigger.badge_tag), trigger.verdict === "VERIFIED" ? "safe" : "risk");
+      }
+    });
+    var analysis = state.lastDeepfakeAnalysis || timeline.deepfake_analysis || {};
+    var tags = Array.isArray(analysis.forensic_tags) ? analysis.forensic_tags : [];
+    tags.forEach(function (tag) {
+      addChip(String(tag), FORENSIC_RISK_TAGS[String(tag)] ? "risk" : "safe");
+    });
+    var trace = Array.isArray(analysis.model_trace) ? analysis.model_trace : [];
+    trace.forEach(function (entry) {
+      if (entry && entry.status === "ran" && typeof entry.score === "number") {
+        var shortName = String(entry.model || "").replace(/\s*\(.*$/, "");
+        addChip(shortName + " " + Math.round(Math.max(0, Math.min(1, entry.score)) * 100) + "%", entry.score >= 0.78 ? "risk" : entry.score >= 0.5 ? "neutral" : "safe");
+      }
+    });
+    if (analysis.provenance && !analysis.provenance.generative_found) {
+      addChip("C2PA CLEAN", "safe");
+    }
+    if (analysis.semantic_check && analysis.semantic_check.verdict) {
+      var sem = String(analysis.semantic_check.verdict);
+      addChip(
+        sem === "VERIFIED_REAL_EVENT" ? "VERIFIED NEWS" : sem.replace(/_/g, " "),
+        sem === "VERIFIED_REAL_EVENT" ? "safe" : "risk"
+      );
+    }
+    chips.slice(0, 8).forEach(function (chip, index) {
+      var el = document.createElement("div");
+      el.className = "df-chip is-" + chip.kind;
+      el.style.animationDelay = String(index * 60) + "ms";
+      el.textContent = chip.text;
+      container.appendChild(el);
+    });
+  }
+
   function resetForensics() {
     if (els.forensicsPanel) {
       els.forensicsPanel.dataset.state = "idle";
@@ -409,6 +479,9 @@
     }
     if (els.forensicSemantic) {
       els.forensicSemantic.textContent = "";
+    }
+    if (els.resultChips) {
+      els.resultChips.textContent = "";
     }
   }
 
@@ -600,6 +673,24 @@
       pill.dataset.kind = "safe";
     }
 
+    setHeroTheme(pill.dataset.kind === "danger" ? "danger" : "safe");
+    if (els.haloImg) {
+      var haloFile = "assets/icon.svg";
+      if (isDeepfake) haloFile = "assets/stickers/doom_context.png";
+      else if (hasFalse) haloFile = "assets/stickers/hulk_no_cap.png";
+      else if (hasMisleading) haloFile = "assets/stickers/tony_dont_lie.png";
+      else if (hasVerified) haloFile = "assets/stickers/verified_shield.png";
+      els.haloImg.src = haloFile;
+    }
+    if (els.heroVerdictTitle) {
+      els.heroVerdictTitle.textContent = String(pill.textContent || "");
+    }
+    if (els.heroVerdictSummary) {
+      var heroSummary = df.plain_reason || df.reason || (triggers[0] && triggers[0].explanation) || "";
+      els.heroVerdictSummary.textContent = heroSummary ? String(heroSummary) : "";
+    }
+    renderResultChips();
+
     list.textContent = "";
     if (!triggers.length) {
       var empty = document.createElement("div");
@@ -644,6 +735,12 @@
         tm.textContent = mins + ":" + (rem < 10 ? "0" : "") + rem;
 
         top.appendChild(tag);
+        if (t.badge_tag) {
+          var badgeChip = document.createElement("span");
+          badgeChip.className = "df-chip" + (t.verdict === "VERIFIED" ? " is-safe" : " is-risk");
+          badgeChip.textContent = String(t.badge_tag);
+          top.appendChild(badgeChip);
+        }
         top.appendChild(tm);
         item.appendChild(top);
 
@@ -996,6 +1093,8 @@
       els.lipSyncValue.dataset.kind = "unknown";
     }
     renderForensicTags(analysis);
+    setHeroTheme(risk ? "danger" : "safe");
+    renderResultChips();
     if (risk) {
       els.forensicsPanel.dataset.risk = "true";
     }
@@ -1099,13 +1198,14 @@
     } else if (!state.busy) {
       resetDeepfakeProgress();
     }
-    els.scanBtnLabel.textContent = scanning ? "Cancel Scan \u2715" : "Scan This Video";
+    els.scanBtnLabel.textContent = scanning ? "Cancel Scan \u2715" : "Scan the facts";
+    setPopupPhase(state.busy ? "scanning" : (state.lastTimeline || state.lastDeepfakeAnalysis ? "result" : "idle"));
     if (scanning) {
       if (typeof els.scanBtn.setAttribute === "function") els.scanBtn.setAttribute("aria-label", "Cancel active scan");
     } else if (typeof els.scanBtn.removeAttribute === "function") {
       els.scanBtn.removeAttribute("aria-label");
     }
-    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Detect Deepfake";
+    els.deepfakeBtnLabel.textContent = detecting ? "Detecting…" : "Deepfake Detection";
     syncControls();
   }
 
@@ -1906,7 +2006,8 @@
           if (!button) {
             return [];
           }
-          try { button.scrollIntoView({ block: "center" }); } catch (scrollError) { /* ignore */ }
+          /* No scrollIntoView: harvest clicks programmatic-only so the page
+             never visibly jumps while the hidden panel loads. */
           try {
             button.click();
             openedByUs = true;
@@ -3435,6 +3536,7 @@
       setBusy(false, null);
       state.resolvedVideoUrl = null;
       state.lastTimeline = null;
+      setPopupPhase("idle");
       if (els.verdictReportPanel) {
         els.verdictReportPanel.hidden = true;
       }

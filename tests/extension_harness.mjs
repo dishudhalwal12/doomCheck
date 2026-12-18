@@ -99,7 +99,7 @@ function walk(dir) {
 const extFiles = walk(extDir).filter((p) => /\.(js|css|html|json)$/.test(p));
 let innerHTMLHits = [];
 let orangeHits = [];
-const ORANGE_RE = /#(?:f97316|fb923c|f59e0b|fbbf24|ea580c|fdba74|ffedd5|fff7ed|fef3c7|fef9c3|facc15|eab308|fde047|ff8c00|ffa500|ffd700|ffdf00)\b/i;
+const ORANGE_RE = /#(?:f97316|fb923c|f59e0b|fbbf24|ea580c|fdba74|ffedd5|fff7ed|fef3c7|fef9c3|facc15|eab308|fde047|ff8c00|ffa500|ffd700|ffdf00|fff1f2|ff1e42)\b/i;
 for (const file of extFiles) {
   const rel = relative(repoRoot, file);
   const text = readFileSync(file, "utf8");
@@ -318,6 +318,20 @@ check("tab shots honor 600ms spacing", contentSrc.includes("sleepMs(600)"));
   check("studio has default-ON + Fact-Check chip", contentSrc.includes("+ Fact-Check") && contentSrc.includes("includeFactCheck: true"));
   check("content harvests scoped transcript for deepfake payload", contentSrc.includes("harvestScopedTranscript") && contentSrc.includes("payload.include_factcheck"));
   check("popup renders semantic fact-check context", popupSrc.includes("renderSemanticCheck") && popupSrc.includes("forensicSemantic"));
+}
+
+// Doomsday two-zone popup + on-video reveal hooks.
+{
+  check("popup has two-zone hero/body structure", popupHtml.includes("df-hero") && popupHtml.includes("df-body"));
+  check("popup phase machine wired (idle/scanning/result)", popupHtml.includes('data-phase="idle"') && popupSrc.includes("setPopupPhase"));
+  check("primary actions relabeled", popupHtml.includes("Scan the facts") && popupHtml.includes("Deepfake Detection"));
+  const harvestCss = readExt("overlay.css");
+  check("transcript harvest parks panel offscreen (fixed 1px)",
+    harvestCss.includes("doomfilter-transcript-harvest") && harvestCss.includes("width: 1px"));
+  check("circular scan sticker wired", contentSrc.includes("doomfilter-scan-sticker") && harvestCss.includes("doomfilter-scan-sticker") === false || contentSrc.includes("doomfilter-scan-sticker-img"));
+  check("checkpoint FLIP reveal hooks present", contentSrc.includes("playCheckpointReveal") && contentSrc.includes("doomfilter-checkpoint-takeover") && contentSrc.includes("translate3d("));
+  check("edge dock pill wired", contentSrc.includes("doomfilter-edge-tab") && contentSrc.includes("edgeDockActivate"));
+  check("badge_tag rendered in popup + marker tooltip", popupSrc.includes("badge_tag") && contentSrc.includes("badge_tag"));
 }
 
 console.log(`extension_harness: ${passes} passed, ${failures} failed`);

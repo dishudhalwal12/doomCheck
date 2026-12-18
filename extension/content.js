@@ -156,7 +156,10 @@
     liveCaptionLocationKey: null,
     liveCaptionWindow: null,
     roiStudio: null,
-    roiResultCard: null
+    roiResultCard: null,
+    checkpointRevealTimer: 0,
+    checkpointFlipTimer: 0,
+    edgeDockEl: null
   };
 
   // -------------------------------------------------------------------------
@@ -715,6 +718,14 @@
     var opts = options || {};
     var wasActive = Boolean(state.overlayTrigger);
     state.overlayTrigger = null;
+    if (state.checkpointRevealTimer) {
+      window.clearTimeout(state.checkpointRevealTimer);
+      state.checkpointRevealTimer = 0;
+    }
+    if (state.checkpointFlipTimer) {
+      window.clearTimeout(state.checkpointFlipTimer);
+      state.checkpointFlipTimer = 0;
+    }
     detachOverlayKeyboard();
 
     if (state.overlayRafId) {
@@ -1093,11 +1104,23 @@
     host.setAttribute("data-doomfilter", "scan-pill");
     host.setAttribute("role", "presentation");
     var pill = document.createElement("div");
-    pill.className = "doomfilter-scan-pill";
+    pill.className = "doomfilter-scan-pill doomfilter-scan-sticker";
     pill.setAttribute("aria-hidden", "true");
+    var badgeImg = document.createElement("img");
+    badgeImg.className = "doomfilter-scan-sticker-img";
+    badgeImg.alt = "";
+    try {
+      badgeImg.src = ext.runtime.getURL("assets/icon.svg");
+    } catch (error) {
+      badgeImg.src = "assets/icon.svg";
+    }
+    pill.appendChild(badgeImg);
+    var tip = document.createElement("span");
+    tip.className = "doomfilter-scan-pill-tip";
+    pill.appendChild(tip);
     host.appendChild(pill);
     state.scanPillHost = host;
-    state.scanPillEl = pill;
+    state.scanPillEl = tip;
     updateScanPillText();
     updateScanPillPosition();
     startScanPillLoop();
@@ -1220,6 +1243,61 @@
     window.setTimeout(function () {
       try { fx.remove(); } catch (error) { /* already detached */ }
     }, 1500);
+    state.overlayHost = host;
+    // Stop page-level hotkeys/click handlers from seeing events inside the overlay,
+    // without preventDefault (links, focus and button activation must still work).
+    STOP_PROPAGATION_EVENTS.forEach(function (eventName) {
+      host.addEventListener(eventName, function (event) {
+        if (eventName === "keydown" && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          resumeFromOverlay();
+          return;
+        }
+        event.stopPropagation();
+      });
+    });
+
+    updateOverlayPosition();
+    if (!state.overlayHost) {
+      return;
+    }
+    startOverlayLoop();
+    var reducedMotion = false;
+    try {
+      reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    } catch (error) {
+      reducedMotion = false;
+    }
+    if (reducedMotion) {
+      finishOverlayCard(host, trigger);
+      return;
+    }
+    playCheckpointReveal(host, trigger);
+  }
+
+  function finishOverlayCard(host, trigger) {
+    var card = buildOverlayCardInto(host, trigger);
+    var resumeButton = host.querySelector(".doomfilter-btn-resume");
+    var muteButton = host.querySelector(".doomfilter-btn-ghost");
+    state.overlayCard = card;
+    state.overlayResumeButton = resumeButton;
+    state.overlayMuteButton = muteButton;
+    updateMuteButtonLabel();
+    attachOverlayKeyboard();
+    try {
+      card.focus({ preventScroll: true });
+    } catch (error) {
+      try {
+        card.focus();
+      } catch (error2) {
+        /* ignore */
+      }
+    }
+  }
+
+  function buildOverlayCardInto(host, trigger) {
+    var theme = trigger.verdict === "VERIFIED" ? "verified" : "danger";
     var card = document.createElement("div");
     card.className = "doomfilter-card doomfilter-theme-" + theme;
     card.setAttribute("role", "dialog");
@@ -1238,6 +1316,9 @@
     // Header strip: verdict pill + timestamp badge + dismiss.
     var top = createEl("div", "doomfilter-top");
     top.appendChild(createEl("span", "doomfilter-verdict-pill", pillLabel));
+    if (trigger.badge_tag) {
+      top.appendChild(createEl("span", "doomfilter-badge-tag", String(trigger.badge_tag)));
+    }
     top.appendChild(createEl("span", "doomfilter-checkpoint", formatTime(trigger.trigger_sec)));
     var dismissButton = document.createElement("button");
     dismissButton.type = "button";
@@ -1371,44 +1452,91 @@
     actions.appendChild(muteButton);
     card.appendChild(actions);
     host.appendChild(card);
+    return card;
+  }
 
-    // Stop page-level hotkeys/click handlers from seeing events inside the overlay,
-    // without preventDefault (links, focus and button activation must still work).
-    STOP_PROPAGATION_EVENTS.forEach(function (eventName) {
-      host.addEventListener(eventName, function (event) {
-        if (eventName === "keydown" && event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          resumeFromOverlay();
-          return;
-        }
-        event.stopPropagation();
-      });
-    });
-
-    state.overlayHost = host;
-    state.overlayCard = card;
-    state.overlayResumeButton = resumeButton;
-    state.overlayMuteButton = muteButton;
-    updateMuteButtonLabel();
-    attachOverlayKeyboard();
-
-    updateOverlayPosition();
-    if (!state.overlayHost) {
-      return;
+  // Cinematic checkpoint reveal: full-frame sticker takeover (1.8s hold)
+  // -> FLIP to the top-right corner badge -> verdict card unfurls.
+  // Click / Space / Escape skips instantly; reduced-motion goes straight
+  // to the card in showOverlay.
+  function playCheckpointReveal(host, trigger) {
+    var wrap = document.createElement("div");
+    wrap.className = "doomfilter-checkpoint-takeover";
+    var stickerNode = buildStickerNode(trigger.sticker);
+    stickerNode.classList.add("doomfilter-checkpoint-sticker");
+    wrap.appendChild(stickerNode);
+    var caption = String(trigger.badge_tag || VERDICT_LABELS[trigger.verdict] || trigger.verdict || "");
+    if (caption) {
+      wrap.appendChild(createEl("div", "doomfilter-checkpoint-ribbon", caption));
     }
-    startOverlayLoop();
-
-    try {
-      card.focus({ preventScroll: true });
-    } catch (error) {
-      try {
-        card.focus();
-      } catch (error2) {
-        /* ignore */
+    host.appendChild(wrap);
+    var finished = false;
+    function clearRevealTimers() {
+      if (state.checkpointRevealTimer) {
+        window.clearTimeout(state.checkpointRevealTimer);
+        state.checkpointRevealTimer = 0;
+      }
+      if (state.checkpointFlipTimer) {
+        window.clearTimeout(state.checkpointFlipTimer);
+        state.checkpointFlipTimer = 0;
       }
     }
+    function removeSkipListeners() {
+      host.removeEventListener("click", skipReveal);
+      window.removeEventListener("keydown", skipRevealKey, true);
+    }
+    function finishReveal() {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      clearRevealTimers();
+      removeSkipListeners();
+      try { wrap.remove(); } catch (error) { /* ignore */ }
+      if (!host.isConnected || state.overlayHost !== host) {
+        return;
+      }
+      finishOverlayCard(host, trigger);
+    }
+    function skipReveal() {
+      finishReveal();
+    }
+    function skipRevealKey(event) {
+      if (event.key === " " || event.key === "Escape") {
+        event.preventDefault();
+        finishReveal();
+      }
+    }
+    host.addEventListener("click", skipReveal);
+    window.addEventListener("keydown", skipRevealKey, true);
+    state.checkpointRevealTimer = window.setTimeout(function () {
+      var badge = document.createElement("div");
+      badge.className = "doomfilter-checkpoint-badge";
+      badge.appendChild(buildStickerNode(trigger.sticker));
+      badge.style.visibility = "hidden";
+      host.appendChild(badge);
+      var fromRect = stickerNode.getBoundingClientRect();
+      var toRect = badge.getBoundingClientRect();
+      if (!fromRect.width || !toRect.width) {
+        badge.style.visibility = "visible";
+        finishReveal();
+        return;
+      }
+      var dx = (toRect.left + toRect.width / 2) - (fromRect.left + fromRect.width / 2);
+      var dy = (toRect.top + toRect.height / 2) - (fromRect.top + fromRect.height / 2);
+      var scale = toRect.width / fromRect.width;
+      stickerNode.style.transition = "transform 450ms cubic-bezier(0.22, 1, 0.36, 1)";
+      window.requestAnimationFrame(function () {
+        stickerNode.style.transform =
+          "translate3d(" + dx + "px, " + dy + "px, 0) scale(" + scale + ")";
+      });
+      state.checkpointFlipTimer = window.setTimeout(function () {
+        badge.style.visibility = "visible";
+        finishReveal();
+      }, 460);
+    }, 1800);
   }
+
 
   // -------------------------------------------------------------------------
   // Live caption capture (hybrid debounce + window)
@@ -2227,6 +2355,7 @@
         ? "DEEPFAKE RISK"
         : (VERDICT_LABELS[trigger.verdict] || trigger.verdict);
       var label = formatTime(trigger.trigger_sec) + " \u00b7 " +
+        (trigger.badge_tag ? String(trigger.badge_tag) + " \u00b7 " : "") +
         verdictLabel +
         (trigger.headline ? " \u2014 " + trigger.headline : "");
       marker.title = label;
@@ -2400,9 +2529,58 @@
     }
   }
 
+  function edgeDockActivate() {
+    if (state.overlayCard) {
+      resumeFromOverlay();
+      return;
+    }
+    openRoiStudio({}).catch(function () { /* studio open is best-effort from the dock */ });
+  }
+
+  function ensureEdgeDock() {
+    if (state.edgeDockEl) {
+      return;
+    }
+    var host = document.createElement("div");
+    host.className = "doomfilter-edge-dock";
+    host.setAttribute("data-doomfilter", "edge-dock");
+    var tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = "doomfilter-edge-tab";
+    tab.setAttribute("aria-label", "DoomFilter: open deepfake picker or toggle verdict");
+    var img = document.createElement("img");
+    img.className = "doomfilter-edge-tab-img";
+    img.alt = "";
+    try {
+      img.src = ext.runtime.getURL("assets/icon.svg");
+    } catch (error) {
+      img.src = "assets/icon.svg";
+    }
+    tab.appendChild(img);
+    var tip = document.createElement("span");
+    tip.className = "doomfilter-edge-tip";
+    tip.textContent = "\u2318J DoomFilter";
+    tab.appendChild(tip);
+    tab.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      edgeDockActivate();
+    });
+    host.appendChild(tab);
+    document.body.appendChild(host);
+    state.edgeDockEl = host;
+    window.setInterval(function () {
+      if (!state.edgeDockEl) return;
+      var fs = null;
+      try { fs = getFullscreenElement(); } catch (error) { fs = null; }
+      state.edgeDockEl.style.display = fs ? "none" : "";
+    }, 1500);
+  }
+
   function discoverVideo() {
     state.lastDiscoveryAt = Date.now();
     checkArmedLocationStillValid();
+    ensureEdgeDock();
 
     // Never swap videos out from under a visible verdict card unless it detached.
     if (state.overlayTrigger && state.video && state.video.isConnected) {
@@ -4445,6 +4623,12 @@
   // -------------------------------------------------------------------------
 
   function bindGlobalEvents() {
+    window.addEventListener("keydown", function (event) {
+      if ((event.metaKey || event.ctrlKey) && String(event.key || "").toLowerCase() === "j") {
+        event.preventDefault();
+        edgeDockActivate();
+      }
+    });
     var observerTarget = document.documentElement || document;
     if (observerTarget && typeof MutationObserver !== "undefined") {
       var observer = new MutationObserver(function () {

@@ -12,7 +12,7 @@
 
   var TONY_DONT_LIE = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 76" role="img" aria-label="Tony Don\'t Lie sticker: armored mask icon and the words Don\'t Lie">',
-    '<rect x="2" y="2" width="256" height="72" rx="18" fill="#131318" stroke="#E11D48" stroke-width="3"/>',
+    '<rect x="2" y="2" width="256" height="72" rx="18" style="fill:var(--df-surface)" stroke="#E11D48" stroke-width="3"/>',
     '<path d="M22 8.5H238" stroke="#F5F5F7" stroke-opacity="0.14" stroke-width="2" stroke-linecap="round"/>',
     '<rect x="11" y="12" width="54" height="52" rx="14" fill="#0B0B0D" stroke="#F5F5F7" stroke-opacity="0.16" stroke-width="1.5"/>',
     // Armored helmet shell
@@ -34,7 +34,7 @@
 
   var HULK_NO_CAP = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 76" role="img" aria-label="Hulk No Cap sticker: bold fist icon and the words No More Cap">',
-    '<rect x="2" y="2" width="256" height="72" rx="18" fill="#131318" stroke="#E11D48" stroke-width="3"/>',
+    '<rect x="2" y="2" width="256" height="72" rx="18" style="fill:var(--df-surface)" stroke="#E11D48" stroke-width="3"/>',
     '<path d="M22 8.5H238" stroke="#F5F5F7" stroke-opacity="0.14" stroke-width="2" stroke-linecap="round"/>',
     '<rect x="11" y="12" width="54" height="52" rx="14" fill="#0B0B0D" stroke="#F5F5F7" stroke-opacity="0.16" stroke-width="1.5"/>',
     // Impact marks
@@ -55,7 +55,7 @@
 
   var DOOM_CONTEXT = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 76" role="img" aria-label="Doom Context sticker: hooded iron mask icon and the words Out of Context">',
-    '<rect x="2" y="2" width="256" height="72" rx="18" fill="#131318" stroke="#E11D48" stroke-width="3"/>',
+    '<rect x="2" y="2" width="256" height="72" rx="18" style="fill:var(--df-surface)" stroke="#E11D48" stroke-width="3"/>',
     '<path d="M22 8.5H238" stroke="#F5F5F7" stroke-opacity="0.14" stroke-width="2" stroke-linecap="round"/>',
     '<rect x="11" y="12" width="54" height="52" rx="14" fill="#0B0B0D" stroke="#F5F5F7" stroke-opacity="0.16" stroke-width="1.5"/>',
     // Hood
@@ -79,7 +79,7 @@
 
   var VERIFIED_SHIELD = [
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 76" role="img" aria-label="Verified Shield sticker: emerald shield with a check mark and the words Facts Checked">',
-    '<rect x="2" y="2" width="256" height="72" rx="18" fill="#131318" stroke="#22c55e" stroke-width="3"/>',
+    '<rect x="2" y="2" width="256" height="72" rx="18" style="fill:var(--df-surface)" stroke="#22c55e" stroke-width="3"/>',
     '<path d="M22 8.5H238" stroke="#F5F5F7" stroke-opacity="0.14" stroke-width="2" stroke-linecap="round"/>',
     '<rect x="11" y="12" width="54" height="52" rx="14" fill="#0B0B0D" stroke="#F5F5F7" stroke-opacity="0.16" stroke-width="1.5"/>',
     // Shield silhouette

@@ -9,7 +9,12 @@
 .doomfilter-overlay-host {
   all: initial;
   --df-bg: #07090B;
+  --df-surface: #0C100E;
+  --df-mint: #ECFDF5;
+  --df-white: #FFFFFF;
   --df-text: #F5F5F7;
+  --df-crimson: #E11D48;
+  --df-emerald: #22c55e;
   --df-muted: rgba(245, 245, 247, 0.74);
   --df-dim: rgba(245, 245, 247, 0.60);
   --df-line: rgba(255, 255, 255, 0.12);
@@ -159,7 +164,7 @@
   padding: 9px 12px !important;
   border-radius: 12px !important;
   border: 2px solid var(--df-accent) !important;
-  background: #131318 !important;
+  background: var(--df-surface) !important;
   color: #F5F5F7 !important;
   font-size: 14px !important;
   line-height: 1.1 !important;
@@ -758,12 +763,12 @@
 .df-bolt-branch.df-bolt-core { stroke-width: 1.3 !important; }
 
 .doomcheck-lightning-fx[data-lightning="danger"] .df-bolt-glow {
-  stroke: #FF1E42 !important;
+  stroke: var(--df-crimson) !important;
   filter: drop-shadow(0 0 16px #E11D48) drop-shadow(0 0 42px rgba(225, 29, 72, 0.85)) !important;
 }
 
 .doomcheck-lightning-fx[data-lightning="danger"] .df-bolt-core {
-  stroke: #FFF1F2 !important;
+  stroke: var(--df-white) !important;
 }
 
 .doomcheck-lightning-fx[data-lightning="danger"] .df-bolt-flash {
@@ -776,7 +781,7 @@
 }
 
 .doomcheck-lightning-fx[data-lightning="safe"] .df-bolt-core {
-  stroke: #ECFDF5 !important;
+  stroke: var(--df-mint) !important;
 }
 
 .doomcheck-lightning-fx[data-lightning="safe"] .df-bolt-flash {
@@ -827,28 +832,73 @@
   display: block !important;
 }
 
+/* Circular Doom sticker while scanning (replaces the boxy text pill).
+   The live step text lives in the hover tooltip span (scanPillEl). */
 .doomfilter-scan-pill {
   position: absolute !important;
-  top: 10px !important;
-  right: 12px !important;
-  max-width: min(62%, 520px) !important;
-  padding: 5px 10px !important;
-  border-radius: 999px !important;
+  top: 14px !important;
+  right: 14px !important;
+  width: 44px !important;
+  height: 44px !important;
+  border-radius: 50% !important;
   border: 1px solid rgba(34, 197, 94, 0.45) !important;
   background: rgba(7, 9, 11, 0.62) !important;
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
-  color: #ECFDF5 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45), 0 0 16px rgba(34, 197, 94, 0.35) !important;
+  transition: opacity 0.6s ease !important;
+  pointer-events: auto !important;
+}
+
+.doomfilter-scan-pill::before {
+  content: "" !important;
+  position: absolute !important;
+  inset: -3px !important;
+  border-radius: 50% !important;
+  border: 2px solid transparent !important;
+  border-top-color: #22c55e !important;
+  animation: doomfilterScanSpin 1.6s linear infinite !important;
+}
+
+@keyframes doomfilterScanSpin {
+  to { transform: rotate(360deg); }
+}
+
+.doomfilter-scan-sticker-img {
+  width: 26px !important;
+  height: 26px !important;
+  pointer-events: none !important;
+}
+
+.doomfilter-scan-pill-tip {
+  position: absolute !important;
+  right: calc(100% + 10px) !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  max-width: 260px !important;
+  padding: 6px 10px !important;
+  border-radius: 10px !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: rgba(7, 9, 11, 0.82) !important;
+  backdrop-filter: blur(10px) !important;
+  -webkit-backdrop-filter: blur(10px) !important;
+  color: var(--df-mint) !important;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif !important;
   font-size: 11px !important;
   font-weight: 600 !important;
   letter-spacing: 0.02em !important;
   line-height: 1.3 !important;
   white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45) !important;
-  transition: opacity 0.6s ease !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: opacity 0.18s ease !important;
+}
+
+.doomfilter-scan-pill:hover .doomfilter-scan-pill-tip {
+  opacity: 1 !important;
 }
 
 .doomfilter-scan-pill-host.is-fading .doomfilter-scan-pill {
@@ -906,10 +956,21 @@ html.doomfilter-cc-minting .ytp-caption-window-container {
   visibility: hidden !important;
 }
 
-/* Native transcript panel harvest (Tier 1.5): keep the engagement panel
-   laid out (rows stay queryable) but visually subtle while popup reads it. */
-html.doomfilter-transcript-harvest ytd-engagement-panel-section-list-renderer {
-  opacity: 0.01 !important;
+/* Native transcript panel harvest (Tier 1.5): park the engagement panel
+   in a 1px fixed offscreen box INSIDE the viewport — invisible with zero
+   layout shift, while IntersectionObserver still renders its rows. */
+html.doomfilter-transcript-harvest ytd-engagement-panel-section-list-renderer,
+html.doomfilter-transcript-harvest #panels,
+html.doomfilter-transcript-harvest ytd-macro-markers-list-renderer {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  position: fixed !important;
+  top: 0 !important;
+  right: 0 !important;
+  width: 1px !important;
+  height: 1px !important;
+  overflow: hidden !important;
+  z-index: -1 !important;
 }
 
 /* ROI selection studio + deepfake result card --------------------------------
@@ -1220,4 +1281,154 @@ html.doomfilter-transcript-harvest ytd-engagement-panel-section-list-renderer {
   font-size: 13px !important;
   cursor: pointer !important;
   pointer-events: auto !important;
+}
+
+/* Cinematic checkpoint reveal: full-frame sticker takeover -> FLIP to the
+   top-right corner badge -> verdict card unfurls beside it. */
+
+.doomfilter-checkpoint-takeover {
+  position: absolute !important;
+  inset: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 14px !important;
+  pointer-events: none !important;
+  z-index: 5 !important;
+}
+
+.doomfilter-checkpoint-sticker {
+  height: 68% !important;
+  width: auto !important;
+  max-width: 92% !important;
+  object-fit: contain !important;
+  filter: drop-shadow(0 18px 44px rgba(34, 197, 94, 0.5)) !important;
+  animation: doomfilterCheckpointPop 620ms cubic-bezier(0.2, 1.35, 0.3, 1) both !important;
+  will-change: transform !important;
+}
+
+.doomfilter-theme-danger .doomfilter-checkpoint-sticker {
+  filter: drop-shadow(0 18px 44px rgba(225, 29, 72, 0.55)) !important;
+}
+
+@keyframes doomfilterCheckpointPop {
+  0% { transform: scale(0.75); opacity: 0; }
+  55% { transform: scale(1.04); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.doomfilter-checkpoint-ribbon {
+  padding: 8px 18px !important;
+  border-radius: 999px !important;
+  background: rgba(7, 9, 11, 0.72) !important;
+  border: 1px solid rgba(34, 197, 94, 0.6) !important;
+  color: #F5F5F7 !important;
+  font-weight: 900 !important;
+  letter-spacing: 0.1em !important;
+  font-size: 14px !important;
+  backdrop-filter: blur(10px) !important;
+  -webkit-backdrop-filter: blur(10px) !important;
+  animation: doomfilterCheckpointPop 620ms cubic-bezier(0.2, 1.35, 0.3, 1) both !important;
+}
+
+.doomfilter-theme-danger .doomfilter-checkpoint-ribbon {
+  border-color: rgba(251, 113, 133, 0.65) !important;
+}
+
+.doomfilter-checkpoint-badge {
+  position: absolute !important;
+  top: 14px !important;
+  right: 14px !important;
+  width: 44px !important;
+  height: 44px !important;
+  border-radius: 50% !important;
+  background: rgba(7, 9, 11, 0.62) !important;
+  border: 1px solid rgba(34, 197, 94, 0.5) !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  z-index: 6 !important;
+  pointer-events: none !important;
+  box-shadow: 0 0 16px rgba(34, 197, 94, 0.35) !important;
+}
+
+.doomfilter-checkpoint-badge img {
+  width: 32px !important;
+  height: 32px !important;
+  object-fit: contain !important;
+}
+
+.doomfilter-badge-tag {
+  padding: 3px 9px !important;
+  border-radius: 999px !important;
+  font-size: 10px !important;
+  font-weight: 900 !important;
+  letter-spacing: 0.08em !important;
+  color: var(--df-accent-ink) !important;
+  border: 1px solid var(--df-accent-border) !important;
+  background: var(--df-accent-soft) !important;
+}
+
+/* Right-edge dock pill (⌘J cue): minimal tab, hidden in fullscreen. */
+
+.doomfilter-edge-dock {
+  position: fixed !important;
+  right: 0 !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  z-index: 2147483646 !important;
+  opacity: 0.35 !important;
+  transition: opacity 0.25s ease !important;
+}
+
+.doomfilter-edge-dock:hover { opacity: 1 !important; }
+
+.doomfilter-edge-tab {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 34px !important;
+  height: 48px !important;
+  border-radius: 14px 0 0 14px !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  border-right: none !important;
+  background: rgba(7, 9, 11, 0.78) !important;
+  backdrop-filter: blur(10px) !important;
+  -webkit-backdrop-filter: blur(10px) !important;
+  cursor: pointer !important;
+  padding: 0 !important;
+}
+
+.doomfilter-edge-tab-img {
+  width: 20px !important;
+  height: 20px !important;
+  pointer-events: none !important;
+}
+
+.doomfilter-edge-tip {
+  position: absolute !important;
+  right: calc(100% + 8px) !important;
+  top: 50% !important;
+  transform: translateY(-50%) !important;
+  padding: 5px 9px !important;
+  border-radius: 9px !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  background: rgba(7, 9, 11, 0.85) !important;
+  color: #F5F5F7 !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  white-space: nowrap !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transition: opacity 0.18s ease !important;
+}
+
+.doomfilter-edge-tab:hover .doomfilter-edge-tip { opacity: 1 !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  .doomfilter-checkpoint-sticker,
+  .doomfilter-checkpoint-ribbon { animation: none !important; }
+  .doomfilter-scan-pill::before { animation: none !important; }
 }
